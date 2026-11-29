@@ -1,0 +1,1253 @@
+"""標準CLIとGitHubを合成し、当回だけのRunner契約を検証する。"""
+from contextlib import redirect_stdout
+from datetime import datetime
+import fcntl
+import hashlib
+import io
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+import zlib
+
+SCRIPT = Path(__file__).resolve().with_name("issue")
+LOADER = SourceFileLoader("issue_under_test", str(SCRIPT))
+SPEC = spec_from_loader(LOADER.name, LOADER)
+ISSUE = module_from_spec(SPEC)
+sys.modules[LOADER.name] = ISSUE
+LOADER.exec_module(ISSUE)
+SID = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
+REPO = "fixture/one"
+REPORT = {"schema_version": 1, "result": "PASS"}
+FINGERPRINT = hashlib.sha256(b"technical fixture").hexdigest()
+FILE_NAME = "formal_dashboard_operations.py"
+TECHNICAL_VALUES = (
+    "完了: dashboard_operation_boundary_probe_fixture",
+    "参照: scheduler_delivery_observation_fixture",
+    FILE_NAME,
+    FINGERPRINT,
+    SID,
+    "provider/fixture-model-with-long-identifier-20260101",
+    f"/tmp/fixture directory/{FILE_NAME}",
+    r'''printf '%s\n' "$candidate_sha256" > ./verify_manifest.txt''',
+    'https://example.invalid/report?mode=check',
+    'credential_policy @ team',
+    'api_key="$RUNTIME_KEY"',
+    "token: なし / credentials: 未検出 / Authorization: 標準CLIへ委譲",
+    "password=input()",
+    'token = os.environ["TOKEN"]',
+    "the report performs basic validation",
+    "ssh://git@github.com/fixture/one.git",
+    "https://git@github.com/fixture/one.git",
+
+)
+SECRET_VALUES = (
+    f"API_TOKEN={FINGERPRINT}",
+    f'password="{FILE_NAME}"',
+    f"--api-key '{FILE_NAME}'",
+    f"Authorization: Bearer {SID}",
+    f"https://user:{SID}@example.invalid/",
+    "gho_" + "A" * 36,
+    "AKIA" + "A1" * 8,
+    "sk-ant-api" + "A" * 40,
+)
+
+
+def marked(body, history=""):
+    return f"<!-- current-instruction-start -->\n{body}\n<!-- current-instruction-end -->\n{history}"
+
+
+def reference(number=1, identifier=100, repo=REPO):
+    return f"https://github.com/{repo}/issues/{number}#issuecomment-{identifier}"
+
+
+def sized_response(characters, byte_count):
+    """文字数とUTF-8バイト数を個別に調整した最終応答を返す。"""
+    ending = "\nISSUE_REPORT: " + json.dumps(REPORT)
+    extra = byte_count - characters
+    four_byte, two_byte = divmod(extra, 3)
+    ascii_count = characters - len(ending) - four_byte - two_byte
+    result = "𠮷" * four_byte + "é" * two_byte + "a" * ascii_count + ending
+    assert (len(result), len(result.encode())) == (characters, byte_count)
+    return result
+
+
+MOCK = r'''
+import json,os,sys,time
+from pathlib import Path
+p=Path(os.environ["IR_FIXTURE"])
+control=json.loads((p/"control.json").read_text())
+args=sys.argv[1:]
+tool=Path(sys.argv[0]).name
+with (p/"calls.jsonl").open("a") as out:
+    print(json.dumps(dict(tool=tool,args=args,cwd=str(Path.cwd()))),file=out)
+def event(**row):
+    print(json.dumps(row,ensure_ascii=False),flush=True)
+if tool=="gh":
+    assert os.environ["GH_HOST"]=="github.com"
+    if args[:2]==["issue","view"]:
+        stage="fetch" if "body" in args[-1].split(",") else "precheck"
+    else:
+        stage="readback" if args[0]=="api" else "send"
+    if control.get("gh_stage")==stage:
+        print("stdout fixture must stay private")
+        sys.stderr.write(control.get("gh_stderr",""))
+        sys.exit(control["gh_code"])
+    if args[:2]==["issue","view"]:
+        number=int(args[2]);repo=args[4].removeprefix("github.com/")
+        for_post="body" not in args[-1].split(",")
+        content=dict(number=control.get("number",number),state=control.get("state","OPEN"),
+                     url=control.get("url",f"https://github.com/{repo}/issues/{number}"))
+        if for_post:
+            content.update(state=control.get("post_state",content["state"]),url=control.get("post_url",content["url"]))
+        else:
+            content["body"]=control.get("body","合成指示")
+        event(**content)
+    elif args[:2]==["issue","comment"]:
+        if control.get("post")=="reject":
+            print("HTTP 403",file=sys.stderr);sys.exit(1)
+        assert args[-2:]==["--body-file","-"]
+        body=sys.stdin.buffer.read()
+        (p/"posted.txt").write_bytes(body)
+        if control.get("post")=="too_long":
+            print("gh: Body is too long (HTTP 422)",file=sys.stderr);sys.exit(1)
+        if control.get("post")=="lost":sys.exit(1)
+        print(control.get("receipt","https://github.com/fixture/one/issues/1#issuecomment-300"),
+              end="" if control.get("post")=="receipt_fragment" else "\n")
+        if control.get("post") in ("nonzero_receipt","receipt_fragment"):sys.exit(1)
+    elif args[0]=="api":
+        identifier=int(args[-1].rsplit("/",1)[1])
+        if identifier==300:
+            if control.get("post")=="readback_fail":sys.exit(1)
+            body=(p/"posted.txt").read_bytes().decode()
+            event(id=301 if control.get("post")=="wrong_id" else 300,
+                  html_url="https://github.com/fixture/one/issues/1#issuecomment-300",
+                  issue_url="https://api.github.com/repos/fixture/one/issues/1",
+                  body=body+"不一致" if control.get("post")=="wrong_body" else body)
+        else:sys.exit(90)
+    else:sys.exit(90)
+    sys.exit(0)
+assert tool in ("codex","claude")
+assert os.environ["STANDARD_SETTING"]=="keep"
+assert "GH_PRIVATE_TEST" not in os.environ
+(p/"stdin.txt").write_bytes(sys.stdin.buffer.read())
+if control.get("cli_fail"):
+    print("error: model unavailable",file=sys.stderr);sys.exit(7)
+sid=control.get("sid","11111111-1111-4111-8111-111111111111")
+if "--resume" in args:sid=args[args.index("--resume")+1]
+if tool=="codex" and "resume" in args and "--last" not in args:sid=args[-2]
+sid=control.get("start_sid",sid)
+report=json.loads((p/"report.json").read_text())
+text=control.get("prose","実施内容\n")+"ISSUE_REPORT: "+control.get("raw_report",json.dumps(report,ensure_ascii=False))
+text+=control.get("suffix","")
+if control.get("bad_report"):text=control.get("prose","不正報告")
+if not control.get("missing_start"):
+    if tool=="codex":event(type="thread.started",thread_id=sid)
+    else:event(type="system",subtype="init",session_id=sid)
+if control.get("progress"):
+    progress=control["progress"]
+    print("非JSON "+progress,flush=True)
+    print("warning: 応答 "+progress[:len(progress)//2],file=sys.stderr,end="",flush=True)
+    print(progress[len(progress)//2:],file=sys.stderr,flush=True)
+    if tool=="codex":
+        event(type="item.started",item=dict(type="command_execution",command=progress))
+        event(type="item.completed",item=dict(type="command_execution",exit_code=0,aggregated_output=progress))
+    else:
+        event(type="assistant",message=dict(content=[dict(type="tool_use",name="Bash",input=dict(command=progress))]))
+        event(type="user",message=dict(content=[dict(type="tool_result",content=progress)]))
+if control.get("oversize"):
+    print('{"type": "' + "大" * 700000,flush=True,end="" if control.get("oversize_eof") else "\n")
+    if control.get("oversize_eof"):sys.exit()
+if control.get("malformed_event"):
+    print('{"type": "',flush=True)
+if tool=="codex":
+    event(type="item.started",item=dict(type="command_execution",command="fixture-test"))
+    event(type="item.completed",item=dict(type="command_execution",exit_code=0,aggregated_output="試験成功"))
+    if control.get("duplicate_response"):
+        event(type="item.completed",item=dict(type="agent_message",text=text))
+    if not control.get("missing_response"):
+        event(type="item.completed",item=dict(type="agent_message",text=control.get("codex_message",text)))
+    final=Path(args[args.index("--output-last-message")+1])
+    assert final.stat().st_mode&0o777==0o600 and final.parent.stat().st_mode&0o777==0o700
+    final.write_text(control.get("codex_final",text))
+    terminal=dict(type="turn.failed" if control.get("failed_event") else "turn.completed")
+else:
+    event(type="assistant",session_id=sid,message=dict(content=[dict(type="text",text=text)]))
+    terminal=dict(type="result",subtype="success",is_error=False,session_id=control.get("result_sid",sid),result=text,
+                  modelUsage={control.get("observed_model","claude-opus-4-20250514"): {}})
+    if control.get("missing_result_id"):del terminal["session_id"]
+    if control.get("bad_result"):terminal.update(result=[])
+if control.get("wrong_event_id"):
+    terminal["thread_id" if tool=="codex" else "session_id"]="22222222-2222-4222-8222-222222222222"
+if not control.get("missing_terminal"):
+    event(**terminal)
+    if control.get("duplicate_terminal"):event(**terminal)
+    if control.get("contradictory_terminal"):
+        if tool=="codex":event(type="turn.failed",thread_id=sid)
+        else:event(**{**terminal,"result":"矛盾","is_error":True})
+if control.get("pause"):
+    (p/"started").write_text(str(os.getpid()));time.sleep(20)
+sys.exit(control.get("exit_code",0))
+'''
+
+
+def make_repo(root, repo=REPO):
+    """有効なGit断面とoriginを一時領域へ直接用意する。"""
+    root.mkdir()
+    folder = root / ".git"
+    (folder / "objects").mkdir(parents=True)
+    (folder / "refs/heads").mkdir(parents=True)
+    def obj(kind, raw):
+        data = kind.encode() + b" " + str(len(raw)).encode() + b"\0" + raw
+        sha = hashlib.sha1(data).hexdigest()
+        path = folder / "objects" / sha[:2] / sha[2:]
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(zlib.compress(data))
+        return sha
+    tree = obj("tree", b"")
+    commit = obj("commit", f"tree {tree}\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nfixture\n".encode())
+    (folder / "HEAD").write_text("ref: refs/heads/main\n")
+    (folder / "refs/heads/main").write_text(commit + "\n")
+    (folder / "config").write_text(f'[core]\nrepositoryformatversion = 0\n[remote "origin"]\nurl = https://github.com/{repo}.git\n')
+    return root
+
+
+class Integration(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="issue-test-")
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        (self.home / ".local/bin").mkdir(parents=True)
+        self.root = make_repo(self.base / "clone")
+        self.outside = self.base / "outside"
+        self.outside.mkdir()
+        self.bin = self.base / "tools"
+        self.bin.mkdir()
+        for name in ("gh", "codex", "claude"):
+            path = self.bin / name
+            path.write_text(f"#!{sys.executable}\n" + MOCK)
+            path.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), PATH=str(self.bin) + ":/usr/bin:/bin",
+                        IR_FIXTURE=str(self.base), GH_PRIVATE_TEST="hidden", STANDARD_SETTING="keep")
+        self.control()
+        self.write("report.json", REPORT)
+
+    def write(self, name, value):
+        (self.base / name).write_text(json.dumps(value, ensure_ascii=False))
+
+    def control(self, **values):
+        self.write("control.json", values)
+
+    def calls(self):
+        path = self.base / "calls.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def launches(self):
+        return [row for row in self.calls() if row["tool"] in ("codex", "claude")]
+
+    def posts(self):
+        return [row for row in self.calls() if row["args"][:2] == ["issue", "comment"]]
+
+    def invoke(self, *args, expected=0, cwd=None):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], cwd=cwd or self.root,
+                                env=self.env, capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        return result.stdout
+
+    def test_both_clis_all_modes_and_native_resume_without_runner_history(self):
+        for cli in ("codex", "claude"):
+            for mode in ("review", "implement"):
+                for operation in ((), ("--last",), ("--resume", OTHER)):
+                    with self.subTest(cli=cli, mode=mode, operation=operation):
+                        out = self.invoke("1", "--cli", cli, "--mode", mode, *operation)
+                        args = self.launches()[-1]["args"]
+                        if cli == "codex":
+                            self.assertEqual("resume" in args, bool(operation))
+                            self.assertEqual("--last" in args, operation == ("--last",))
+                            self.assertEqual(args[args.index("--sandbox") + 1], "read-only" if mode == "review" else "workspace-write")
+                        else:
+                            self.assertEqual("--continue" in args, operation == ("--last",))
+                            self.assertEqual("--resume" in args, bool(operation) and operation[0] == "--resume")
+                        self.assert_summary(out, "正常終了")
+                        summary = out.split(ISSUE.SUMMARY_RULE)[1].strip().splitlines()
+                        expected = ["Issue Runner 正常終了", "Runner ： " + ISSUE.VERSION,
+                                    "Issue ： https://github.com/fixture/one/issues/1",
+                                    "CLI ： " + ISSUE.LABELS[cli]]
+                        if cli == "claude":
+                            expected.append("観測モデル ： claude-opus-4-20250514")
+                        sid = OTHER if operation[:1] == ("--resume",) else SID
+                        expected.extend(["標準CLIセッション ： " + sid, "CLI終了 ： 0 / PASS",
+                                         "作業結果 ： PASS", "GitHub投稿 ： SUCCESS",
+                                         "報告コメント ： " + reference(identifier=300)])
+                        self.assertEqual(summary[:-2], expected)
+                        self.assertRegex(summary[-2], r"^実行時間 ： \d+\.\d秒$")
+                        self.assertTrue(summary[-1].startswith("終了時刻 ： "), summary[-1])
+        self.assertFalse((self.home / ".local/state").exists())
+        self.assertEqual(len(self.posts()), 12)
+
+    def test_non_git_requires_qualified_issue_and_keeps_current_root(self):
+        self.invoke("1", cwd=self.outside, expected=2)
+        for cli in ("codex", "claude"):
+            self.invoke(REPO + "#1", "--cli", cli, "--last", cwd=self.outside)
+            self.assertEqual(self.launches()[-1]["cwd"], str(self.outside))
+            self.assertEqual("--skip-git-repo-check" in self.launches()[-1]["args"], cli == "codex")
+
+    def test_wrong_git_origin_does_not_fall_back_to_non_git(self):
+        self.invoke("fixture/other#1", expected=2)
+        self.assertEqual(self.launches(), [])
+
+    def test_old_runner_records_are_neither_interpreted_nor_modified(self):
+        directory = self.home / ".local/state/issue/runs"
+        directory.mkdir(parents=True)
+        path = directory / "unreadable-format.json"
+        path.write_text("not JSON; running")
+        self.invoke("1", "--last")
+        self.assertEqual(path.read_text(), "not JSON; running")
+        self.assertEqual(list((self.home / ".local/state/issue").rglob("*")), [directory, path])
+
+    def test_issue_number_state_body_and_url_are_validated(self):
+        for control in ({"number": 2}, {"state": "CLOSED"}, {"body": " "},
+                        {"url": "https://github.com/fixture/other/issues/1"}):
+            self.control(**control)
+            self.invoke("1", expected=2)
+        self.assertEqual(self.launches(), [])
+
+    def test_issue_body_is_passed_verbatim_and_never_reloaded_for_launch(self):
+        body = marked("区分B。必須追補：" + reference(2) + "\r\n#38コメント 7254549213",
+                      "## 旧指示\n" + "\n".join(TECHNICAL_VALUES + SECRET_VALUES) + "\n"
+                      + "長文の指示を渡す。\r\n" * 6000)
+        self.assertGreater(len(body.encode()), 128 * 1024)
+        self.control(body=body)
+        for cli in ("codex", "claude"):
+            before = len(self.calls())
+            self.invoke("1", "--cli", cli)
+            self.assertEqual((self.base / "stdin.txt").read_bytes(), body.encode())
+            calls = self.calls()[before:]
+            self.assertEqual([row["args"][-1] for row in calls if row["args"][:2] == ["issue", "view"]],
+                             ["number,body,state,url", "number,state,url"])
+            self.assertEqual([row["args"][-1] for row in calls if row["args"][0] == "api"],
+                             [f"repos/{REPO}/issues/comments/300"])
+
+    def test_post_target_is_rechecked(self):
+        for control in ({"post_state": "CLOSED"}, {"post_url": "https://github.com/fixture/other/issues/1"}):
+            self.control(**control)
+            self.invoke("1", expected=3)
+            self.assertEqual(self.posts(), [])
+
+    def test_no_comment_list_or_cli_version_probe(self):
+        self.invoke("1")
+        self.assertFalse(any("--paginate" in row["args"] or "--version" in row["args"] for row in self.calls()))
+
+    def test_long_dated_model_identifiers_are_accepted(self):
+        model = "claude-sonnet-4-5-20250929"
+        self.assertGreaterEqual(len(model), 24)
+        for cli in ("codex", "claude"):
+            self.control(observed_model="claude-opus-4-1-20250805")
+            self.invoke("1", "--cli", cli, "--model", model)
+            self.assertIn(model, (self.base / "posted.txt").read_text())
+        self.assertIn("claude-opus-4-1-20250805", (self.base / "posted.txt").read_text())
+
+    def test_observed_secret_never_reaches_terminal_or_post_or_persistent_state(self):
+        secret = "sk-ant-api" + "z" * 40
+        self.control(observed_model=secret)
+        out = self.invoke("1", "--cli", "claude")
+        self.assertNotIn(secret, out)
+        self.assertNotIn(secret, (self.base / "posted.txt").read_text())
+        self.assertEqual(len(self.posts()), 1)
+        self.assertFalse((self.home / ".local/state").exists())
+
+    def test_claude_wrong_result_id_is_not_substituted_from_assistant(self):
+        self.control(result_sid=OTHER)
+        out = self.invoke("1", "--cli", "claude", expected=3)
+        self.assertIn("開始IDが一致しません", out)
+        self.assertEqual(self.posts(), [])
+        self.assertNotIn("未確認の報告本文", out)
+
+    def test_end_event_failures_do_not_change_cli_failure_to_success(self):
+        for cli in ("codex", "claude"):
+            for anomaly in ("missing_terminal", "duplicate_terminal", "failed_event"):
+                if cli == "claude" and anomaly in ("missing_terminal", "failed_event"):
+                    continue
+                with self.subTest(cli=cli, anomaly=anomaly):
+                    self.control(**{anomaly: True})
+                    before = len(self.posts())
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertIn("CLI終了 ： 0 / FAIL", out)
+                    self.assertEqual(len(self.posts()), before + (anomaly == "failed_event"))
+                    if anomaly == "failed_event":
+                        self.assertIn("CLI終了: 0 / FAIL", (self.base / "posted.txt").read_text())
+
+    def test_claude_missing_result_is_not_invented(self):
+        self.control(missing_terminal=True)
+        self.invoke("1", "--cli", "claude", expected=3)
+        self.assertEqual(self.posts(), [])
+
+    def test_missing_start_or_final_never_posts(self):
+        for cli in ("codex", "claude"):
+            for setting in (dict(missing_start=True), dict(bad_report=True, prose="")):
+                self.control(**setting)
+                out = self.invoke("1", "--cli", cli, expected=3)
+                self.assertIn("CLI終了 ： 0 / FAIL", out)
+        self.assertEqual(self.posts(), [])
+
+    def test_safe_report_without_work_result_is_posted_by_both_clis(self):
+        good = "ISSUE_REPORT: " + json.dumps(REPORT)
+        cases = (
+            "通常のMarkdown",
+            "ISSUE_REPORT: {",
+            "ISSUE_REPORT: {}",
+            "ISSUE_REPORT: " + json.dumps(dict(schema_version=True, result="PASS")),
+            "ISSUE_REPORT: " + json.dumps(dict(schema_version=1, result="OTHER")),
+            good + "\n" + good,
+            good + " " + json.dumps(REPORT),
+        )
+        for cli in ("codex", "claude"):
+            for final in cases:
+                with self.subTest(cli=cli, case=cases.index(final)):
+                    self.control(bad_report=True, prose=final)
+                    count = len(self.posts())
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertEqual(len(self.posts()), count + 1)
+                    self.assertIn("CLI終了 ： 0 / PASS", out)
+                    self.assertIn("GitHub投稿 ： SUCCESS", out)
+                    self.assertIn("作業結果 ： 評価不能", out)
+                    self.assertIn("構造化報告 ：", out)
+                    self.assertTrue((self.base / "posted.txt").read_bytes().endswith(final.encode()))
+        self.assertEqual(len(self.posts()), 2 * len(cases))
+
+    def test_nonzero_exit_keeps_work_and_post_result_separate(self):
+        self.control(exit_code=7)
+        out = self.invoke("1", expected=3)
+        self.assertIn("CLI終了 ： 7 / FAIL", out)
+        self.assertIn("作業結果 ： PASS", out)
+        self.assertIn("GitHub投稿 ： SUCCESS", out)
+
+    def test_standard_cli_failure_never_falls_back_or_retries(self):
+        self.control(cli_fail=True)
+        self.invoke("1", "--last", expected=3)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertEqual(self.posts(), [])
+
+    def test_post_states_and_precise_readback_without_retry(self):
+        for control, expected in (("reject", "REJECTED"), ("lost", "投稿結果不明"),
+                                  ("readback_fail", "投稿結果不明"), ("wrong_id", "投稿結果不明"),
+                                  ("wrong_body", "投稿結果不明"), ("nonzero_receipt", "SUCCESS"),
+                                  ("receipt_fragment", "投稿結果不明")):
+            with self.subTest(control=control):
+                before = len(self.posts())
+                self.control(post=control)
+                out = self.invoke("1", expected=0 if expected == "SUCCESS" else 3)
+                self.assertIn("GitHub投稿 ： " + expected, out)
+                self.assertEqual(len(self.posts()), before + 1)
+                if control in ("lost", "readback_fail"):
+                    self.assertIn("gh終了値 1（非0終了）", out)
+                    self.assertIn("stderr 空", out)
+                if expected == "SUCCESS":
+                    self.assertIn("報告コメント ： " + reference(identifier=300), out)
+                    self.assertNotIn("未確認の報告本文", out)
+                else:
+                    self.assertNotIn("報告コメント ：", out)
+                    self.assertIn("未確認の報告本文（秘密検査済み）", out)
+                    self.assertIn("実施内容\nISSUE_REPORT: ", out)
+                    self.assertEqual("受領URL（未照合） ： " in out,
+                                     control in ("readback_fail", "wrong_id", "wrong_body"))
+        self.assertFalse(any("--paginate" in row["args"] for row in self.calls()))
+
+    def test_long_post_rejection_or_missing_receipt_preserves_report_without_retry(self):
+        prose = "日本語の実施記録です。\n" * 1000
+        final = prose + "ISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)
+        for post, status in (("too_long", "REJECTED"), ("lost", "投稿結果不明")):
+            with self.subTest(post=post):
+                before = len(self.calls())
+                self.control(prose=prose, post=post)
+                out = self.invoke("1", expected=3)
+                calls = self.calls()[before:]
+                self.assertEqual(sum(row["tool"] == "codex" for row in calls), 1)
+                self.assertEqual(sum(row["args"][:2] == ["issue", "comment"] for row in calls), 1)
+                self.assertFalse(any(row["args"][0] == "api" for row in calls))
+                body = (self.base / "posted.txt").read_bytes()
+                self.assertTrue(body.endswith(final.encode()))
+                self.assertIn("未確認の報告本文（秘密検査済み）\n" + body.decode() + "\n", out)
+                self.assertIn("CLI終了 ： 0 / PASS", out)
+                self.assertIn("作業結果 ： PASS", out)
+                self.assertIn("GitHub投稿 ： " + status, out)
+                self.assertIn("gh終了値 1（非0終了）", out)
+                self.assertIn("標準CLIの保存済み会話を確認", out)
+                if post == "too_long":
+                    self.assertIn("Body is too long (HTTP 422)", out)
+                else:
+                    self.assertIn("自動再送は行いません", out)
+
+    def test_gh_errors_identify_stage_and_never_echo_stdout_or_retry(self):
+        for stage, label, posting in (("fetch", "Issue取得", "NOT_POSTED"),
+                                      ("precheck", "投稿先の再照合", "NOT_POSTED"),
+                                      ("send", "投稿", "投稿結果不明"),
+                                      ("readback", "投稿の読戻し", "投稿結果不明")):
+            for code in (7, 0):
+                with self.subTest(stage=stage, code=code):
+                    self.control(gh_stage=stage, gh_code=code, gh_stderr="gh: 接続先を確認" if code else "")
+                    posts, launches = len(self.posts()), len(self.launches())
+                    out = self.invoke("1", expected=2 if stage == "fetch" else 3)
+                    self.assertIn(label + " ： ", out)
+                    self.assertIn(f"gh終了値 {code}", out)
+                    self.assertIn("gh: 接続先を確認" if code else "応答解析不成立", out)
+                    if not code:
+                        self.assertIn("stderr 空", out)
+                    self.assertIn("GitHub投稿 ： " + posting, out)
+                    self.assertNotIn("stdout fixture must stay private", out)
+                    self.assertEqual(len(self.posts()) - posts, int(stage in ("send", "readback")))
+                    self.assertEqual(len(self.launches()) - launches, int(stage != "fetch"))
+
+    def test_gh_fetch_checks_complete_stderr_before_display(self):
+        for value in ('gh: ' + 'a'*410 + ' 引用 `"` {"token":"$FIXTURE_REF"}',
+                      "gh: fixture head\npass\nword=fixtureTail", "gh: fixture\x1b[31m",
+                      "gh: fixture ISSUE_REPORT: {}", "gh: GH_CONFIG_DIR=fixture"):
+            with self.subTest(stderr=value):
+                self.control(gh_stage="fetch", gh_code=6, gh_stderr=value)
+                out = self.invoke("1", expected=2)
+                self.assertIn("gh終了値 6", out)
+                self.assertIn(ISSUE.HIDDEN_LINE, out)
+                for fragment in ("fixture", "$FIXTURE_REF", "aaaa", "stdout fixture"):
+                    self.assertNotIn(fragment, out.split("Issue取得 ： ", 1)[-1])
+        self.assertFalse(self.launches() or self.posts())
+
+    def test_identical_reports_from_separate_invocations_are_not_rejected(self):
+        self.invoke("1")
+        self.invoke("1")
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_work_failure_does_not_become_cli_failure(self):
+        value = {**REPORT, "result": "FAIL"}
+        self.write("report.json", value)
+        out = self.invoke("1")
+        self.assertIn("CLI終了 ： 0 / PASS", out)
+        self.assertIn("作業結果 ： 要修正", out)
+        self.assert_summary(out, "要確認")
+
+    def test_model_effort_and_native_argument_boundaries(self):
+        out = self.invoke("1", "--model", "gpt-6.2-sol", "--effort", "high", "--color=never")
+        self.assertIn("CLI ： Codex / モデル指定 gpt-6.2-sol / 推論レベル指定 high", out)
+        args = self.launches()[-1]["args"]
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertIn("--color=never", args)
+        self.invoke("1", "--cli", "claude", "--", "--name", "案 A")
+        self.assertEqual(self.launches()[-1]["args"][-2:], ["--name", "案 A"])
+
+    def test_unknown_argument_is_rejected_without_fetch_or_launch(self):
+        for tz, label, offset in (("Asia/Tokyo", "JST", "+09:00"), ("UTC", "UTC", "+00:00")):
+            with self.subTest(tz=tz):
+                self.env["TZ"] = tz
+                before = int(time.time())
+                out = self.invoke("1", "--not-a-runner-option", expected=2)
+                self.assert_summary(out, "起動前拒否")
+                stamp = out.split("終了時刻 ： ", 1)[1].splitlines()[0]
+                local, zone = stamp.rsplit(" ", 1)
+                self.assertEqual(zone, label)
+                timestamp = datetime.fromisoformat(local + offset).timestamp()
+                self.assertLessEqual(before, timestamp)
+                self.assertLessEqual(timestamp, time.time())
+                self.assertIn("Runner ： " + ISSUE.VERSION, out)
+                self.assertIn("引数確認", out)
+                self.assertNotIn("標準CLIセッション", out)
+                self.assertNotIn("報告コメント", out)
+        self.assertEqual(self.calls(), [])
+
+    def test_temporary_files_are_removed_after_success_and_failure(self):
+        temporary = self.base / "tmp"
+        temporary.mkdir()
+        self.env["TMPDIR"] = str(temporary)
+        self.invoke("1")
+        self.assertEqual(list(temporary.iterdir()), [])
+        self.control(result_sid=OTHER)
+        self.invoke("1", "--cli", "claude", expected=3)
+        self.assertEqual(list(temporary.iterdir()), [])
+
+    def test_sigterm_stops_own_child_and_cleans_temporary_files(self):
+        self.check_signal_cleanup(signal.SIGTERM)
+
+    def test_sighup_stops_own_child_and_cleans_temporary_files(self):
+        self.check_signal_cleanup(signal.SIGHUP)
+
+    def check_signal_cleanup(self, signum):
+        temporary = self.base / "tmp"
+        temporary.mkdir()
+        self.env["TMPDIR"] = str(temporary)
+        self.control(pause=True)
+        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1"], cwd=self.root,
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(150):
+                started = self.base / "started"
+                if started.exists() and started.stat().st_size:
+                    break
+                time.sleep(0.02)
+            child_pid = int(started.read_text())
+            proc.send_signal(signum)
+            self.assertEqual(proc.wait(timeout=8), 130)
+            out, error = proc.communicate(timeout=8)
+            self.assertEqual(proc.returncode, 130, out + error)
+            self.assert_summary(out, "中断")
+            self.assertEqual(list(temporary.iterdir()), [])
+            self.assertEqual(self.posts(), [])
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            if started.exists() and started.stat().st_size:
+                try:
+                    os.kill(int(started.read_text()), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=8)
+
+    def test_event_with_different_session_cannot_publish_codex_final_file(self):
+        self.control(wrong_event_id=True)
+        self.invoke("1", expected=3)
+        self.assertEqual(self.posts(), [])
+
+    def test_secret_model_and_effort_are_delegated_but_not_published(self):
+        secret = "ghp_" + "z" * 40
+        for cli in ("codex", "claude"):
+            out = self.invoke("1", "--cli", cli, "--model", secret, "--effort", secret)
+            self.assertTrue(any(secret in arg for arg in self.launches()[-1]["args"]))
+            self.assertNotIn(secret, out)
+            self.assertNotIn(secret, (self.base / "posted.txt").read_text())
+
+    def test_invalid_resume_does_not_fetch_or_launch_either_cli(self):
+        for cli in ("codex", "claude"):
+            for value in ("", " ", "invalid"):
+                with self.subTest(cli=cli, value=value):
+                    self.invoke("1", "--cli", cli, "--resume=" + value, expected=2)
+        self.assertEqual(self.calls(), [])
+
+    def test_explicit_resume_rejects_different_start_for_both_clis(self):
+        self.control(start_sid=SID)
+        for cli in ("codex", "claude"):
+            out = self.invoke("1", "--cli", cli, "--resume", OTHER, expected=3)
+            self.assertIn("開始セッションIDが一致しません", out)
+            self.assertIn(OTHER, self.launches()[-1]["args"])
+        self.assertEqual(len(self.launches()), 2)
+        self.assertEqual(self.posts(), [])
+
+    def test_normal_execution_ignores_symlink_and_locked_install_directory(self):
+        installed = self.home / ".local/bin"
+        relocated = self.home / "placement"
+        installed.rename(relocated)
+        installed.symlink_to(relocated, target_is_directory=True)
+        fd = os.open(relocated, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for cli in ("codex", "claude"):
+                self.invoke("1", "--cli", cli)
+        finally:
+            os.close(fd)
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_git_subdirectory_and_distinct_push_url_keep_fetch_target(self):
+        config = self.root / ".git/config"
+        with config.open("a") as handle:
+            handle.write("\tpushurl = git@github.com:fixture/other.git\n")
+        cwd = self.root / "subdirectory"
+        cwd.mkdir()
+        self.invoke("1", cwd=cwd)
+        self.assertEqual(self.launches()[-1]["cwd"], str(cwd))
+        self.assertEqual(self.posts()[0]["args"][4], "github.com/" + REPO)
+
+    def test_model_alias_and_length_boundary_reach_both_cli_and_publication(self):
+        for cli, model in (("claude", "sonnet[1m]"), ("codex", "x" * 200)):
+            with self.subTest(cli=cli):
+                self.control(observed_model=model)
+                self.invoke("1", "--cli", cli, "--model", model)
+                self.assertIn(model, self.launches()[-1]["args"])
+                self.assertIn(model, (self.base / "posted.txt").read_text())
+
+    def test_cli_value_structure_is_checked_and_meaning_is_delegated(self):
+        for cli in ("codex", "claude"):
+            native = "--name" if cli == "claude" else "--color"
+            for flag, value in (("--model", ""), ("--model", "-injected"), ("--model", "x" * 201),
+                                ("--model", "model\nforged"), ("--effort", ""), (native, "名前\x1b[31m")):
+                with self.subTest(cli=cli, flag=flag, value=value):
+                    self.invoke("1", "--cli", cli, flag + "=" + value, expected=2)
+        self.assertEqual(self.calls(), [])
+        for cli in ("codex", "claude"):
+            self.invoke("1", "--cli", cli, "--model", "モデル[other]", "--effort", "custom:level")
+            args = self.launches()[-1]["args"]
+            self.assertIn("モデル[other]", args)
+            self.assertTrue(any("custom:level" in arg for arg in args))
+
+    def test_diagnostics_and_progress_hide_known_signatures(self):
+        signature = "ghp_" + "X" * 40
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                self.control(progress="前段 " + signature + " \x1b 後段", exit_code=7)
+                out = self.invoke("1", "--cli", cli, expected=3)
+                self.assertNotIn(signature, out)
+                self.assertNotIn("X" * 24, out)
+                self.assertNotIn("\x1b", out)
+                self.assertNotIn("非JSON", out)
+                self.assertNotIn("前段", out)
+                self.assertNotIn("後段", out)
+                self.assertIn(ISSUE.HIDDEN_LINE, out)
+                self.assertIn("試験成功" if cli == "codex" else "Claude 処理開始", out)
+
+    def test_punctuated_credentials_hide_whole_output_and_refuse_publication(self):
+        value = "合成前段 password=fixtureHead!mark:fixtureTail 合成後段"
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                self.control(progress=value, prose=value + "\n", observed_model=value)
+                out = self.invoke("1", "--cli", cli, "--model", value, expected=3)
+                self.assertIn(ISSUE.HIDDEN_LINE, out)
+                self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+                self.assertNotIn("観測モデル ：", out)
+                self.assertNotIn("モデル指定 ", out)
+                for part in ("合成前段", "fixtureHead", "fixtureTail", "合成後段"):
+                    self.assertNotIn(part, out)
+        self.assertFalse(self.posts())
+
+    def test_typed_null_round_trip_and_credential_strings(self):
+        nested = [{"任意": {"access_token": None}}, {"token": None}]
+        markdown = "```json\n" + json.dumps(nested, ensure_ascii=False, indent=2) + "\n```\n"
+        shell = '設定例\n```sh\napi_key="$RUNTIME_KEY"\n```\n'
+        final = shell + markdown + "ISSUE_REPORT: " + json.dumps({**REPORT, "任意": nested}, ensure_ascii=False)
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                self.control(bad_report=True, prose=final)
+                before = len(self.calls())
+                out = self.invoke("1", "--cli", cli)
+                self.assertIn("GitHub投稿 ： SUCCESS", out)
+                calls = self.calls()[before:]
+                self.assertEqual(sum(r["args"][:2] == ["issue", "comment"] for r in calls), 1)
+                self.assertEqual(sum(r["args"][:1] == ["api"] for r in calls), 1)
+                self.assertTrue((self.base / "posted.txt").read_bytes().endswith(final.encode()))
+                count = len(self.posts())
+                for field in ({"token": "null"}, {"任意": [{"password": "fake!tail"}]},
+                              {"入れ子": [{"api_key": "$RUNTIME_KEY"}]}):
+                    unsafe = markdown + "ISSUE_REPORT: " + json.dumps({**REPORT, "detail": field})
+                    self.control(bad_report=True, prose=unsafe, progress=json.dumps(field))
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+                    self.assertNotIn(json.dumps(field), out)
+                    self.assertNotIn("fake!tail", out)
+                    self.assertNotIn("$RUNTIME_KEY", out)
+                self.assertEqual(len(self.posts()), count)
+
+    def test_inline_json_after_prose_quote_in_progress_and_publication(self):
+        prefix = '引用符 `"` の後の例 '
+        for cli in ("codex", "claude"):
+            for hidden, literal in ((True, '"$FIXTURE_REF"'), (False, 'null')):
+                sample = prefix + r'{"\u0074oken":' + literal + '}'
+                final = sample + "\nISSUE_REPORT: " + json.dumps(REPORT)
+                with self.subTest(cli=cli, hidden=hidden):
+                    self.control(bad_report=True, prose=final, progress=sample)
+                    before = len(self.calls())
+                    out = self.invoke("1", "--cli", cli, expected=3 if hidden else 0)
+                    calls = [r["args"] for r in self.calls()[before:]]
+                    self.assertEqual(sum(a[:2] == ["issue", "comment"] for a in calls), int(not hidden))
+                    self.assertEqual(sum(a[:1] == ["api"] for a in calls), int(not hidden))
+                    if hidden:
+                        self.assertIn(ISSUE.HIDDEN_LINE, out)
+                        self.assertNotIn("$FIXTURE_REF", out)
+                        self.assertNotIn(prefix, out)
+                    else:
+                        self.assertIn(sample, out)
+                        self.assertIn("GitHub投稿 ： SUCCESS", out)
+                        self.assertTrue((self.base / "posted.txt").read_bytes().endswith(final.encode()))
+
+    def test_ambiguous_termination_does_not_publish_either_cli(self):
+        for cli in ("codex", "claude"):
+            for case in ("duplicate_terminal", "contradictory_terminal", "missing_terminal", "malformed_event",
+                         "oversize", "oversize_eof"):
+                with self.subTest(cli=cli, case=case):
+                    self.control(**({"oversize": True, "oversize_eof": True} if case == "oversize_eof"
+                                    else {case: True}))
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertIn("作業結果 ： 評価不能", out)
+                    self.assertIn("CLI終了 ： 0 / FAIL", out)
+                    self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+                    self.assertNotIn("未確認の報告本文", out)
+        self.assertEqual(self.posts(), [])
+
+    def test_claude_result_missing_id_or_body_cannot_use_assistant_message(self):
+        for case in ("missing_result_id", "bad_result"):
+            self.control(**{case: True})
+            out = self.invoke("1", "--cli", "claude", expected=3)
+            self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+        self.assertEqual(self.posts(), [])
+
+    def test_secret_after_long_report_text_is_refused_without_disclosure(self):
+        prose = "日本語の実施記録です。\n" * 1000
+        escaped_secret = r"\u0067" + SECRET_VALUES[5][1:]
+        raw = json.dumps({**REPORT, "evidence": [{"detail": prose}]}, ensure_ascii=False)
+        raw = raw[:-1] + ',"note":"' + escaped_secret + '"}'
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                self.control(raw_report=raw)
+                out = self.invoke("1", "--cli", cli, expected=3)
+                self.assertIn("秘密検査に抵触しました", out)
+                self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+                self.assertNotIn("ISSUE_REPORT:", out)
+                self.assertNotIn(escaped_secret, out)
+        self.assertEqual(self.posts(), [])
+
+    def test_whole_markdown_is_posted_and_read_back_once_by_both_clis(self):
+        sha = hashlib.sha256(b"fixture").hexdigest()
+        name = "formal_dashboard_operations.py"
+        path = "/tmp/fixture/" + name
+        distribution = (SCRIPT.parent / "README.md").read_text().split("```sh", 1)[1].split("```", 1)[0]
+        prose = (
+            "# 合成の技術報告\r\n\r\n"
+            + "\r\n".join(TECHNICAL_VALUES) + "\r\n\r\n"
+            "| ファイル | SHA256 |\r\n| --- | --- |\r\n"
+            f"| `{path}` | `{sha}` |\r\n\r\n"
+            f"標準CLIセッションID: `{SID}`\r\n\r\n"
+            f"```sh\r\nscript_sha256='{sha}'\r\n"
+            f"printf '%s  %s\\n' \"$script_sha256\" '{path}' | sha256sum -c\r\n"
+            "sha256sum ./issue\r\n"
+            "```\r\n\r\n"
+            f"```sh{distribution}```\n\n")
+        suffix = "\r\n\r\n"
+        report = {**REPORT, "evidence": [{"name": name, "path": path}],
+                  "deliverables": [{"detail": TECHNICAL_VALUES[0]}],
+                  "verification": {"notes": [TECHNICAL_VALUES[1], path, sha, SID, TECHNICAL_VALUES[-1]]}}
+        self.write("report.json", report)
+        raw = json.dumps(report, ensure_ascii=False)
+        self.control(prose=prose, suffix=suffix)
+        for cli in ("codex", "claude"):
+            before = len(self.calls())
+            out = self.invoke("1", "--cli", cli, "--model", "fixture-model", "--effort", "high")
+            body = (self.base / "posted.txt").read_bytes().decode()
+            self.assertTrue(body.endswith(prose + "ISSUE_REPORT: " + raw + suffix))
+            self.assertEqual(body.count("ISSUE_REPORT:"), 1)
+            self.assertNotIn("全体結果\n", body)
+            self.assertNotIn(prose.splitlines()[0], out)
+            self.assertNotIn(sha, out)
+            self.assert_summary(out, "正常終了")
+            self.assertIn("Issue ： https://github.com/fixture/one/issues/1", out)
+            self.assertIn(f"CLI ： {ISSUE.LABELS[cli]} / モデル指定 fixture-model / 推論レベル指定 high", out)
+            self.assertIn("標準CLIセッション ： " + SID, out)
+            self.assertIn("報告コメント ： " + reference(identifier=300), out)
+            self.assertIn("実行時間 ： ", out)
+            self.assertEqual("観測モデル ： claude-opus-4-20250514" in out, cli == "claude")
+            calls = self.calls()[before:]
+            self.assertEqual(sum(row["args"][:2] == ["issue", "comment"] for row in calls), 1)
+            self.assertEqual(sum(row["args"][-1] == f"repos/{REPO}/issues/comments/300" for row in calls), 1)
+
+    def test_unsafe_full_response_is_not_sent_or_echoed_by_either_cli(self):
+        sha = hashlib.sha256(b"credential fixture").hexdigest()
+        name = "test_collector_owner_ledger_registration.py"
+        for cli in ("codex", "claude"):
+            for prose, hidden, reason in (
+                (f"export API_TOKEN='{sha}'\n", sha, "秘密検査"),
+                (f'```json\n{{"password": "{name}"}}\n```\n', name, "秘密検査"),
+                (f"--api-key '{name}'\n", name, "秘密検査"),
+                (f"https://git:{OTHER}@example.invalid/\n", OTHER, "秘密検査"),
+                (f'API_TOKEN_SHA256="{sha}"\n', sha, "秘密検査"),
+                (f"Authorization: Bearer {OTHER}\n", OTHER, "秘密検査"),
+                ("-----BEGIN PRIVATE KEY-----\n合成内容\n", "合成内容", "秘密検査"),
+                ("表示不可\x1b\n", "表示不可", "制御文字"),
+            ):
+                with self.subTest(cli=cli, reason=reason):
+                    self.control(prose=prose)
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertIn(reason, out)
+                    self.assert_summary(out, "要確認")
+                    self.assertIn("項目 Markdown", out)
+                    self.assertIn("標準CLIセッション ： " + SID, out)
+                    self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+                    self.assertIn("CLI終了 ： 0 / PASS", out)
+                    self.assertNotIn("未確認の報告本文", out)
+                    self.assertNotIn(prose.strip(), out)
+                    self.assertNotIn(hidden, out)
+        self.assertEqual(self.posts(), [])
+
+    def test_nested_or_invalid_json_cannot_send_secrets(self):
+        escaped = r"\u0067" + SECRET_VALUES[5][1:]
+        cases = (
+            'ISSUE_REPORT: {"result":"PASS","schema_version":1,"任意":[{"任意":["' + escaped + '"]}]}',
+            'ISSUE_REPORT: {"任意":{"' + escaped + '":"値"}}',
+            'ISSUE_REPORT: {"result":"PASS","schema_version":1,"x":"' + escaped + '","x":"上書き"}',
+            'ISSUE_REPORT: {"evidence":{"\\u0070assword":"' + FINGERPRINT + '"}}',
+            'ISSUE_REPORT: {"未閉鎖": "' + escaped + '"',
+            'ISSUE_REPORT: {"未閉鎖": ' + SECRET_VALUES[5],
+            "前段\n" + ' ```json\n{"任意":"' + escaped + '"}\n```',
+        )
+        for cli in ("codex", "claude"):
+            for index, final in enumerate(cases):
+                with self.subTest(cli=cli, case=index):
+                    self.control(bad_report=True, prose=final)
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertIn("秘密検査に抵触しました", out)
+                    self.assertIn("GitHub投稿 ： NOT_POSTED", out)
+                    self.assertIn("標準CLIの保存済み会話を確認", out)
+                    self.assertNotIn(SECRET_VALUES[5], out)
+                    self.assertNotIn(escaped, out)
+                    self.assertNotIn(FINGERPRINT, out)
+                    self.assertNotIn("未確認の報告本文", out)
+                    self.assert_summary(out, "要確認")
+        self.assertEqual(self.posts(), [])
+        self.assertFalse((self.base / "posted.txt").exists())
+
+    def test_legacy_json_only_report_still_posts_and_reads_back(self):
+        self.control(prose="")
+        out = self.invoke("1")
+        body = (self.base / "posted.txt").read_bytes().decode()
+        self.assertTrue(body.endswith("ISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)))
+        self.assertIn("報告コメント ： " + reference(identifier=300), out)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_long_reports_keep_full_header_original_and_readback_for_both_clis(self):
+        report = {**REPORT, "evidence": [{"detail": "詳細な日本語報告" * 90_000}],
+                  "verification": {"notes": ["検証済み"] * 1000}}
+        raw = json.dumps(report, ensure_ascii=False)
+        self.assertGreater(len(raw.encode()), 2 * 1024 * 1024)
+        cases = [sized_response(7950, 7950), sized_response(8001, 8001), sized_response(7900, 24001),
+                 "実施内容\nISSUE_REPORT: " + raw + "\r\n"]
+        for cli in ("codex", "claude"):
+            for final in cases:
+                with self.subTest(cli=cli, bytes=len(final.encode())):
+                    before = len(self.calls())
+                    self.control(bad_report=True, prose=final)
+                    out = self.invoke("1", "--cli", cli, "--model", "fixture-model", "--effort", "high")
+                    header, original = (self.base / "posted.txt").read_bytes().split(b"\n\n", 1)
+                    self.assertTrue(original == final.encode(), "報告の原文が一致しません")
+                    label = ISSUE.LABELS[cli]
+                    lines = header.decode().splitlines()
+                    self.assertRegex(lines[4], r"^- 実行時間: \d+\.\d秒$")
+                    del lines[4]
+                    expected = [f"{label} CLI実行報告（Issue #1）", f"- 対象: {REPO}#1",
+                                f"- {label} CLI終了: 0 / PASS", "- 作業結果: PASS",
+                                "- 標準CLIセッション: " + SID, "- モデル指定: fixture-model",
+                                "- 推論レベル指定: high"]
+                    if cli == "claude":
+                        expected.append("- 観測モデル: claude-opus-4-20250514")
+                    self.assertEqual(lines, expected)
+                    self.assertIn("GitHub投稿 ： SUCCESS", out)
+                    calls = self.calls()[before:]
+                    self.assertEqual(sum(row["args"][:2] == ["issue", "comment"] for row in calls), 1)
+                    self.assertEqual(sum(row["args"][-1] == f"repos/{REPO}/issues/comments/300" for row in calls), 1)
+
+    def test_codex_uses_final_file_independently_of_event_message(self):
+        final = "ファイル正本\nISSUE_REPORT: " + json.dumps(REPORT)
+        for settings in (dict(codex_message="別の応答"), dict(missing_response=True), dict(duplicate_response=True)):
+            self.control(codex_final=final, **settings)
+            out = self.invoke("1")
+            body = (self.base / "posted.txt").read_bytes().decode()
+            self.assertTrue(body.endswith(final))
+            self.assertNotIn("別の応答", out + body)
+        self.control(codex_final="")
+        self.invoke("1", expected=3)
+        self.assertEqual(len(self.posts()), 3)
+
+    def assert_summary(self, output, title):
+        lines = output.rstrip().splitlines()
+        start = lines.index(ISSUE.SUMMARY_RULE)
+        self.assertEqual(lines.count(ISSUE.SUMMARY_RULE), 2)
+        self.assertEqual(lines[start + 1], "Issue Runner " + title)
+        stamps = [line for line in lines[start:] if line.startswith("終了時刻 ： ")]
+        self.assertEqual(len(stamps), 1)
+        self.assertRegex(stamps[0], r"^終了時刻 ： \d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+$")
+        self.assertEqual(lines[-1], ISSUE.SUMMARY_RULE)
+
+
+
+class Contracts(unittest.TestCase):
+    def test_strict_origin_and_reference_forms(self):
+        for value in ("https://github.com/Fixture/One.git", "git@github.com:fixture/one.git",
+                      "ssh://git@github.com/fixture/one", "ssh://git@github.com:22/fixture/one"):
+            self.assertEqual(ISSUE.origin_repo(value), REPO)
+        for value in ("https://a@github.com/fixture/one", "git@github.com:/fixture/one",
+                      "https://github.com/fixture/%6fne", "https://github.com/fixture/one?x=1",
+                      "https://github.com/fixture/../one", "https://github.com/fixture/one.git.git",
+                      "https://github.com/fixture/.git"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ISSUE.origin_repo(value)
+        self.assertEqual(ISSUE.issue_ref("1"), (None, 1))
+        self.assertEqual(ISSUE.issue_ref("Fixture/One#1"), (REPO, 1))
+        self.assertEqual(ISSUE.issue_ref("https://github.com/fixture/one/issues/1"), (REPO, 1))
+        for value in ("01", REPO + "#0", REPO + "#1 ", "https://github.com/fixture/one/pull/1",
+                      "https://github.com/fixture/one/issues/1#issuecomment-1"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ISSUE.issue_ref(value)
+
+    def test_work_result_uses_only_a_unique_final_marker_and_two_keys(self):
+        line = "ISSUE_REPORT: " + json.dumps(REPORT)
+        for final in (line, "本文\n" + line + "\r\n",
+                      "```json\n" + line + "\n```\n説明\n" + line,
+                      "    " + line + "\n\n" + line,
+                      'ISSUE_REPORT: {"schema_version":1,"result":"PASS","evidence":[{"name":"資料"}]}'):
+            self.assertEqual(ISSUE.parse_report(final), "PASS")
+        for final, code in ((line + "\n追記", "format"), (line + "\n" + line, "multiple_reports"),
+                            ("~~~json\n" + line + "\n~~~", "missing_report"), ("> " + line, "format"),
+                            ("ISSUE_REPORT: {", "json"), ("ISSUE_REPORT: []", "structure"),
+                            ('ISSUE_REPORT: {"schema_version":1,"result":"PASS","result":"FAIL"}', "json")):
+            with self.subTest(code=code), self.assertRaises(ISSUE.ReportError) as exc:
+                ISSUE.parse_report(final)
+            self.assertEqual(exc.exception.code, code)
+        for value, field in (({"result": "PASS"}, "$.schema_version"),
+                             ({"schema_version": 1.0, "result": "PASS"}, "$.schema_version"),
+                             ({"schema_version": 2, "result": "PASS"}, "$.schema_version"),
+                             ({"schema_version": 1}, "$.result"),
+                             ({"schema_version": 1, "result": []}, "$.result")):
+            with self.subTest(field=field), self.assertRaises(ISSUE.ReportError) as exc:
+                ISSUE.parse_report("ISSUE_REPORT: " + json.dumps(value))
+            self.assertEqual((exc.exception.code, exc.exception.field), ("value", field))
+        for result in ISSUE.RESULTS:
+            self.assertEqual(ISSUE.parse_report("ISSUE_REPORT: " + json.dumps({**REPORT, "result": result})), result)
+
+    def test_final_send_and_display_share_concrete_secret_rules(self):
+        for index, value in enumerate(TECHNICAL_VALUES):
+            with self.subTest(accepted=index):
+                self.assertEqual(ISSUE.publication_bytes(value), value.encode())
+                self.assertEqual(ISSUE.terminal_text(value), value)
+                self.assertEqual(ISSUE.cli_diagnostic("warning: " + value), "warning: " + value)
+                final = "ISSUE_REPORT: " + json.dumps({**REPORT, "任意": {"入れ子": [value]}})
+                self.assertEqual(ISSUE.publication_bytes(final), final.encode())
+        secrets = list(zip(SECRET_VALUES, (FINGERPRINT, FILE_NAME, FILE_NAME, SID, SID, *SECRET_VALUES[5:]),
+                           strict=True)) + [
+            (f'password="文言 {FILE_NAME}"', FILE_NAME),
+            (f'password="文言 {FILE_NAME}', FILE_NAME),
+            (f"Cookie: first=abc; second={SID}", SID),
+            (f"Authorization: Basic {FINGERPRINT}", FINGERPRINT),
+            (f"-----BEGIN PRIVATE KEY-----\n{FINGERPRINT}\n-----END PRIVATE KEY-----", FINGERPRINT),
+        ]
+        for index, (value, hidden) in enumerate(secrets):
+            with self.subTest(refused=index), mock.patch.object(ISSUE, "gh") as gh:
+                with self.assertRaises(ISSUE.ReportError) as exc:
+                    ISSUE.post_report(None, {}, None, value)
+                self.assertEqual(exc.exception.code, "secret")
+                self.assertNotIn(hidden, str(exc.exception))
+                self.assertNotIn(hidden, ISSUE.terminal_text(value))
+                self.assertNotIn(hidden, ISSUE.cli_diagnostic("warning: " + value))
+                gh.assert_not_called()
+
+    def test_json_null_requires_a_valid_container_and_preserves_key_context(self):
+        for data in ('{"token":null}', r'[{"\u0074oken":null}]',
+                     '本文 {"token":null} と {"password":null}'):
+            self.assertEqual(ISSUE.publication_bytes(data), data.encode())
+            self.assertEqual(ISSUE.terminal_text(data), data)
+        for data in (r'[{"\u0074oken":"\u0024{RUNTIME_KEY}"}]', '{"token":"$RUNTIME_KEY",}',
+                     '{"token":null,}', '{"token":null', '{"token":\n null,}', 'token=null',
+                     r'{"\u0074oken":"null"}', '{"token":null,"password":"fixture"}',
+                     r'{"token":null,"note":"\u0067' + SECRET_VALUES[5][1:] + '"}'):
+            with self.subTest(data=data), self.assertRaises(ISSUE.ReportError):
+                ISSUE.publication_bytes(data)
+            self.assertEqual(ISSUE.terminal_text(data), ISSUE.HIDDEN_LINE)
+
+    def test_json_boundaries_in_mixed_text(self):
+        safe = json.dumps({"note": '説明 {"token":"$EXAMPLE"} と " 引用', "token": None})
+        unsafe = r'[{"任意":{"\u0074oken":"\u0024{EXAMPLE}"}}]'
+        for prefix in ('', '記号 `"` ', '"説明" ', '" [broken] {} ', '前文\n```json\n', '{"broken": '):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(ISSUE.has_secret(prefix + unsafe + ' 続き "'))
+        for tail in (unsafe, SECRET_VALUES[5], r'{"note":"\u0067' + SECRET_VALUES[5][1:] + '"}'):
+            self.assertTrue(ISSUE.has_secret('引用 " ' + safe + " " + tail))
+        for value in ('記号 " ' + safe, safe + ' 後ろの "', '{"note":"' + FILE_NAME + '"} ' + safe,
+                      '記号 " ' + safe + '\n```sh\napi_key="${RUNTIME_KEY}"\n```'):
+            self.assertEqual(ISSUE.publication_bytes(value), value.encode())
+
+    def test_json_candidate_scan_skips_consumed_values_and_bounds_retries(self):
+        decode = json.JSONDecoder.raw_decode
+        nested = json.dumps([{"note": '引用 {"token":"$EXAMPLE"}', "token": None}])
+        with mock.patch.object(json.JSONDecoder, "raw_decode", autospec=True, side_effect=decode) as reader:
+            self.assertFalse(ISSUE.has_secret('記号 " ' + (nested + " ") * 100))
+            self.assertEqual(sum(call.args[1].startswith(("[", "{")) for call in reader.call_args_list), 100)
+            reader.reset_mock()
+            ambiguous = "[" * 200 + '{"note":"' + "a" * 4000
+            self.assertTrue(ISSUE.has_secret(ambiguous))
+            large_windows = [len(call.args[1]) for call in reader.call_args_list if len(call.args[1]) > 256]
+            self.assertLessEqual(sum(large_windows), 8 * len(ambiguous))
+        for padding in range(240, 258):
+            value = '{"note":"' + 'x' * padding + r'\u65e5\u672c","token":null}'
+            self.assertFalse(ISSUE.has_secret(value))
+            self.assertTrue(ISSUE.has_secret(value.replace("null", '"$EXAMPLE"')))
+
+    def test_split_display_and_diagnostic_keep_no_credential_fragments(self):
+        pieces = ["password=fixtureHead:", "fixtureTail"]
+        parts = [dict(type="text", text=part) for part in pieces]
+        for kind, content in (("assistant", parts), ("user", [dict(type="tool_result", content=parts)]),
+                              ("user", [dict(type="tool_result", content=p) for p in pieces])):
+            with redirect_stdout(io.StringIO()) as output:
+                ISSUE.claude_event(dict(type=kind, message=dict(content=content)))
+            self.assertIn(ISSUE.HIDDEN_LINE, output.getvalue())
+            for part in pieces:
+                self.assertNotIn(part, output.getvalue())
+        value = "".join(pieces)
+        self.assertEqual(ISSUE.cli_diagnostic("warning: " + value), ISSUE.HIDDEN_LINE)
+        self.assertEqual(ISSUE.terminal_text(ISSUE.error_text(ISSUE.Refused(value))), ISSUE.HIDDEN_LINE)
+        self.assertFalse(ISSUE.public_metadata(value))
+
+    def test_codex_event_displays_all_safe_items_or_one_notice(self):
+        for kind, collection, field in (("file_change", "changes", "path"), ("todo_list", "items", "text")):
+            for values, hidden in ((["docs/README.md", "試験完了"], False),
+                                   (["password=fixtureHead!:", "fixtureTail"], True),
+                                   (["pass", "word=", "fixtureHead!:fixtureTail"], True)):
+                with self.subTest(kind=kind, hidden=hidden), redirect_stdout(io.StringIO()) as output:
+                    item = {"type": kind, collection: [{field: v} for v in values]}
+                    ISSUE.codex_event(dict(type="item.completed", item=item))
+                    shown = output.getvalue()
+                    self.assertEqual(shown.count(ISSUE.HIDDEN_LINE), int(hidden))
+                    for fragment in values:
+                        self.assertEqual(fragment in shown, not hidden)
+
+    def test_sensitive_event_text_is_truncated(self):
+        for value in ('前段\nISSUE_REPORT: {"a":"値"}\n続き',
+                      '前段\nJSON {"schema_version":1}\n続き',
+                      '前段\n値: {\\"schema_version\\":1}\n続き'):
+            self.assertEqual(ISSUE.terminal_text(value), "前段")
+        self.assertEqual(ISSUE.terminal_text("a\x1b[31m\ud800"), "a?[31m?")
+    def test_public_metadata_does_not_infer_model_format(self):
+        self.assertTrue(ISSUE.public_metadata("provider/モデル[year]"))
+        for value in ("x" * 201, "model\nforged", "sk-ant-api" + "x" * 40):
+            self.assertFalse(ISSUE.public_metadata(value))
+
+    def test_bounded_lines_keep_utf8_and_discard_entire_oversize_line(self):
+        limit = 8
+        line = "日本a\n".encode()
+        class Stream(io.BytesIO):
+            def readline(self, size):
+                if not 0 < size <= limit + 1:
+                    raise AssertionError(size)
+                return super().readline(size)
+        value = line + b"x" * 8 + b"\n" + "𠮷\n".encode() + b"x" * 100 + b"\n" + line + b"a" * 100
+        self.assertEqual(list(ISSUE.bounded_lines(Stream(value), limit)),
+                         [line, None, "𠮷\n".encode(), None, line, None])
+        self.assertEqual(list(ISSUE.bounded_lines(Stream(b"a" * 8), limit)), [b"a" * 8])
+
+    def test_post_timeout_reads_back_only_complete_matching_receipts_without_retry(self):
+        url = reference(identifier=300)
+        body = "報告\n"
+        row = {"id": 300, "html_url": url, "body": body,
+               "issue_url": f"https://api.github.com/repos/{REPO}/issues/1"}
+        options = SimpleNamespace(number=1)
+        target = SimpleNamespace(repo=REPO)
+        for name, receipt, readback, expected in (
+            ("consistent", url + "\n", row, "SUCCESS"),
+            ("fragment", url[:-1], None, ISSUE.UNKNOWN),
+            ("no_line_ending", url, None, ISSUE.UNKNOWN),
+            ("wrong_issue", reference(2, 300) + "\n", None, ISSUE.UNKNOWN),
+            ("wrong_repo", reference(1, 300, "fixture/other") + "\n", None, ISSUE.UNKNOWN),
+            ("wrong_body", url + "\n", {**row, "body": "不一致"}, ISSUE.UNKNOWN),
+            ("wrong_id", url + "\n", {**row, "id": 301}, ISSUE.UNKNOWN),
+            ("wrong_issue_url", url + "\n", {**row, "issue_url": reference(2)}, ISSUE.UNKNOWN),
+            ("readback_failed", url + "\n", {}, ISSUE.UNKNOWN),
+        ):
+            responses = [subprocess.TimeoutExpired(["gh"], 40, output=receipt.encode())]
+            if readback is not None:
+                responses.append(subprocess.CompletedProcess([], int(not readback), json.dumps(readback).encode()))
+            with self.subTest(case=name), mock.patch.object(ISSUE, "read_issue"), \
+                 mock.patch.object(ISSUE, "gh", side_effect=responses) as gh:
+                item = {}
+                ISSUE.post_report(options, item, target, body)
+                self.assertEqual(item["posting"], expected)
+                self.assertEqual(gh.call_count, len(responses))
+                self.assertEqual(gh.call_args_list[0].args[:2], ("issue", "comment"))
+                if readback is not None:
+                    self.assertEqual(gh.call_args_list[1].args[-1], f"repos/{REPO}/issues/comments/300")
+                    if expected == ISSUE.UNKNOWN:
+                        self.assertIn("送信時はgh timeout", item["error"])
+
+    def test_gh_transport_errors_preserve_stage_and_uncertain_send(self):
+        options, target = SimpleNamespace(number=1), SimpleNamespace(repo=REPO)
+        issue = {"number": 1, "state": "OPEN", "url": reference().split("#")[0]}
+        checked = subprocess.CompletedProcess([], 0, json.dumps(issue).encode(), b"")
+        sent = subprocess.CompletedProcess([], 0, (reference(identifier=300) + "\n").encode(), b"")
+        for error, expected in ((FileNotFoundError("fixture private"), "gh起動不能"),
+                                (subprocess.TimeoutExpired(["fixture private"], 40, output=b"fixture",
+                                                           stderr=b"HTTP 403 fixture"), "gh timeout")):
+            for stage, replies in (("Issue取得", [error]), ("投稿先の再照合", [error]),
+                                   ("投稿", [checked, error]), ("投稿の読戻し", [checked, sent, error])):
+                with self.subTest(error=expected, stage=stage), \
+                     mock.patch.object(ISSUE, "run", side_effect=replies) as run:
+                    item = {"stage": "Issue取得", "posting": "NOT_POSTED"}
+                    try:
+                        if stage == "Issue取得":
+                            ISSUE.read_issue(target, 1)
+                        else:
+                            ISSUE.post_report(options, item, target, "試験報告")
+                    except ISSUE.Refused as exc:
+                        item["error"] = str(exc)
+                    self.assertEqual(item["stage"], stage)
+                    self.assertIn(expected, item["error"])
+                    self.assertNotIn("fixture", item["error"])
+                    self.assertNotIn("HTTP 403", item["error"])
+                    self.assertEqual(item["posting"], ISSUE.UNKNOWN if len(replies) > 1 else "NOT_POSTED")
+                    self.assertEqual(run.call_count, len(replies))
+
+    def test_gh_stderr_limits_only_checked_single_lines(self):
+        self.assertEqual(ISSUE.gh_stderr(b"gh: status\r\n"), "gh: status")
+        self.assertEqual(ISSUE.gh_stderr(b""), "空")
+        self.assertEqual(ISSUE.gh_stderr(b"a"*401), "a"*399 + "…")
+        for raw in (b"a"*ISSUE.GH_STDERR_BYTE_LIMIT + b"x", b"\xff", b"a\x00b", b"x\ny"):
+            self.assertEqual(ISSUE.gh_stderr(raw), ISSUE.HIDDEN_LINE)
+
+
+class InstallationGuide(unittest.TestCase):
+    """READMEの初回・更新共通の配置コマンドを一時HOMEで実行する。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="issue-guide-")
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.source = self.home / ".local/src/issue-runner/issue"
+        self.source.parent.mkdir(parents=True)
+        shutil.copy2(SCRIPT, self.source)
+        self.destination = self.home / ".local/bin/issue"
+        doc = SCRIPT.with_name("README.md").read_text()
+        self.block = doc.split("## 4. インストール\n", 1)[1].split("```sh\n", 1)[1].split("\n```", 1)[0]
+
+    def invoke(self, shell):
+        args = ["--noprofile", "--norc"] if shell == "bash" else ["-f"]
+        return subprocess.run([shell, *args, "-c", self.block], cwd=self.home,
+                              env=dict(os.environ, HOME=str(self.home), PATH="/usr/bin:/bin"),
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=15)
+
+    def test_common_command_installs_and_overwrites(self):
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(shell)
+                for operation in ("初回", "更新"):
+                    if operation == "更新":
+                        self.destination.write_bytes(b"old")
+                    result = self.invoke(shell)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), "Issue Runner " + ISSUE.VERSION)
+                    self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
+                    self.assertEqual(self.destination.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
+                self.destination.unlink()
+                self.destination.parent.rmdir()
+
+    def test_failed_version_check_can_be_repaired_by_reinstalling(self):
+        for shell in ("bash", "zsh"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(shell)
+                self.destination.parent.mkdir(exist_ok=True)
+                self.destination.write_bytes(b"old")
+                self.source.write_bytes(b"#!/usr/bin/env python3\nif (\n")
+                self.assertNotEqual(self.invoke(shell).returncode, 0)
+                self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
+                shutil.copy2(SCRIPT, self.source)
+                self.assertEqual(self.invoke(shell).returncode, 0)
+                self.assertEqual(self.destination.read_bytes(), SCRIPT.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

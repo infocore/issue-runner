@@ -1,0 +1,15 @@
+# 旧Runnerの監査資料と配布用生成物
+/evidence/
+/candidates/
+/help.txt
+/dist.sh
+
+# ローカルのツール設定
+/.aws/
+/.codex/
+/.agents/
+
+# Pythonのバイトコード
+__pycache__/
+*.pyc
+*.pyo
