@@ -28,8 +28,8 @@
     dontAskを指定する。実効権限はCLIとOSに従い、ClaudeのplanはOSの書込禁止を保証しない。
 
 結果の見方
-    「CLI終了 0 / PASS」でも「作業結果」が未完了の場合がある。「GitHub投稿」がSUCCESSなら
-    「報告コメント」のURLで原文を確認できる。結果不明時は対象Issueを確認する。再送はしない。
+    正常終了でも作業結果は要修正や一部完了の場合がある。GitHub報告が投稿済みなら
+    コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
 """
 import argparse
@@ -53,7 +53,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.35"
+VERSION = "0.1.36"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -90,13 +90,14 @@ SECRET_PATTERN = re.compile(
     rf"|(?<![\w/-])--{CREDENTIAL_NAME}[ \t]+{CREDENTIAL_VALUE})"
 )
 REPORT_ERRORS = {
-    "missing_report": "最終行に構造化報告がありません",
-    "multiple_reports": "構造化報告が複数あります",
-    "format": "報告マーカーの配置または形式が不正です",
-    "json": "JSON構文が不正です",
+    "missing_report": "AIの回答末尾に作業結果の記載がありません",
+    "multiple_reports": "AIの回答に作業結果の行が複数あります",
+    "format": "作業結果の行の位置または書式が正しくありません",
+    "json": "作業結果の行をJSONとして読めません",
     "encoding": "UTF-8文字列として読めません",
-    "structure": "構造または型が不正です",
-    "value": "規定外の値です",
+    "structure": "作業結果の行がJSONオブジェクトではありません",
+    "version": "報告形式の版には整数の1が必要です",
+    "result": "作業結果欄がないか、値が規定外です",
     "control": "不正な制御文字を検出しました",
     "secret": "秘密検査に抵触しました",
 }
@@ -113,13 +114,12 @@ class Refused(Exception):
     """実行の前提、安全境界、当回の入力の照合が成立しない場合に処理を停止する。"""
 
 class ReportError(ValueError):
-    """作業判定または送信検査の理由と項目名を保持し、拒否値を診断に含めない。"""
+    """作業判定または送信検査の理由を保持し、拒否値を診断に含めない。"""
 
-    def __init__(self, code, field="$"):
-        """検証理由コードと項目のパスから、秘密値を含まない例外メッセージを組み立てる。"""
+    def __init__(self, code):
+        """拒否した値を診断に含めず、検査理由を表示する。"""
         self.code = code
-        self.field = field
-        super().__init__(f"{REPORT_ERRORS[code]}（項目 {field}）")
+        super().__init__(REPORT_ERRORS[code])
 
 def unique_json(pairs):
     """JSONオブジェクトのキーを一意に保ち、重複を検出した入力を拒否する。"""
@@ -167,10 +167,10 @@ def parse_report(text):
         raise ReportError("structure")
     version = report.get("schema_version")
     if type(version) is not int or version != 1:
-        raise ReportError("value", "$.schema_version")
+        raise ReportError("version")
     result = report.get("result")
     if not isinstance(result, str) or result not in RESULTS:
-        raise ReportError("value", "$.result")
+        raise ReportError("result")
     return result
 
 
@@ -620,10 +620,10 @@ def publication_bytes(body):
     """送信本文の秘密と制御文字を検査して原文のUTF-8を返す。"""
     raw = body.encode("utf-8")
     if has_secret(body):
-        raise ReportError("secret", "Markdown")
+        raise ReportError("secret")
     for text in (body, decoded_json_text(body)):
         if any(has_control(c) for c in text.replace("\r\n", "\n") if c not in "\n\t"):
-            raise ReportError("control", "Markdown")
+            raise ReportError("control")
     return raw
 
 
@@ -703,7 +703,7 @@ def parse_args(argv):
                            "例: issue 'owner/repo#123' --cli claude --mode implement -- --name '修正作業'\n"
                            "非Gitではリポジトリ付き指定が必須です。--last の再開先は利用者が確認してください。\n"
                            "資格情報を検出した出力は非表示にします。送信可能な全文を一度投稿して読戻します。\n"
-                           "拒否時は標準CLIの会話を確認してください。")
+                           "投稿結果不明時は再送前に対象Issueを確認してください。")
     parser.add_argument("issue", metavar="ISSUE", help="番号、OWNER/REPO#番号、GitHub Issue URL")
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--last", action="store_true", help="標準CLIの直近会話を再開（既定は新規）")
@@ -793,7 +793,8 @@ def handle_event(item, event, options):
             item["response_valid"] = False
             item.pop("final", None)
         if options.cli == "codex":
-            item["event_failed"] |= kind != "turn.completed"
+            if kind == "turn.failed":
+                item["event_failure"] = "ターンの失敗を通知（turn.failed）"
         else:
             if id_key not in event:
                 item["response_valid"] = False
@@ -806,13 +807,14 @@ def handle_event(item, event, options):
                 item["response_valid"] = False
             if item["response_valid"]:
                 item["final"] = result
-            item["event_failed"] |= subtype != "success" or is_error is not False
+            if subtype != "success" or is_error is not False:
+                item["event_failure"] = "最終イベントでエラーを通知"
             usage = event.get("modelUsage")
             if item["response_valid"] and isinstance(usage, dict) and len(usage) == 1:
                 item["used_model"] = next(iter(usage))
     if options.cli == "codex":
         if kind == "error":
-            item["event_failed"] = True
+            item.setdefault("event_failure", "実行中にエラーを通知（error）")
         row = event.get("item")
         typ = row.get("type") if isinstance(row, dict) else None
         assistant = kind == "item.completed" and typ == "agent_message"
@@ -919,7 +921,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
             item["cli_error"] = "\n".join(tuple(errors))
         item["response_valid"] &= item["terminal_count"] == 1
         item["execution_result"] = ("PASS" if item["exit_code"] == 0 and item["terminal_count"] == 1
-                                    and item["response_valid"] and not item["event_failed"]
+                                    and item["response_valid"] and not item.get("event_failure")
                                     and item.get("session_id") else "FAIL")
         if options.cli == "codex" and item["response_valid"] and item.get("session_id"):
             item["stage"] = "最終応答の読取り"
@@ -932,18 +934,27 @@ def execute_cli(options, item, target, args, prompt, final_path):
             try:
                 item["final"] = final.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise ReportError("encoding", "Markdown") from exc
+                raise ReportError("encoding") from exc
         if item["response_valid"] and not item.get("final", "").strip():
             item.update(response_valid=False, execution_result="FAIL")
             raise Refused("当回の最終応答がありません")
 
 
+def cli_status(item):
+    """プロセスの終了値と、当回のイベントで観測した異常を返す。"""
+    code = item.get("exit_code")
+    status = f"プロセス終了コード {code}" if code is not None else "プロセス終了コード未確認"
+    if item.get("event_failure"):
+        status += "、" + item["event_failure"]
+    return status
+
+
 def markdown_comment(options, item, target):
     """実行報告のヘッダと最終応答の原文を連結する。"""
-    cli = f"{LABELS[options.cli]} CLI終了: {item['exit_code']} / {item['execution_result']}"
+    cli = f"{LABELS[options.cli]}: {cli_status(item)}"
     work = "作業結果: " + item["work_result"]
     if reason := item.get("report_error"):
-        work += "（評価不能・" + reason + "）"
+        work = "作業結果: 判定不能（" + reason + "）"
     lines = [f"{LABELS[options.cli]} CLI実行報告（Issue #{options.number}）",
              f"- 対象: {target.repo}#{options.number}", "- " + cli, "- " + work,
              f"- 実行時間: {item['seconds']:.1f}秒"]
@@ -971,6 +982,7 @@ def read_posted_comment(target, number, url, body):
 
 def post_report(options, item, target, body):
     """一度だけ送信し、結果不明時も再送せず受領先を照合する。"""
+    item["stage"] = "送信前の安全検査"
     raw = publication_bytes(body)
     item["safe_publication"] = body
     item["stage"] = "投稿先の再照合"
@@ -1010,51 +1022,85 @@ def post_report(options, item, target, body):
         item["error"] = gh_failure(result, "応答解析不成立（対象Issueの完全な受領URLなし）")
 
 
+def elapsed_time(seconds):
+    """丸めた経過時間を時・分・秒で表示する。"""
+    minutes, tenths = divmod(round(seconds * 10), 600)
+    hours, minutes = divmod(minutes, 60)
+    prefix = (f"{hours}時間" if hours else "") + (f"{minutes}分" if hours or minutes else "")
+    return f"{prefix}{tenths / 10:.1f}秒"
+
+
 def terminal_finish(options, item, outcome):
-    """CLI終了、作業結果、投稿を別々に表示し、要確認時は段階・回収方法を添える。"""
-    result = item.get("work_result", UNKNOWN)
-    title = {130: "中断", 2: "起動前拒否"}.get(outcome, "正常終了" if outcome == 0 and result == "PASS" else "要確認")
+    """要約を罫線で囲み、異常の理由と安全確認済みの報告本文を必要時だけ添える。"""
+    posting = item["posting"]
+    stage = item["stage"]
+    cli = LABELS[options.cli] if options else ""
+    launched = item["launch_started"]
+    session = item.get("session_id") or ("ID未確認" if launched else "未起動")
+    work = {"PASS": "完了（PASS）", "FAIL": "要修正（FAIL）", "PARTIAL": "一部完了（PARTIAL）",
+            UNKNOWN: "不明（AI報告）", "未受入": "未受入"}.get(item.get("work_result"), "判定不能")
+    if item.get("report_error"):
+        work = "判定不能（" + item["report_error"] + "）"
+    elif not launched:
+        work = "未実行"
+    posted = {"SUCCESS": "投稿済み", "NOT_POSTED": "未送信", "REJECTED": "投稿拒否",
+              UNKNOWN: "投稿結果不明"}[posting]
+    if posting == "SUCCESS":
+        posted += " " + terminal_text(item["comment_url"])
+
+    if outcome != 3:
+        title = {0: "正常終了", 2: "起動前停止", 130: "中断"}[outcome]
+    elif posting in ("REJECTED", UNKNOWN):
+        title = "GitHub" + posted
+    elif item.get("error"):
+        title = stage + "で停止"
+    elif item["execution_result"] != "PASS":
+        title = cli + "実行異常"
+    else:
+        title = "作業結果を判定できません"
+
     print("\n" + SUMMARY_RULE)
-    print("Issue Runner " + title)
-    print("Runner ： " + VERSION)
-    issue = item.get("issue_url") or (options.issue if options else "対象未確定")
-    print("Issue ： " + terminal_text(issue))
-    if options:
-        details = [LABELS[options.cli]]
-        for value, label in ((options.model, "モデル指定"), (options.effort, "推論レベル指定")):
-            if public_metadata(value):
-                details.append(label + " " + terminal_text(value))
-        print("CLI ： " + " / ".join(details))
-    observed = item.get("used_model")
-    if item["response_valid"] and public_metadata(observed):
-        print("観測モデル ： " + observed)
-    if item.get("session_id"):
-        print("標準CLIセッション ： " + item["session_id"])
-    code = item.get("exit_code")
-    print("CLI終了 ： " + (f"{code} / {item.get('execution_result', 'FAIL')}" if code is not None else "未起動"))
-    work = {"FAIL": "要修正", "PARTIAL": "未完了", "未受入": "未完了", UNKNOWN: "評価不能"}.get(result, result)
-    print("作業結果 ： " + work)
-    posting = item.get("posting", "NOT_POSTED")
-    print("GitHub投稿 ： " + ("投稿結果不明" if posting == UNKNOWN else posting))
-    if posting == "SUCCESS" and item.get("comment_url"):
-        print("報告コメント ： " + item["comment_url"])
-    print(f"実行時間 ： {item.get('seconds', 0):.1f}秒")
-    print("終了時刻 ： " + datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z"))
-    if outcome:
-        if item.get("report_error"):
-            print("構造化報告 ： " + item["report_error"])
+    print(f"Issue Runner {title}（終了コード {outcome}）")
+    print("対象        " + terminal_text(item.get("issue_ref", "対象未確定")))
+    print("セッション  " + "  ".join(filter(None, (cli, session))))
+    if outcome == 0:
+        print(f"作業結果    {work}　｜　GitHub報告  {posted}")
+    else:
+        print("作業結果    " + work)
+        print("GitHub報告  " + posted)
+        if launched and item["execution_result"] != "PASS":
+            print(f"CLI実行     {cli}  {cli_status(item)}")
         if item.get("error"):
-            print(item["stage"] + " ： " + terminal_text(item["error"]))
+            print(f"理由        {stage}：{terminal_text(item['error'])}")
         if item.get("cli_error"):
-            print(terminal_text(item["cli_error"]))
+            print("CLI診断     " + terminal_text(item["cli_error"]))
         if posting == UNKNOWN:
-            if item.get("receipt_url"):
-                print("受領URL（未照合） ： " + item["receipt_url"])
-            print("結果不明の投稿は、対象Issueで確認してください。自動再送は行いません。")
-        if item["launch_started"] and posting != "SUCCESS":
-            print("当回の標準CLIの保存済み会話を確認してください。")
-        if posting != "SUCCESS" and item.get("safe_publication"):
-            print("未確認の報告本文（秘密検査済み）\n" + item["safe_publication"])
+            url = item.get("receipt_url") or item["issue_url"]
+            print("確認先      " + terminal_text(url) + "（再送前に既存コメントを確認してください）")
+        elif posting == "REJECTED":
+            print("確認先      上記のGitHub応答と対象Issue  " + terminal_text(item["issue_url"]))
+        elif stage in ("投稿先の再照合", "Issue取得"):
+            print("確認先      対象Issueの状態とアクセス権  " + terminal_text(item["issue_url"]))
+        elif launched:
+            print("確認先      当回の標準CLIの保存済み会話")
+        elif stage == "引数確認":
+            print("確認先      issue --help")
+        else:
+            print("確認先      作業場所と標準CLIの起動環境")
+        if posting != "SUCCESS" and not item.get("safe_publication"):
+            message = ("安全検査を通過していないため表示できません" if stage == "送信前の安全検査"
+                       else "投稿用の本文は生成されていません")
+            print("報告本文    " + message)
+
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    print(f"終了時刻    {stamp}（実行時間 {elapsed_time(item['seconds'])}）")
+    if posting != "SUCCESS" and item.get("safe_publication"):
+        heading = {"REJECTED": "投稿を拒否された", UNKNOWN: "投稿を確認できなかった",
+                   "NOT_POSTED": "未送信の"}[posting]
+        print("\n" + heading + "報告本文（全文）")
+        print(SUMMARY_RULE)
+        body = item["safe_publication"]
+        print(body, end="" if body.endswith("\n") else "\n")
     print(SUMMARY_RULE)
 
 
@@ -1063,12 +1109,13 @@ def main(argv=None):
     options = None
     clock = time.monotonic()
     item = dict(posting="NOT_POSTED", launch_started=False, terminal_count=0,
-                event_failed=False, response_valid=True, execution_result="FAIL", stage="引数確認")
+                response_valid=True, execution_result="FAIL", stage="引数確認")
     try:
         options = parse_args(argv)
         item["stage"] = "作業ルートと起動前提の確認"
         target = workspace(Path.cwd().resolve(strict=True), options.repo)
-        item.update(issue_url=f"https://github.com/{target.repo}/issues/{options.number}",
+        item.update(issue_ref=f"{target.repo}#{options.number}",
+                    issue_url=f"https://github.com/{target.repo}/issues/{options.number}",
                     model=options.model, effort=options.effort)
         executable = shutil.which(options.cli)
         if not executable:
@@ -1085,18 +1132,21 @@ def main(argv=None):
                     else claude_command(executable, options))
             execute_cli(options, item, target, args, source, final_path)
         item["seconds"] = time.monotonic() - clock
-        item["stage"] = "当回の応答所属"
-        if not item.get("session_id") or not item["response_valid"]:
-            raise Refused("当回の応答所属を確認できません")
+        item["stage"] = "当回の応答確認"
+        if not item.get("session_id"):
+            raise Refused("開始セッションIDを確認できません")
+        if item["terminal_count"] != 1:
+            raise Refused(f"終了イベントを1件確認する必要があります（受信 {item['terminal_count']}件）")
+        if not item["response_valid"]:
+            raise Refused("当回のセッションと最終応答の対応を確認できません")
         item["stage"] = "報告検査"
         try:
             item["work_result"] = parse_report(item["final"])
         except ReportError as exc:
             item.update(work_result=UNKNOWN, report_error=str(exc))
+        item["stage"] = "投稿本文の作成"
         body = markdown_comment(options, item, target)
         post_report(options, item, target, body)
-        if item["posting"] == "SUCCESS" and item["execution_result"] != "PASS":
-            item.update(stage="標準CLI実行", error="CLIの終了判定が失敗しました")
         outcome = 0 if (item["execution_result"] == "PASS" and item["posting"] == "SUCCESS"
                         and not item.get("report_error")) else 3
     except KeyboardInterrupt:
