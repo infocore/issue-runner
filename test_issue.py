@@ -156,6 +156,8 @@ if control.get("bad_report"):text=control.get("prose","不正報告")
 if not control.get("missing_start"):
     if tool=="codex":event(type="thread.started",thread_id=sid)
     else:event(type="system",subtype="init",session_id=sid)
+for extra in control.get("events",[]):event(**extra)
+if "cli_stderr" in control:print(control["cli_stderr"],file=sys.stderr)
 if control.get("progress"):
     progress=control["progress"]
     print("非JSON "+progress,flush=True)
@@ -189,6 +191,7 @@ else:
                   modelUsage={control.get("observed_model","claude-opus-4-20250514"): {}})
     if control.get("missing_result_id"):del terminal["session_id"]
     if control.get("bad_result"):terminal.update(result=[])
+terminal.update(control.get("terminal",{}))
 if control.get("wrong_event_id"):
     terminal["thread_id" if tool=="codex" else "session_id"]="22222222-2222-4222-8222-222222222222"
 if not control.get("missing_terminal"):
@@ -707,6 +710,86 @@ class Integration(unittest.TestCase):
             self.assertIn("モデル[other]", args)
             self.assertTrue(any("custom:level" in arg for arg in args))
 
+    def test_cli_error_details_reach_progress_and_failure_summary_only(self):
+        for cli, events, terminal, code, details in (
+            ("codex", [{"type": "item.completed", "item": {"type": "error", "message": "再開モデルを変更"}},
+                       {"type": "turn.started"}], {}, 0, ["再開モデルを変更"]),
+            ("codex", [{"type": "error", "message": "接続が切れました"}],
+             {"type": "turn.failed", "error": {"message": "応答待ちの期限超過"}}, 3,
+             ["接続が切れました", "応答待ちの期限超過"]),
+            ("claude", [{"type": "system", "subtype": "api_retry", "error_status": 503, "error": "overloaded"},
+                        {"type": "assistant", "error": "authentication_failed",
+                         "message": {"content": [{"type": "text", "text": "ログイン期限切れ"}]}}],
+             {"is_error": True, "subtype": "error_during_execution", "errors": ["取得できません", "再試行終了"]},
+             3, ["overloaded", "HTTP 503", "ログイン期限切れ", "取得できません", "再試行終了"]),
+        ):
+            with self.subTest(cli=cli, code=code):
+                self.control(events=events, terminal=terminal)
+                out = self.invoke("1", "--cli", cli, expected=code)
+                progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
+                posted = (self.base / "posted.txt").read_text()
+                for detail in details:
+                    self.assertIn(detail, progress)
+                    self.assertEqual(detail in summary, code != 0)
+                    self.assertNotIn(detail, posted)
+                if code == 0:
+                    self.assertLess(progress.index(details[0]), progress.index("Codex 処理開始"))
+                self.assertIn("投稿済み", summary)
+
+    def test_tool_and_api_failures_show_cli_reasons_without_changing_outcome(self):
+        for cli, events, expected in (
+            ("codex", [
+                {"type": "item.completed", "item": {"type": "mcp_tool_call", "status": "failed",
+                                                    "error": {"message": "tool unavailable", "input": "非公開引数"}}},
+                {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 9,
+                                                    "aggregated_output": "file unavailable"}},
+                {"type": "item.completed", "item": {"type": "file_change", "status": "failed",
+                                                    "changes": [{"path": "src/file"}], "message": "edit conflict"}},
+            ], ["tool unavailable", "file unavailable", "src/file", "edit conflict"]),
+            ("claude", [
+                {"type": "error", "error": {"message": "API unavailable", "request": "非公開引数"}},
+                {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True,
+                    "content": [{"type": "text", "text": "path not found"}]}]}},
+            ], ["API unavailable", "five_hour", "path not found"]),
+        ):
+            with self.subTest(cli=cli):
+                self.control(events=events)
+                out = self.invoke("1", "--cli", cli)
+                progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
+                self.assertIn("正常終了（終了コード 0）", summary)
+                self.assertNotIn("非公開引数", out)
+                for detail in expected:
+                    self.assertIn(detail, progress)
+                    self.assertNotIn(detail, summary)
+
+    def test_claude_failure_without_final_shows_reason_and_never_posts(self):
+        self.control(terminal={"subtype": "error_during_execution", "is_error": True, "result": None,
+                               "errors": ["configuration file is invalid"]})
+        out = self.invoke("1", "--cli", "claude", expected=3)
+        progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
+        self.assertIn("configuration file is invalid", progress)
+        self.assertIn("configuration file is invalid", summary)
+        self.assertEqual(self.posts(), [])
+
+    def test_cli_stderr_reports_safe_reasons_without_dumping_logs(self):
+        for cli in ("codex", "claude"):
+            for rc, value, shown in (
+                (7, "model unavailable", "model unavailable"),
+                (0, "2026-12-01T01:02:03.004Z WARN client: 接続を再試行", "接続を再試行"),
+                (7, "warning: pass\nerror: word=fixtureTail", ISSUE.HIDDEN_LINE),
+                (0, 'warning: {"error":{"message":"モデル変更"},"trace":"非公開の入力"}', "モデル変更"),
+                (7, 'error: HTTP 403 {"error":{"message":"投稿不可"},"request":"非公開の入力"}', "投稿不可"),
+                (7, 'warning: {"error":{"message":"pass"}}\nerror: {"message":"word=fixtureTail"}',
+                 ISSUE.HIDDEN_LINE),
+            ):
+                with self.subTest(cli=cli, rc=rc, shown=shown):
+                    self.control(cli_stderr=value, exit_code=rc)
+                    out = self.invoke("1", "--cli", cli, expected=3 if rc else 0)
+                    self.assertIn(shown, out)
+                    self.assertNotIn("非公開の入力", out)
+                    self.assertNotIn("fixtureTail", out)
+
     def test_diagnostics_and_progress_hide_known_signatures(self):
         signature = "ghp_" + "X" * 40
         for cli in ("codex", "claude"):
@@ -1139,18 +1222,30 @@ class Contracts(unittest.TestCase):
         for value in ("x" * 201, "model\nforged", "sk-ant-api" + "x" * 40):
             self.assertFalse(ISSUE.public_metadata(value))
 
-    def test_bounded_lines_keep_utf8_and_discard_entire_oversize_line(self):
-        limit = 8
-        line = "日本a\n".encode()
-        class Stream(io.BytesIO):
-            def readline(self, size):
-                if not 0 < size <= limit + 1:
-                    raise AssertionError(size)
-                return super().readline(size)
-        value = line + b"x" * 8 + b"\n" + "𠮷\n".encode() + b"x" * 100 + b"\n" + line + b"a" * 100
-        self.assertEqual(list(ISSUE.bounded_lines(Stream(value), limit)),
-                         [line, None, "𠮷\n".encode(), None, line, None])
-        self.assertEqual(list(ISSUE.bounded_lines(Stream(b"a" * 8), limit)), [b"a" * 8])
+    def test_cli_stderr_is_fully_drained_before_selecting_diagnostics(self):
+        limit = ISSUE.CLI_STDERR_BYTE_LIMIT
+        for raw, expected in ((b"a"*limit, "a"*limit), (b"a"*(limit*3), ISSUE.HIDDEN_LINE),
+                              (b"warn: \xff", ISSUE.HIDDEN_LINE)):
+            stream = io.BytesIO(raw)
+            self.assertEqual(ISSUE.read_cli_stderr(stream), expected)
+            self.assertEqual(stream.read(), b"")
+
+    def test_error_events_hide_unsafe_fragments_before_shortening(self):
+        cases = [
+            ("codex", {"type": "item.completed", "item": {"type": "error",
+                       "message": "長"*500 + " password=fixtureHead", "error": {"message": "fixtureTail"}}}),
+            ("codex", {"type": "turn.failed", "error": {"message": "fixtureHead\x1b[32m"}}),
+            ("claude", {"type": "result", "is_error": True,
+                        "errors": ["pass", "word=fixtureHead", "fixtureTail"]}),
+            ("claude", {"type": "assistant", "error": "fixtureHead",
+                        "message": {"content": [{"type": "text", "text": "ISSUE_REPORT: {}"}]}}),
+        ]
+        for cli, event in cases:
+            with self.subTest(event=event), redirect_stdout(io.StringIO()) as output:
+                getattr(ISSUE, cli + "_event")(event)
+                self.assertIn(ISSUE.HIDDEN_LINE, output.getvalue())
+                for fragment in ("fixtureHead", "fixtureTail", "ISSUE_REPORT", "長", "\x1b"):
+                    self.assertNotIn(fragment, output.getvalue())
 
     def test_post_timeout_reads_back_only_complete_matching_receipts_without_retry(self):
         url = reference(identifier=300)

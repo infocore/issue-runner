@@ -30,6 +30,7 @@
 結果の見方
     正常終了でも作業結果は要修正や一部完了の場合がある。GitHub報告が投稿済みなら
     コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
+    CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI診断」を確認する。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
 """
 import argparse
@@ -53,7 +54,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.36"
+VERSION = "0.1.37"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -62,6 +63,7 @@ REPO = rf"({OWNER})/([A-Za-z0-9_.-]{{1,100}})"
 RAW_REPORT = re.compile(r'(?i)ISSUE_REPORT\s*:|["\\]+schema_version["\\]+\s*:')
 REPORT_PREFIX = "ISSUE_REPORT: "
 GH_STDERR_BYTE_LIMIT = 24_000
+CLI_STDERR_BYTE_LIMIT = 16_384
 REPORT_MARKER = re.compile(r" {0,3}(?:>[ \t]*)*ISSUE_REPORT[ \t]*:", re.I)
 REPORT_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 HIDDEN_LINE = "資格情報を含む可能性がある出力を非表示にしました"
@@ -475,36 +477,68 @@ def emit(label, value="", tone="36"):
     print(color(terminal_text(label), tone) + ("\n" + clean if clean else ""), flush=True)
 
 
-def cli_diagnostic(value, *, stderr=True):
-    """標準CLIの診断から、秘密値や報告原本を除いた表示可能な情報を取り出す。"""
-    if not isinstance(value, str) or RAW_REPORT.search(value):
-        return ""
-    clean = terminal_text(value)
-    if clean == HIDDEN_LINE:
-        return clean
-    lines = []
-    for line in clean.splitlines():
-        line = line.strip()
-        if not line or (stderr and not re.match(r"(?i)(?:error|warning)\s*:", line)):
-            continue
-        if line.endswith("}") and "{" in line:
-            _, _, payload = line.partition("{")
+def diagnostic_text(parts, *, full=False):
+    """選んだ診断欄を全件検査し、表示する理由を一行にまとめる。"""
+    values = []
+    for part in parts:
+        if isinstance(part, dict):
+            part = part.get("message") or part.get("detail")
+        if isinstance(part, str) and part:
+            values.append(part)
+    text = "\n".join(values)
+    compact = "".join(text.splitlines())
+    if (any(has_secret(v) for v in values) or has_secret(text) or has_secret(compact) or RAW_REPORT.search(compact)
+            or has_control(text.replace("\r\n", "\n").replace("\n", "").replace("\t", ""))
+            or re.search(r"\b(?:GH_|GITHUB_)[A-Z0-9_]+\s*=", compact, re.I)):
+        return HIDDEN_LINE
+    clean = " / ".join(" ".join(v.split()) for v in values)
+    if has_secret(clean) or RAW_REPORT.search(clean):
+        return HIDDEN_LINE
+    if full:
+        return text.rstrip()
+    return clean[:200] + "…" + clean[-199:] if len(clean) > 400 else clean
+
+
+def show_cli_diagnostic(label, *parts, full=False):
+    """進捗に理由を表示し、異常終了時にも使用できる検査済みの一行を返す。"""
+    detail = diagnostic_text(parts, full=full) or "詳細なし"
+    emit(label, detail, "31")
+    return label + "： " + (diagnostic_text([detail]) if full else detail)
+
+
+def cli_diagnostic(value, *, failed=False):
+    """標準エラー全体を検査し、診断行または異常終了時の単一行から理由を抽出する。"""
+    if diagnostic_text([value]) == HIDDEN_LINE:
+        return HIDDEN_LINE
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    messages = []
+    contents = []
+    for line in lines:
+        tagged = re.match(r"(?i)(?:(?:error|warning|warn|fatal|caused by)\s*:|"
+                          r"\d{4}-\d\d-\d\dT[\d:.+Z-]+\s+(?:error|warn)\s+)", line)
+        payload = line[tagged.end():].strip() if tagged else line
+        if payload.startswith(("{", "[")) or '{"' in payload or "{ " in payload:
+            if not payload.startswith(("{", "[")):
+                payload = payload[payload.index("{"):]
             try:
-                data = json.loads("{" + payload, object_pairs_hook=unique_json)
-                if isinstance(data, dict) and isinstance(data.get("error"), dict):
-                    data = data["error"]
-                message = (data.get("message") or data.get("detail")) if isinstance(data, dict) else None
+                data = json.loads(payload, object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(message, str) or RAW_REPORT.search(message):
+            if not isinstance(data, dict) or not (tagged or failed or data.get("error")):
                 continue
-            line = " ".join(terminal_text(message).split())
-        line = line[:400]
-        if line not in lines:
-            lines.append(line)
-        if len(lines) == 4:
-            break
-    return "\n".join(lines)
+            line = data.get("error") or data
+            contents.append(line)
+        elif tagged or (failed and len(lines) == 1):
+            contents.append(payload)
+        else:
+            continue
+        messages.append(line)
+    if diagnostic_text(contents) == HIDDEN_LINE:
+        return HIDDEN_LINE
+    detail = diagnostic_text(messages)
+    if not detail and failed and lines:
+        return "標準エラーに表示可能な診断はありません"
+    return detail
 
 
 def event_id(cli, event):
@@ -519,9 +553,11 @@ def event_id(cli, event):
 def codex_event(event):
     """Codexのイベントからコマンド、応答、変更などの途中経過を表示する。"""
     kind = event.get("type")
-    if kind in ("turn.started", "turn.completed", "turn.failed", "error"):
-        emit({"turn.started": "Codex 処理開始", "turn.completed": "Codex ターン終了",
-              "turn.failed": "Codex ターン失敗", "error": "Codex エラーイベント"}[kind])
+    if kind in ("turn.failed", "error"):
+        label = "Codex ターン失敗" if kind == "turn.failed" else "Codex エラーイベント"
+        return show_cli_diagnostic(label, event.get("error"), event.get("message"))
+    if kind in ("turn.started", "turn.completed"):
+        emit("Codex 処理開始" if kind == "turn.started" else "Codex ターン終了")
     if kind not in ("item.started", "item.updated", "item.completed"):
         return
     item = event.get("item")
@@ -532,10 +568,17 @@ def codex_event(event):
         emit("実行コマンド", item.get("command"), "33")
     if kind != "item.completed":
         return
+    if typ == "error":
+        return show_cli_diagnostic("Codex エラー", item.get("message"), item.get("error"))
     if typ == "command_execution":
         code = item.get("exit_code")
+        if (type(code) is int and code != 0) or item.get("status") == "failed" or item.get("error"):
+            label = "コマンド失敗（終了コード " + (str(code) if type(code) is int else "不明") + "）"
+            return show_cli_diagnostic(label, item.get("aggregated_output"), item.get("error"), full=True)
         emit("コマンド終了 " + (str(code) if type(code) is int else UNKNOWN),
              item.get("aggregated_output"), "32" if code == 0 else "31")
+    elif typ != "file_change" and (item.get("status") == "failed" or item.get("error")):
+        return show_cli_diagnostic("Codex 操作失敗", typ, item.get("error"), item.get("message"))
     elif typ in ("agent_message", "reasoning"):
         if typ == "agent_message" and isinstance(item.get("text"), str) and RAW_REPORT.search(item["text"]):
             return
@@ -544,10 +587,14 @@ def codex_event(event):
         entries, field, label, tone = (("changes", "path", "ファイル変更", "35") if typ == "file_change"
                                        else ("items", "text", "作業項目", "36"))
         rows = item.get(entries)
+        outputs = []
         if isinstance(rows, list):
-            emit_event("Codex", [(label, row.get(field), tone) for row in rows if isinstance(row, dict)])
-    elif typ == "error":
-        emit("Codex エラー", tone="31")
+            outputs = [(label, row.get(field), tone) for row in rows if isinstance(row, dict)]
+        if item.get("status") == "failed" or item.get("error"):
+            error = item.get("error")
+            detail = error.get("message") if isinstance(error, dict) else error
+            outputs.append(("Codex 操作失敗", detail or item.get("message"), "31"))
+        return emit_event("Codex", outputs)
     else:
         emit("Codex 処理イベント", typ)
 
@@ -557,9 +604,31 @@ def claude_event(event):
     kind = event.get("type")
     if kind == "system" and event.get("subtype") == "init":
         emit("Claude 処理開始")
+    subtype = event.get("subtype")
+    if kind == "result" and (event.get("is_error") is True or isinstance(subtype, str) and subtype.startswith("error")):
+        errors = event.get("errors")
+        return show_cli_diagnostic("Claude 実行失敗", *(errors if isinstance(errors, list) else [errors]),
+                                   event.get("error"), event.get("startup_failure_reason"), subtype)
+    if kind == "system" and event.get("subtype") == "api_retry":
+        status = event.get("error_status")
+        return show_cli_diagnostic("Claude API再試行", event.get("error"),
+                                   f"HTTP {status}" if type(status) is int else None)
+    if kind == "rate_limit_event":
+        info = event.get("rate_limit_info")
+        if isinstance(info, dict) and info.get("status") in ("rejected", "allowed_warning"):
+            return show_cli_diagnostic("Claude 利用制限の通知", info["status"], info.get("rateLimitType"),
+                                       info.get("message"))
+    if kind == "error":
+        return show_cli_diagnostic("Claude エラー", event.get("error"), event.get("message"))
     if kind not in ("assistant", "user"):
         return
     message = event.get("message")
+    if kind == "assistant" and event.get("error"):
+        blocks = message.get("content") if isinstance(message, dict) else None
+        reasons = []
+        if isinstance(blocks, list):
+            reasons = [b.get("text") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        return show_cli_diagnostic("Claude APIエラー", *reasons, event["error"])
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
         return
     if kind == "assistant" and any(
@@ -587,23 +656,32 @@ def claude_event(event):
         elif typ == "tool_result":
             label = "Claude ツール失敗" if block.get("is_error") else "Claude ツール結果"
             content = block.get("content")
+            tone = "31" if block.get("is_error") else "36"
             if isinstance(content, list):
-                outputs.extend((label, part.get("text"), "36") for part in content
-                               if isinstance(part, dict) and part.get("type") == "text")
+                texts = [part.get("text") for part in content if isinstance(part, dict) and part.get("type") == "text"]
+                if texts or block.get("is_error"):
+                    outputs.extend((label, text, tone) for text in texts or [None])
             else:
-                outputs.append((label, content, "36"))
-    emit_event("Claude", outputs)
+                outputs.append((label, content, tone))
+    return emit_event("Claude", outputs)
 
 
 def emit_event(cli, outputs):
     """一つのイベントで表示する断片とその連結値を、最初の表示前に検査する。"""
     if len(outputs) > 1:
         values = [v for _, v, _ in outputs if isinstance(v, str)]
-        if any(has_secret(v) for v in values) or has_secret("".join(values)):
+        has_failure = any(tone == "31" for _, _, tone in outputs)
+        if (any(has_secret(v) for v in values) or has_secret("".join(values))
+                or (has_failure and diagnostic_text(values) == HIDDEN_LINE)):
             emit(cli, HIDDEN_LINE)
-            return
+            return HIDDEN_LINE if has_failure else None
+    reasons = []
     for label, value, tone in outputs:
-        emit(label, value, tone)
+        if tone == "31":
+            reasons.append(show_cli_diagnostic(label, value, full=label == "Claude ツール失敗"))
+        else:
+            emit(label, value, tone)
+    return diagnostic_text(reasons)
 
 
 def decoded_json_text(body):
@@ -832,13 +910,18 @@ def handle_event(item, event, options):
     if assistant:
         if item["terminal_count"]:
             item["response_valid"] = False
-        item["pending_message"] = event
-        return
+        if not (options.cli == "claude" and event.get("error")):
+            item["pending_message"] = event
+            return
     if tool_activity and not item["terminal_count"]:
         pending = item.pop("pending_message", None)
         if pending is not None:
             display(pending)
-    display(event)
+    diagnostic = display(event)
+    if diagnostic:
+        history = item.setdefault("event_diagnostics", deque(maxlen=4))
+        if diagnostic not in history:
+            history.append(diagnostic)
 
 
 def stop_child(proc):
@@ -856,29 +939,27 @@ def stop_child(proc):
             continue
 
 
-def bounded_lines(stream, limit):
-    """上限以内の物理行を返し、過大行は後続行と分離して固定長の読取りで排出する。"""
-    while line := stream.readline(limit + 1):
-        if len(line) <= limit:
-            yield line
-            continue
-        while line and not line.endswith(b"\n"):
-            line = stream.readline(min(limit + 1, 65536))
-        yield None
+def read_cli_stderr(stream):
+    """標準エラーを排出し、診断の検査には上限内の完全なUTF-8だけを使う。"""
+    raw = stream.read(CLI_STDERR_BYTE_LIMIT + 1)
+    if len(raw) > CLI_STDERR_BYTE_LIMIT:
+        while stream.read(CLI_STDERR_BYTE_LIMIT):
+            pass
+        return HIDDEN_LINE
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return HIDDEN_LINE
 
 
 def execute_cli(options, item, target, args, prompt, final_path):
     """当回のイベントを処理し、ログを作らず標準CLIの終了を待つ。"""
     proc = None
-    errors = deque(maxlen=4)
+    reader = None
+    stderr = []
     def consume_stderr(stream):
-        """標準エラーを排出し、表示可能な短い診断だけを保持する。"""
         with stream:
-            for line in bounded_lines(stream, 16384):
-                if line is not None:
-                    diagnostic = cli_diagnostic(line.decode("utf-8", "replace"))
-                    if diagnostic:
-                        errors.append(diagnostic)
+            stderr.append(read_cli_stderr(stream))
     with tempfile.TemporaryFile() as stdin:
         stdin.write(prompt)
         stdin.seek(0)
@@ -909,7 +990,6 @@ def execute_cli(options, item, target, args, prompt, final_path):
                     else:
                         item["response_valid"] = False
             item["exit_code"] = proc.wait()
-            reader.join(timeout=2)
         except BaseException:
             if proc is not None:
                 stop_child(proc)
@@ -918,7 +998,10 @@ def execute_cli(options, item, target, args, prompt, final_path):
                 item["launch_started"] = False
             raise
         finally:
-            item["cli_error"] = "\n".join(tuple(errors))
+            if reader and reader.ident is not None:
+                reader.join(timeout=2)
+                failed = bool(item.get("exit_code") or item.get("event_failure") or not item["response_valid"])
+                item["cli_error"] = cli_diagnostic(stderr[0], failed=failed) if stderr else HIDDEN_LINE
         item["response_valid"] &= item["terminal_count"] == 1
         item["execution_result"] = ("PASS" if item["exit_code"] == 0 and item["terminal_count"] == 1
                                     and item["response_valid"] and not item.get("event_failure")
@@ -1059,6 +1142,8 @@ def terminal_finish(options, item, outcome):
     else:
         title = "作業結果を判定できません"
 
+    if not outcome and item.get("cli_error"):
+        emit("CLI診断", item["cli_error"], "33")
     print("\n" + SUMMARY_RULE)
     print(f"Issue Runner {title}（終了コード {outcome}）")
     print("対象        " + terminal_text(item.get("issue_ref", "対象未確定")))
@@ -1072,6 +1157,9 @@ def terminal_finish(options, item, outcome):
             print(f"CLI実行     {cli}  {cli_status(item)}")
         if item.get("error"):
             print(f"理由        {stage}：{terminal_text(item['error'])}")
+        if item["execution_result"] != "PASS":
+            for diagnostic in item.get("event_diagnostics", ()):
+                print("CLI診断     " + diagnostic)
         if item.get("cli_error"):
             print("CLI診断     " + terminal_text(item["cli_error"]))
         if posting == UNKNOWN:
