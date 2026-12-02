@@ -94,7 +94,7 @@ tool=Path(sys.argv[0]).name
 with (p/"calls.jsonl").open("a") as out:
     print(json.dumps(dict(tool=tool,args=args,cwd=str(Path.cwd()))),file=out)
 def event(**row):
-    print(json.dumps(row,ensure_ascii=False),flush=True)
+    print(json.dumps(row,ensure_ascii=control.get("escape_events",False)),flush=True)
 if tool=="gh":
     assert os.environ["GH_HOST"]=="github.com"
     if args[:2]==["issue","view"]:
@@ -174,6 +174,9 @@ if control.get("oversize"):
     if control.get("oversize_eof"):sys.exit()
 if control.get("malformed_event"):
     print('{"type": "',flush=True)
+if control.get("invalid_utf8_event"):
+    sys.stdout.buffer.write(b'{"private":"\xff"}\n')
+    sys.stdout.buffer.flush()
 if tool=="codex":
     event(type="item.started",item=dict(type="command_execution",command="fixture-test"))
     event(type="item.completed",item=dict(type="command_execution",exit_code=0,aggregated_output="試験成功"))
@@ -183,7 +186,10 @@ if tool=="codex":
         event(type="item.completed",item=dict(type="agent_message",text=control.get("codex_message",text)))
     final=Path(args[args.index("--output-last-message")+1])
     assert final.stat().st_mode&0o777==0o600 and final.parent.stat().st_mode&0o777==0o700
-    final.write_text(control.get("codex_final",text))
+    if control.get("invalid_utf8_final"):
+        final.write_bytes(b"private\xff")
+    else:
+        final.write_text(control.get("codex_final",text))
     terminal=dict(type="turn.failed" if control.get("failed_event") else "turn.completed")
 else:
     event(type="assistant",session_id=sid,message=dict(content=[dict(type="text",text=text)]))
@@ -227,7 +233,7 @@ def make_repo(root, repo=REPO):
     return root
 
 
-class Integration(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="issue-test-")
         self.addCleanup(temp.cleanup)
@@ -250,7 +256,7 @@ class Integration(unittest.TestCase):
         self.write("report.json", REPORT)
 
     def write(self, name, value):
-        (self.base / name).write_text(json.dumps(value, ensure_ascii=False))
+        (self.base / name).write_text(json.dumps(value))
 
     def control(self, **values):
         self.write("control.json", values)
@@ -266,12 +272,13 @@ class Integration(unittest.TestCase):
         return [row for row in self.calls() if row["args"][:2] == ["issue", "comment"]]
 
     def invoke(self, *args, expected=0, cwd=None):
-        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], cwd=cwd or self.root,
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *(() if "--notify" in args else ("--no-accept-updates",)), *args], cwd=cwd or self.root,
                                 env=self.env, capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         return result.stdout
 
+class Integration(Fixture):
     def test_both_clis_all_modes_and_native_resume_without_runner_history(self):
         for cli in ("codex", "claude"):
             for mode in ("review", "implement"):
@@ -333,7 +340,12 @@ class Integration(unittest.TestCase):
         for cli in ("codex", "claude"):
             before = len(self.calls())
             self.invoke("1", "--cli", cli)
-            self.assertEqual((self.base / "stdin.txt").read_bytes(), body.encode())
+            prompt = (self.base / "stdin.txt").read_bytes()
+            self.assertEqual(prompt, body.encode() + ISSUE.REPORT_CONTRACT)
+            self.assertEqual(prompt.count("【Issue Runnerへの最終報告】".encode()), 1)
+            for required in ("U+200C", "Cc・Cf・Cs・Zl・Zp", "LFまたはCRLF", "秘密値",
+                             "作業判定を変えない", "ISSUE_REPORT: ", *ISSUE.RESULTS):
+                self.assertIn(required.encode(), ISSUE.REPORT_CONTRACT)
             calls = self.calls()[before:]
             self.assertEqual([row["args"][-1] for row in calls if row["args"][:2] == ["issue", "view"]],
                              ["number,body,state,url", "number,state,url"])
@@ -423,7 +435,8 @@ class Integration(unittest.TestCase):
                     count = len(self.posts())
                     out = self.invoke("1", "--cli", cli, expected=3)
                     self.assertEqual(len(self.posts()), count + 1)
-                    self.assertNotIn("CLI実行     ", out)
+                    self.assertIn("プロセス終了コード 0", out)
+                    self.assertIn("報告検査    作業結果欄が不正", out)
                     self.assertIn("GitHub報告  投稿済み", out)
                     self.assertIn("作業結果    判定不能", out)
                     self.assertIn("作業結果を判定できません", out)
@@ -607,7 +620,7 @@ class Integration(unittest.TestCase):
         temporary.mkdir()
         self.env["TMPDIR"] = str(temporary)
         self.control(pause=True)
-        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1"], cwd=self.root,
+        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1", "--no-accept-updates"], cwd=self.root,
                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             for _ in range(150):
@@ -969,11 +982,62 @@ class Integration(unittest.TestCase):
                     self.assertIn("安全検査を通過していないため表示できません", out)
                     self.assertIn(f"セッション  {ISSUE.LABELS[cli]}  {SID}", out)
                     self.assertIn("GitHub報告  未送信", out)
-                    self.assertNotIn("CLI実行     ", out)
+                    self.assertIn("プロセス終了コード 0", out)
+                    self.assertIn("報告検査    安全検査で拒否", out)
                     self.assertNotIn("報告本文（全文）", out)
                     self.assertNotIn(prose.strip(), out)
                     self.assertNotIn(hidden, out)
         self.assertEqual(self.posts(), [])
+
+    def test_report_controls_are_private_and_recoverable_from_each_session(self):
+        prefix = "\r\n" * 32 + "日" * 418 + "💡e\u0301\ts"
+        for cli, resume in (("codex", "codex resume"), ("claude", "claude --resume")):
+            for prose, extra, expected in (
+                (prefix + "\u200c非公開断片\n", {}, "報告原文 33行 424文字目"),
+                ("非公開断片\n", {"非公開項目": ["日\n💡\u200c"]}, "JSON復号文字列内 2行 2文字目"),
+            ):
+                with self.subTest(cli=cli, decoded=bool(extra)):
+                    self.control(prose=prose, escape_events=cli == "claude",
+                                 raw_report=json.dumps({**REPORT, "result": "PARTIAL", **extra}))
+                    before = len(self.calls())
+                    out = self.invoke("1", "--cli", cli, expected=3)
+                    self.assertEqual([row["tool"] for row in self.calls()[before:]], ["gh", cli])
+                    self.assertIn("U+200C、分類Cf、1件", out)
+                    self.assertIn(expected, out)
+                    if extra:
+                        self.assertIn("構造化報告の文字列#5", out)
+                    self.assertIn(resume + " " + SID, out)
+                    self.assertIn("プロセス終了コード 0", out)
+                    self.assertIn("一部完了（PARTIAL）", out)
+                    self.assertIn("GitHub報告  未送信", out)
+                    for private in ("非公開断片", "非公開項目", "\u200c", "ISSUE_REPORT:"):
+                        self.assertNotIn(private, out)
+
+    def test_invalid_transport_diagnostics_do_not_expose_or_retry(self):
+        for cli in ("codex", "claude"):
+            for setting, reason in (("invalid_utf8_event", "イベントをUTF-8"),
+                                    ("malformed_event", "イベントを完全なJSON")):
+                self.control(**{setting: True})
+                out = self.invoke("1", "--cli", cli, expected=3)
+                self.assertIn(reason, out)
+                self.assertNotIn("private", out)
+                self.assertIn("GitHub報告  未送信", out)
+        self.control(invalid_utf8_final=True)
+        out = self.invoke("1", expected=3)
+        self.assertIn("最終応答の読取り", out)
+        self.assertIn("UTF-8文字列として読めません", out)
+        self.assertNotIn("private", out)
+        self.control(terminal={"result": "private\ud800"}, escape_events=True)
+        out = self.invoke("1", "--cli", "claude", expected=3)
+        self.assertIn("U+D800、分類Cs", out)
+        self.assertNotIn("private", out)
+        self.assertEqual(len(self.launches()), 6)
+        self.control(body="private\n日\ud800", escape_events=True)
+        out = self.invoke("1", expected=2)
+        self.assertIn("U+D800、分類Cs、1件、最初はIssue本文 2行 2文字目", out)
+        self.assertNotIn("private", out)
+        self.assertEqual(len(self.launches()), 6)
+        self.assertFalse(self.posts())
 
     def test_nested_or_invalid_json_cannot_send_secrets(self):
         escaped = r"\u0067" + SECRET_VALUES[5][1:]
@@ -1066,6 +1130,29 @@ class Integration(unittest.TestCase):
 
 
 class Contracts(unittest.TestCase):
+    def test_report_character_policy_counts_codepoints_without_disclosure(self):
+        for char in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u202e", "\u2069",
+                     "\x00", "\x1b", "\x7f", "\r", "\u2028", "\u2029", "\udfff"):
+            text = "非公開の項目💡e\u0301" + char + "末尾\n" + SECRET_VALUES[5] + "\x1b"
+            with self.subTest(codepoint=ord(char)), self.assertRaises(ISSUE.ReportError) as err:
+                ISSUE.publication_bytes(text)
+            detail = str(err.exception)
+            self.assertIn(f"U+{ord(char):04X}", detail)
+            self.assertIn("2件、最初は報告原文 1行 10文字目", detail)
+            self.assertFalse(ISSUE.has_control(detail))
+            self.assertNotIn("非公開", detail)
+            self.assertNotIn(SECRET_VALUES[5], detail)
+        for safe in ("日本語\t💡e\u0301\r\n次の行\n\ue000", r'{"s":"a\r\nb\tc"}', r'{"s":"\\u200c"}'):
+            self.assertEqual(ISSUE.publication_bytes(safe), safe.encode())
+        with self.assertRaises(ISSUE.ReportError) as err:
+            ISSUE.publication_bytes(r'ISSUE_REPORT: {"x":["\u200b","\u200d"]}')
+        self.assertIn("2件、最初はJSON復号文字列内 1行 1文字目", str(err.exception))
+        pieces = ["非公開の前半", "分断\u200cされた値", "非公開の後半"]
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.emit_event("Codex", [("作業項目", part, "36") for part in pieces])
+        self.assertEqual(output.getvalue(), "Codex\n" + ISSUE.HIDDEN_LINE + "\n")
+        self.assertEqual(ISSUE.cli_diagnostic(r'warning: {"x":"hidden\u200c"}'), ISSUE.HIDDEN_LINE)
+
     def test_elapsed_time_rounds_before_splitting_minutes_and_hours(self):
         for seconds, result in ((0, "0.0秒"), (59.99, "1分0.0秒"), (517.8, "8分37.8秒"),
                                 (3599.99, "1時間0分0.0秒"), (4724.7, "1時間18分44.7秒")):
@@ -1216,7 +1303,7 @@ class Contracts(unittest.TestCase):
                       '前段\nJSON {"schema_version":1}\n続き',
                       '前段\n値: {\\"schema_version\\":1}\n続き'):
             self.assertEqual(ISSUE.terminal_text(value), "前段")
-        self.assertEqual(ISSUE.terminal_text("a\x1b[31m\ud800"), "a?[31m?")
+        self.assertEqual(ISSUE.terminal_text("a\x1b[31m\ud800"), ISSUE.HIDDEN_LINE)
     def test_public_metadata_does_not_infer_model_format(self):
         self.assertTrue(ISSUE.public_metadata("provider/モデル[year]"))
         for value in ("x" * 201, "model\nforged", "sk-ant-api" + "x" * 40):
@@ -1365,6 +1452,338 @@ class InstallationGuide(unittest.TestCase):
                 shutil.copy2(SCRIPT, self.source)
                 self.assertEqual(self.invoke(shell).returncode, 0)
                 self.assertEqual(self.destination.read_bytes(), SCRIPT.read_bytes())
+
+
+UPDATE_MOCK = r"""
+import json,sys,os,select,time
+from pathlib import Path
+root=Path(os.environ["IR_FIXTURE"])
+control=json.loads((root/"control.json").read_text())
+sid="11111111-1111-4111-8111-111111111111"
+codex="app-server" in sys.argv
+users=[]
+def emit(x):
+ print(json.dumps(x),flush=True)
+def complete():
+ if control.get("crash"):sys.exit(7)
+ text=control.get("final","更新反映済み\nISSUE_REPORT: "+json.dumps({"schema_version":1,"result":"PASS"}))
+ if codex:
+  emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="answer",phase="final_answer",text=text))))
+  if control.get("ambiguous"):
+   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="other",phase="final_answer",text="候補"))))
+  emit(dict(method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed"))))
+ else:
+  if control.get("multiple_results") and len(users)>1:
+   emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result="途中",
+             user_message_uuids=users[:1],queued_turn_count=1))
+   del users[:1]
+  emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result=text,
+            user_message_uuids=[] if control.get("missing_mapping") and len(users)>1 else list(users)))
+deadline=None
+while True:
+ wait=max(0,deadline-time.monotonic()) if deadline else None
+ ready,_,_=select.select([sys.stdin],[],[],wait)
+ if not ready:
+  complete()
+  break
+ raw=b""
+ while not raw.endswith(b"\n"):
+  part=os.read(0,1)
+  if not part:break
+  raw+=part
+ if not raw:break
+ row=json.loads(raw)
+ if codex:
+  method=row.get("method")
+  result={}
+  if method=="initialized":continue
+  if method in ("thread/start","thread/resume"):result=dict(thread=dict(id=sid))
+  if method=="turn/start":
+   result=dict(turn=dict(id="turn-one"))
+   deadline=time.monotonic()+1.8
+  if method=="turn/steer":
+   result=dict(turnId="turn-one")
+   users.append(row["params"]["clientUserMessageId"])
+   with (root/"updates.txt").open("a") as f:print(json.dumps(row),file=f)
+  emit(dict(id=row["id"],result=result))
+ else:
+  if not users:emit(dict(type="command_lifecycle",session_id=sid))
+  init_sid="22222222-2222-4222-8222-222222222222" if users and control.get("wrong_init") else sid
+  emit(dict(type="system",subtype="init",session_id=init_sid))
+  users.append(row["uuid"])
+  if not control.get("lost_ack"):emit(dict(type="user",isReplay=True,uuid=row["uuid"],session_id=sid))
+  if deadline is not None:
+   with (root/"updates.txt").open("a") as f:print(json.dumps(row),file=f)
+  deadline=time.monotonic()+1.8
+ (root/"active").write_text("ready")
+# 終端後はstdinのEOFを待つ。追加のモデル要求はない。
+sys.stdin.read()
+"""
+
+
+class Updates(Fixture):
+    """通知機能の試験だけを、既存の合成環境で実行する。"""
+
+    def start_updates(self, cli):
+        (self.base/"active").unlink(missing_ok=True)
+        for name in ("codex", "claude"):
+            (self.bin / name).write_text(f"#!{sys.executable}\n" + UPDATE_MOCK)
+        output = tempfile.TemporaryFile()
+        self.addCleanup(output.close)
+        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1", "--cli", cli], cwd=self.root, env=self.env,
+                                stdout=output, stderr=subprocess.STDOUT)
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        self.addCleanup(cleanup)
+        deadline=time.monotonic()+5
+        while not (self.base/"active").exists() and proc.poll() is None and time.monotonic()<deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+        return proc, output
+
+    def finish_updates(self, proc, output):
+        proc.wait(timeout=8)
+        output.seek(0)
+        text = output.read().decode()
+        self.assertEqual(proc.returncode, 0, text)
+        self.assertIn("GitHub報告  投稿済み", text)
+        self.assertEqual(len(self.posts()), 1)
+        return text
+
+    def test_update_both_clis_and_duplicate(self):
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                self.control()
+                proc, output = self.start_updates(cli)
+                self.control(body="日本語の追加\n次の行\n")
+                shown = self.invoke("1", "--notify")
+                self.assertIn("受理済み・CLI受領未確認", shown)
+                self.assertIn("再配送なし", self.invoke("1", "--notify"))
+                self.finish_updates(proc, output)
+                content=(self.base/"updates.txt").read_text()
+                self.assertEqual(len(content.splitlines()),1)
+                self.assertIn("日本語の追加", json.dumps(json.loads(content),ensure_ascii=False))
+                (self.base/"updates.txt").unlink()
+                (self.base/"calls.jsonl").unlink()
+
+    def test_updates_complete_without_notifications(self):
+        for cli in ("codex", "claude"):
+            self.control()
+            proc, output = self.start_updates(cli)
+            self.finish_updates(proc, output)
+            (self.base/"calls.jsonl").unlink()
+
+    def test_missing_claude_mapping_never_posts(self):
+        self.control(missing_mapping=True)
+        proc, output = self.start_updates("claude")
+        self.control(body="変更", missing_mapping=True)
+        self.invoke("1","--notify")
+        self.assertEqual(proc.wait(timeout=8),3)
+        output.seek(0)
+        self.assertIn("受領UUID",output.read().decode())
+        self.assertFalse(self.posts())
+
+    def test_notify_absent_wrong_issue_and_invalid_fetch(self):
+        self.invoke("1", "--notify", expected=2)
+        self.assertFalse(self.launches())
+        proc, output = self.start_updates("codex")
+        self.invoke("2", "--notify", expected=2)
+        self.control(state="CLOSED")
+        self.invoke("1", "--notify", expected=2)
+        self.control()
+        self.finish_updates(proc, output)
+
+    def test_multiple_updates_preserve_order_and_socket_disappears(self):
+        for cli in ("codex", "claude"):
+            self.control()
+            proc, output = self.start_updates(cli)
+            for body in ("第一の追加\n日本語", "第二の追加"):
+                self.control(body=body)
+                self.invoke("1", "--notify")
+            self.finish_updates(proc, output)
+            rows=[json.loads(line) for line in (self.base/"updates.txt").read_text().splitlines()]
+            self.assertEqual(len(rows),2)
+            self.assertIn("第一",json.dumps(rows[0],ensure_ascii=False))
+            self.assertIn("第二",json.dumps(rows[1],ensure_ascii=False))
+            self.invoke("1", "--notify", expected=2)
+            (self.base/"updates.txt").unlink()
+            (self.base/"calls.jsonl").unlink()
+
+    def test_socket_exclusivity_and_wrong_execution_are_rejected(self):
+        import socket
+        self.control()
+        proc, output = self.start_updates("codex")
+        duplicate = subprocess.run([sys.executable,"-B",str(SCRIPT),"1","--accept-updates"],
+                                   cwd=self.root,env=self.env,capture_output=True,timeout=5)
+        self.assertEqual(duplicate.returncode,2)
+        target=SimpleNamespace(root=str(self.root),repo=REPO)
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(ISSUE.update_address(target,1))
+            with connection.makefile("rwb") as stream:
+                hello=ISSUE.wire_read(stream)
+                ISSUE.wire_send(stream,dict(run=OTHER,root=str(self.root),repo=REPO,number=1,body="誤配送"))
+                self.assertEqual(ISSUE.wire_read(stream)["status"],"rejected")
+        self.finish_updates(proc,output)
+
+    def test_unsafe_final_never_posts_in_update_mode(self):
+        for cli in ("codex","claude"):
+            self.control(final="秘密の前後\u200c\nISSUE_REPORT: "+json.dumps(REPORT))
+            proc, output = self.start_updates(cli)
+            self.assertEqual(proc.wait(timeout=8),3)
+            output.seek(0)
+            text=output.read().decode()
+            self.assertIn("U+200C",text)
+            self.assertNotIn("秘密の前後",text)
+            self.assertFalse(self.posts())
+
+    def test_claude_repeated_init_keeps_session_and_rejects_different_id(self):
+        for wrong in (False,True):
+            self.control(wrong_init=wrong)
+            proc,output=self.start_updates("claude")
+            self.control(body="追加",wrong_init=wrong)
+            self.invoke("1","--notify")
+            if wrong:
+                self.assertEqual(proc.wait(timeout=8),3)
+                self.assertFalse(self.posts())
+            else:
+                self.finish_updates(proc,output)
+                (self.base/"calls.jsonl").unlink()
+
+    def test_claude_multiple_results_only_publish_last(self):
+        self.control(multiple_results=True)
+        proc,output=self.start_updates("claude")
+        self.control(body="追加",multiple_results=True)
+        self.invoke("1","--notify")
+        self.finish_updates(proc,output)
+        body=(self.base/"posted.txt").read_text()
+        self.assertNotIn("途中",body)
+        self.assertTrue(body.endswith(json.dumps(REPORT)))
+
+    def test_ambiguous_final_lost_ack_and_crash_never_post(self):
+        for cli,setting in (("codex","ambiguous"),("codex","crash"),("claude","lost_ack")):
+            self.control(**{setting:True})
+            proc,output=self.start_updates(cli)
+            self.assertEqual(proc.wait(timeout=8),3)
+            self.assertFalse(self.posts())
+            output.seek(0)
+            self.assertNotIn("報告本文（全文）",output.read().decode())
+
+    def test_fragmented_ipc_and_truncated_reply(self):
+        import socket
+        left,right=socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        raw=json.dumps(dict(body="日本語\n複数行"),ensure_ascii=False).encode()+b"\n"
+        def writer():
+            for byte in raw:
+                right.sendall(bytes([byte]))
+        import threading
+        worker=threading.Thread(target=writer)
+        worker.start()
+        with left.makefile("rb") as stream:
+            self.assertEqual(ISSUE.wire_read(stream)["body"],"日本語\n複数行")
+        worker.join()
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.wire_read(io.BytesIO(b'{"run":'))
+
+    def test_default_and_native_route_options(self):
+        self.assertTrue(ISSUE.parse_args(["1"]).accept_updates)
+        self.assertTrue(ISSUE.parse_args(["1","--accept-updates"]).accept_updates)
+        self.assertFalse(ISSUE.parse_args(["1","--no-accept-updates"]).accept_updates)
+        last=ISSUE.parse_args(["1","--last"])
+        self.assertFalse(last.accept_updates)
+        self.assertTrue(last.updates_notice)
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.parse_args(["1","--accept-updates","--no-accept-updates"])
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.parse_args(["1","--color","never"])
+        self.assertFalse(ISSUE.parse_args(["1","--no-accept-updates","--color","never"]).accept_updates)
+
+    def test_reversed_fetch_order_rejects_older_notification(self):
+        import socket
+        self.control()
+        proc,output=self.start_updates("codex")
+        target=SimpleNamespace(root=str(self.root),repo=REPO)
+        with socket.socket(socket.AF_UNIX) as old:
+            old.connect(ISSUE.update_address(target,1))
+            with old.makefile("rwb") as stream:
+                hello=ISSUE.wire_read(stream)
+                self.control(body="新しい指示")
+                self.invoke("1","--notify")
+                ISSUE.wire_send(stream,dict(run=hello["run"],ticket=hello["ticket"],
+                                           root=str(self.root),repo=REPO,number=1,body="古い指示"))
+                self.assertEqual(ISSUE.wire_read(stream)["status"],"stale")
+        self.finish_updates(proc,output)
+        self.assertNotIn("古い指示",(self.base/"updates.txt").read_text())
+
+    def test_notification_pins_execution_before_fetch(self):
+        import socket
+        server=mock.MagicMock()
+        server.__enter__.return_value=server
+        source=io.BytesIO()
+        stream=mock.MagicMock()
+        stream.__enter__.return_value=stream
+        stream.write.side_effect=lambda raw:len(raw)
+        server.makefile.return_value=stream
+        hello=dict(run=SID,ticket=1)
+        reply=dict(run=SID,status="received")
+        calls=[]
+        def receive(_stream):
+            calls.append("hello" if len(calls)==0 else "reply")
+            return hello if len(calls)==1 else reply
+        def fetch(*args):
+            self.assertEqual(calls,["hello"])
+            calls.append("fetch")
+            return b"new"
+        with mock.patch.object(ISSUE.socket,"socket",return_value=server), \
+             mock.patch.object(ISSUE,"check_peer"),mock.patch.object(ISSUE,"wire_read",side_effect=receive), \
+             mock.patch.object(ISSUE,"read_issue",side_effect=fetch),redirect_stdout(io.StringIO()):
+            ISSUE.notify_update(SimpleNamespace(number=1),SimpleNamespace(root="/tmp",repo=REPO))
+        self.assertEqual(calls,["hello","fetch","reply"])
+
+    def test_closed_old_connection_never_reconnects_to_replacement(self):
+        import socket,threading
+        target=SimpleNamespace(root=str(self.root),repo=REPO)
+        listener=socket.socket(socket.AF_UNIX)
+        listener.bind(ISSUE.update_address(target,1))
+        listener.listen()
+        trigger=threading.Event()
+        closed=threading.Event()
+        def serve():
+            connection,_=listener.accept()
+            connection.sendall(json.dumps(dict(run=SID,ticket=1)).encode()+b"\n")
+            trigger.wait(5)
+            connection.close()
+            listener.close()
+            closed.set()
+        worker=threading.Thread(target=serve)
+        worker.start()
+        def fetch(*args):
+            trigger.set()
+            self.assertTrue(closed.wait(5))
+            return b"old fetched body"
+        try:
+            with mock.patch.object(ISSUE,"read_issue",side_effect=fetch),redirect_stdout(io.StringIO()) as output:
+                result=ISSUE.notify_update(SimpleNamespace(number=1),target)
+            self.assertEqual(result,3)
+            self.assertIn("受領未確認",output.getvalue())
+        finally:
+            trigger.set()
+            worker.join(5)
+            listener.close()
+
+    def test_identity_and_peer_checks(self):
+        a=SimpleNamespace(root="/one",repo="fixture/one")
+        b=SimpleNamespace(root="/two",repo="fixture/one")
+        self.assertNotEqual(ISSUE.update_address(a,1),ISSUE.update_address(b,1))
+        self.assertNotEqual(ISSUE.update_address(a,1),ISSUE.update_address(a,2))
+        peer=mock.Mock()
+        import struct
+        peer.getsockopt.return_value=struct.pack("3i",1,os.getuid()+1,1)
+        with self.assertRaises(ISSUE.Refused):ISSUE.check_peer(peer)
+        with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(["1","--accept-updates","--last"])
 
 
 if __name__ == "__main__":

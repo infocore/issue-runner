@@ -3,11 +3,12 @@
 
 準備と流れ
     Git、認証済みのgh、使用する標準CLIを用意し、調査・編集するディレクトリで起動する。
-    RunnerがIssueを確認して本文をそのまま渡し、進捗を表示する。送信条件を満たす
+    RunnerがIssueを確認し、原文に最終報告の書き方を添えて渡し、進捗を表示する。送信条件を満たす
     当回の最終応答を同じIssueに一度投稿し、受領コメントを読み戻して照合する。
 
 使い方
     issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
+                [--accept-updates | --no-accept-updates | --notify]
                 [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [-- 表示引数]
     issue --help       使用法と引数
     issue --version    導入版
@@ -16,13 +17,15 @@
     以下の所有者・リポジトリ・番号・UUIDは自分の対象に置き換える。
 
     issue 123
-    issue 'owner/repo#123' --cli codex --mode implement -- --color never
+    issue 123 --notify
+    issue 'owner/repo#123' --cli codex --mode implement --no-accept-updates -- --color never
     issue 'owner/repo#123' --cli claude --mode review -- --name '仕様確認'
     issue 'https://github.com/owner/repo/issues/123' --cli claude --mode implement --model opus --effort high
     issue 123 --last
     issue 'owner/repo#123' --cli claude --resume 11111111-1111-4111-8111-111111111111
 
-    既定はCodex・review・新規会話。モデルと推論レベルの省略時は標準CLIの設定を使う。
+    既定は通知受付有効・Codex・review・新規会話。モデルと推論レベルの省略時は標準CLIの設定を使う。
+    --no-accept-updatesは従来経路。--lastは通知受付なしで標準CLIを再開する。
     --lastが選ぶ直近会話は同じIssueに限られない。利用者が再開先を確認する。
     reviewはCodexではread-only、Claudeではplan。implementはそれぞれworkspace-write、
     dontAskを指定する。実効権限はCLIとOSに従い、ClaudeのplanはOSの書込禁止を保証しない。
@@ -31,10 +34,15 @@
     正常終了でも作業結果は要修正や一部完了の場合がある。GitHub報告が投稿済みなら
     コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI診断」を確認する。
+    安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
 """
 import argparse
 import errno
+import hashlib
+import selectors
+import socket
+import struct
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -54,7 +62,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.37"
+VERSION = "0.1.39"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -105,7 +113,21 @@ REPORT_ERRORS = {
 }
 LABELS = {"codex": "Codex", "claude": "Claude"}
 RESULTS = ("PASS", "FAIL", "PARTIAL", UNKNOWN, "未受入")
+REPORT_CONTRACT = ("""
+
+【Issue Runnerへの最終報告】
+通常の日本語・Markdownで報告する。改行はLFまたはCRLF、タブは可。単独CR、NUL、ESC、
+端末用ANSIエスケープ、および上記の改行・タブ以外のUnicodeカテゴリCc・Cf・Cs・Zl・Zpを含めない。
+識別子・ファイル名・コマンド・hash・URLにも不可視文字を挿入しない。U+200B、U+200C、
+U+200D、U+FEFF、双方向テキスト制御文字などは必要ならコードポイント名で説明する。
+生ログや外部出力は安全な説明にし、秘密値を引用しない。JSON文字列も復号後に同じ条件を満たすこと。
+コードブロック外の最終行に一度だけ、次の形式でJSONオブジェクトを置く。
+ISSUE_REPORT: {"schema_version":1,"result":"PASS"}
+schema_versionは整数1、resultは文字列で""" + "・".join(RESULTS) + """のいずれか。追加項目は任意。
+確定前に本文、文字、形式、作業判定の整合を確認する。検査を通すために作業判定を変えない。
+""").encode("utf-8")
 JSON_STRING = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*"')
+CONTROL_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 JSON_MEMBER = re.compile(r'(' + JSON_STRING.pattern + r')([ \t\r\n]*:[ \t\r\n]*(null\b|'
                          + JSON_STRING.pattern + r')?)?')
 JSON_START = re.compile(r'\{\s*(?="|\})|\[\s*(?=[\[{"\]0-9-]|true\b|false\b|null\b)')
@@ -118,10 +140,10 @@ class Refused(Exception):
 class ReportError(ValueError):
     """作業判定または送信検査の理由を保持し、拒否値を診断に含めない。"""
 
-    def __init__(self, code):
+    def __init__(self, code, detail=""):
         """拒否した値を診断に含めず、検査理由を表示する。"""
         self.code = code
-        super().__init__(REPORT_ERRORS[code])
+        super().__init__(REPORT_ERRORS[code] + ("（" + detail + "）" if detail else ""))
 
 def unique_json(pairs):
     """JSONオブジェクトのキーを一意に保ち、重複を検出した入力を拒否する。"""
@@ -275,7 +297,7 @@ def gh_stderr(raw):
         text = raw.decode("utf-8").replace("\r\n", "\n").rstrip("\n")
     except UnicodeDecodeError:
         return HIDDEN_LINE
-    if has_control(text) or RAW_REPORT.search(text) or has_secret(text):
+    if has_control(text) or RAW_REPORT.search(text) or has_secret(text) or control_detail(text):
         return HIDDEN_LINE
     if re.search(r"\b(?:GH_|GITHUB_)[A-Z0-9_]+\s*=", text, re.I):
         return HIDDEN_LINE
@@ -334,8 +356,10 @@ def read_issue(target, number, *, for_post=False):
         raise Refused(gh_failure(result, "Issue本文が空または文字列以外です"))
     try:
         return body.encode("utf-8")
-    except UnicodeEncodeError:
-        raise Refused(gh_failure(result, "応答解析不成立（Issue本文のUTF-8）")) from None
+    except UnicodeEncodeError as exc:
+        detail = control_location(body, exc.start, 0, "Issue本文",
+                                  sum(unicodedata.category(c) == "Cs" for c in body))
+        raise Refused(gh_failure(result, "応答解析不成立（Issue本文のUTF-8） / " + detail)) from None
 
 
 def cli_env():
@@ -436,7 +460,67 @@ def has_secret(value):
 
 def has_control(value):
     """引数や単一行のメタデータに許容しない制御文字を検出する。"""
-    return any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in value)
+    return any(unicodedata.category(c) in CONTROL_CATEGORIES for c in value)
+
+
+def control_offsets(text):
+    """報告で許可するLF・CRLF・タブを除き、禁止文字のコードポイント位置を返す。"""
+    for index, char in enumerate(text):
+        if char in "\n\t" or (char == "\r" and text.startswith("\n", index + 1)):
+            continue
+        if unicodedata.category(char) in CONTROL_CATEGORIES:
+            yield index
+
+
+def control_location(text, index, start, scope, count):
+    """原文を引用せず、指定範囲の先頭から数えた位置を示す。"""
+    char = text[index]
+    line = 1 + text.count("\n", start, index)
+    column = index - max(start - 1, text.rfind("\n", start, index))
+    return (f"U+{ord(char):04X}、分類{unicodedata.category(char)}、{count}件、"
+            f"最初は{scope} {line}行 {column}文字目（1始まり・コードポイント単位）")
+
+
+def control_detail(body, report_start=0):
+    """原文、次にJSON文字列の復号値を検査し、原文断片を含まない診断を返す。"""
+    offsets = control_offsets(body)
+    index = next(offsets, None)
+    if index is not None:
+        count = 1 + sum(1 for _ in offsets)
+        source = index
+        text = body
+        start = report_start if index >= report_start else 0
+        scope = "報告原文" if index >= report_start else "投稿ヘッダ"
+    else:
+        if "\\" not in body:
+            return ""
+        count = 0
+        for token in JSON_STRING.finditer(body):
+            if "\\" not in token[0]:
+                continue
+            try:
+                value = json.loads(token[0])
+            except ValueError:
+                continue
+            for offset in control_offsets(value):
+                if not count:
+                    text, index, source = value, offset, token.start()
+                count += 1
+        if not count:
+            return ""
+        start = 0
+        scope = "JSON復号文字列内"
+    line_start = body.rfind("\n", 0, source) + 1
+    field = ""
+    if body.startswith(REPORT_PREFIX, line_start):
+        # キーも含む文字列の出現順だけで項目を識別する。外部入力のキー名は表示しない。
+        for ordinal, token in enumerate(JSON_STRING.finditer(body, line_start), 1):
+            if token.start() <= source < token.end():
+                field = f"、構造化報告の文字列#{ordinal}（キーを含む順序）"
+                break
+            if token.start() > source:
+                break
+    return control_location(text, index, start, scope, count) + field
 
 
 def valid_cli_value(value):
@@ -458,7 +542,7 @@ def color(value, tone):
 
 
 def terminal_text(value):
-    """生の構造化報告と既知の秘密署名を伏せ、制御文字を置き換える。"""
+    """生の構造化報告を省き、秘密や禁止文字を含む出力を伏せる。"""
     if not isinstance(value, str):
         return ""
     # 報告行から後ろは進捗に出さず、当回の最終応答で扱う。
@@ -466,9 +550,9 @@ def terminal_text(value):
     if match:
         last_newline = value.rfind("\n", 0, match.start())
         value = value[:last_newline] if last_newline >= 0 else ""
-    if has_secret(value):
+    if has_secret(value) or control_detail(value):
         return HIDDEN_LINE
-    return "".join(c if c in "\n\t" or not has_control(c) else "?" for c in value).rstrip()
+    return value.replace("\r\n", "\n").rstrip()
 
 
 def emit(label, value="", tone="36"):
@@ -487,8 +571,8 @@ def diagnostic_text(parts, *, full=False):
             values.append(part)
     text = "\n".join(values)
     compact = "".join(text.splitlines())
-    if (any(has_secret(v) for v in values) or has_secret(text) or has_secret(compact) or RAW_REPORT.search(compact)
-            or has_control(text.replace("\r\n", "\n").replace("\n", "").replace("\t", ""))
+    if (any(has_secret(v) or control_detail(v) for v in values) or has_secret(text)
+            or has_secret(compact) or RAW_REPORT.search(compact) or control_detail(compact)
             or re.search(r"\b(?:GH_|GITHUB_)[A-Z0-9_]+\s*=", compact, re.I)):
         return HIDDEN_LINE
     clean = " / ".join(" ".join(v.split()) for v in values)
@@ -671,7 +755,8 @@ def emit_event(cli, outputs):
     if len(outputs) > 1:
         values = [v for _, v, _ in outputs if isinstance(v, str)]
         has_failure = any(tone == "31" for _, _, tone in outputs)
-        if (any(has_secret(v) for v in values) or has_secret("".join(values))
+        if (any(has_secret(v) or control_detail(v) for v in values) or has_secret("".join(values))
+                or control_detail("".join(values))
                 or (has_failure and diagnostic_text(values) == HIDDEN_LINE)):
             emit(cli, HIDDEN_LINE)
             return HIDDEN_LINE if has_failure else None
@@ -694,15 +779,13 @@ def decoded_json_text(body):
     return JSON_STRING.sub(decode, body)
 
 
-def publication_bytes(body):
+def publication_bytes(body, *, report_start=0):
     """送信本文の秘密と制御文字を検査して原文のUTF-8を返す。"""
-    raw = body.encode("utf-8")
+    if detail := control_detail(body, report_start):
+        raise ReportError("control", detail)
     if has_secret(body):
         raise ReportError("secret")
-    for text in (body, decoded_json_text(body)):
-        if any(has_control(c) for c in text.replace("\r\n", "\n") if c not in "\n\t"):
-            raise ReportError("control")
-    return raw
+    return body.encode("utf-8")
 
 
 def valid_comment_url(url, target, number):
@@ -775,12 +858,13 @@ def parse_args(argv):
                     formatter_class=argparse.RawDescriptionHelpFormatter,
                     usage="%(prog)s ISSUE [--cli {codex,claude}] [--mode {review,implement}]\n"
                           "             [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]\n"
-                          "             [-- 表示引数]\n       %(prog)s -h | --help | --version",
+                          "             [--accept-updates | --no-accept-updates | --notify] [-- 表示引数]\n       %(prog)s -h | --help | --version",
                     epilog="表示引数はRunner引数の後に置きます（区切りの -- は省略可）。\n"
                            "  Codex: --color auto|always|never    Claude: --name NAME\n"
                            "例: issue 'owner/repo#123' --cli claude --mode implement -- --name '修正作業'\n"
-                           "非Gitではリポジトリ付き指定が必須です。--last の再開先は利用者が確認してください。\n"
+                           "非Gitではリポジトリ付き指定が必須です。--lastは通知なしの従来経路です。再開先を確認してください。\n"
                            "資格情報を検出した出力は非表示にします。送信可能な全文を一度投稿して読戻します。\n"
+                           "安全検査で止まった場合は理由とセッションを確認し、標準CLIの保存済み会話で原本を読んでください。\n"
                            "投稿結果不明時は再送前に対象Issueを確認してください。")
     parser.add_argument("issue", metavar="ISSUE", help="番号、OWNER/REPO#番号、GitHub Issue URL")
     operation = parser.add_mutually_exclusive_group()
@@ -790,6 +874,10 @@ def parse_args(argv):
     parser.add_argument("--mode", choices=("review", "implement"), default="review", help="作業モード（既定 review）")
     parser.add_argument("--model", metavar="MODEL", help="モデルID・別名（省略時は標準CLI設定）")
     parser.add_argument("--effort", metavar="LEVEL", help="推論レベル（省略時は標準CLI設定）")
+    updates = parser.add_mutually_exclusive_group()
+    updates.add_argument("--accept-updates", action="store_true", default=None, help="LinuxでIssue本文更新通知を受け付ける（既定有効）")
+    updates.add_argument("--no-accept-updates", action="store_true", help="従来の標準CLI経路で実行し通知を受け付けない")
+    updates.add_argument("--notify", action="store_true", help="実行中Runnerに最新OPEN Issue本文を通知する")
     parser.add_argument("--version", action="version", version="Issue Runner " + VERSION)
     runner, native = split_cli_options(list(sys.argv[1:] if argv is None else argv), parser._option_string_actions)
     options = parser.parse_args(runner)
@@ -803,6 +891,15 @@ def parse_args(argv):
         if value is not None and not valid_cli_value(value):
             raise Refused("モデルまたは推論レベルの引数が不正です")
     options.cli_args = cli_options(options.cli, native)
+    explicit_updates = options.accept_updates is True
+    if explicit_updates and options.last:
+        raise Refused("通知対応では--lastを使用できません。再開するUUIDを明示してください")
+    options.accept_updates = not (options.no_accept_updates or options.notify or options.last)
+    options.updates_notice = options.last and not options.no_accept_updates
+    if options.accept_updates and options.cli == "codex" and options.cli_args:
+        raise Refused("通知対応ではCodexの表示引数を使用できません。--no-accept-updatesを指定してください")
+    if options.notify and (options.last or options.resume or options.model or options.effort or options.cli_args):
+        raise Refused("通知では再開・モデル・表示引数を指定できません")
     return options
 
 
@@ -977,6 +1074,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
                         value = line.decode("utf-8")
                     except UnicodeDecodeError:
                         item["response_valid"] = False
+                        item.setdefault("stream_error", "標準CLIのイベントをUTF-8として読めません")
                         continue
                     if not value.lstrip().startswith(("{", "[")):
                         continue
@@ -984,6 +1082,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
                         event = json.loads(value, object_pairs_hook=unique_json)
                     except (ValueError, RecursionError):
                         item["response_valid"] = False
+                        item.setdefault("stream_error", "標準CLIのイベントを完全なJSONとして読めません")
                         continue
                     if isinstance(event, dict) and isinstance(event.get("type"), str):
                         handle_event(item, event, options)
@@ -1021,6 +1120,435 @@ def execute_cli(options, item, target, args, prompt, final_path):
         if item["response_valid"] and not item.get("final", "").strip():
             item.update(response_valid=False, execution_result="FAIL")
             raise Refused("当回の最終応答がありません")
+
+
+def update_address(target, number):
+    """同じ利用者・作業ルート・Issueだけが共有するLinux抽象ソケット名を返す。"""
+    if not sys.platform.startswith("linux") or not hasattr(socket, "SO_PEERCRED"):
+        raise Refused("追加通知はLinuxのAbstract UNIX Domain Socketが必要です")
+    identity = json.dumps([os.getuid(), target.root, target.repo, number]).encode()
+    return b"\0issue-runner-" + hashlib.sha256(identity).hexdigest().encode()
+
+
+def check_peer(connection):
+    """接続の両側でOSが示す利用者を照合する。"""
+    _, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != os.getuid():
+        raise Refused("通知のOS利用者が一致しません")
+
+
+def wire_send(stream, value):
+    """JSONを一行で送る。本文中の改行やUnicodeはJSONの値として保持する。"""
+    data = json.dumps(value, ensure_ascii=True).encode() + b"\n"
+    while data:
+        written = stream.write(data)
+        if not written:
+            raise Refused("通知接続への書込みを確認できません")
+        data = data[written:]
+    stream.flush()
+
+
+def wire_read(stream):
+    """通知プロトコルの一つの完全なJSONを読む。"""
+    raw = stream.readline()
+    if not raw.endswith(b"\n"):
+        raise Refused("通知接続が途中で切断されました（配送結果未確認）")
+    value = json.loads(raw, object_pairs_hook=unique_json)
+    if not isinstance(value, dict):
+        raise Refused("通知応答の形式が不正です")
+    return value
+
+
+def notify_update(options, target):
+    """新しいCLIを起動せず、同じ作業ルートのRunnerに本文更新を一度通知する。"""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        try:
+            connection.connect(update_address(target, options.number))
+        except OSError:
+            raise Refused("同じ作業ルートの通知受付がありません。起動場所と対象Issueを確認してください") from None
+        check_peer(connection)
+        with connection.makefile("rwb", buffering=0) as stream:
+            hello = wire_read(stream)
+            run_id = session_id(hello.get("run"))
+            body = read_issue(target, options.number).decode("utf-8")
+            try:
+                wire_send(stream, dict(run=run_id, ticket=hello.get("ticket"), root=target.root, repo=target.repo,
+                                       number=options.number, body=body))
+                reply = wire_read(stream)
+            except (OSError, ValueError, Refused):
+                print("追加通知  受領未確認（自動再送しません）")
+                return 3
+    states = {"received": "受理済み・CLI受領未確認", "ack": "CLI受領（作業完了は未確認）",
+              "duplicate": "同一本文は受理済み（再配送なし）", "rejected": "明示拒否",
+              "stale": "後から開始した通知を受理済みのため旧通知を拒否",
+              "unknown": "受領未確認（自動再送しません）"}
+    status = reply.get("status")
+    if status not in states or reply.get("run") != run_id:
+        raise Refused("通知結果の実行識別を確認できません")
+    print("追加通知  " + states[status])
+    print("対象      " + target.repo + "#" + str(options.number))
+    print("本文SHA256 " + hashlib.sha256(body.encode()).hexdigest())
+    return 0 if status in ("ack", "duplicate", "received") else 3
+
+
+def execute_updates(options, item, target, executable, source):
+    """当回だけのIPCとCLI入力を多重化し、受付を閉じてから最終応答を確定する。"""
+    listener = socket.socket(socket.AF_UNIX)
+    try:
+        listener.bind(update_address(target, options.number))
+    except BaseException:
+        listener.close()
+        raise Refused("この作業ルート・Issueの通知受付を確保できません") from None
+    listener.listen()
+    listener.setblocking(False)
+    run_id = str(uuid.uuid4())
+    seen = {hashlib.sha256(source).hexdigest()}
+    pending = {}
+    clients = []
+    tickets = {}
+    next_ticket = 0
+    accepted_ticket = 0
+    rpc = {}
+    next_id = 0
+    sid = None
+    early_sid = None
+    turn_id = None
+    candidates = {}
+    pending_message = None
+    final = None
+    closing = False
+    initial = True
+    stream_buffer = b""
+    stderr = []
+    proc = None
+    reader = None
+    selector = selectors.DefaultSelector()
+    outgoing = bytearray()
+
+    def send(value):
+        was_empty = not outgoing
+        outgoing.extend(json.dumps(value, ensure_ascii=True).encode() + b"\n")
+        if was_empty:
+            selector.register(proc.stdin, selectors.EVENT_WRITE, "write")
+
+
+    def send_rpc(method, params, purpose):
+        nonlocal next_id
+        next_id += 1
+        rpc[next_id] = purpose
+        send(dict(id=next_id, method=method, params=params))
+
+    def response(connection, status):
+        try:
+            connection.sendall(json.dumps(dict(run=run_id, status=status)).encode() + b"\n")
+        except OSError:
+            pass
+        connection.close()
+
+    def shut_reception():
+        nonlocal closing
+        if not closing:
+            closing = True
+            selector.unregister(listener)
+            listener.close()
+
+    def configure():
+        params = dict(cwd=target.root, approvalPolicy="never",
+                      sandbox="read-only" if options.mode == "review" else "workspace-write")
+        if options.model is not None:
+            params["model"] = options.model
+        if options.resume:
+            params["threadId"] = options.resume
+        return params
+
+    def consume_stderr():
+        with proc.stderr:
+            stderr.append(read_cli_stderr(proc.stderr))
+
+    try:
+        args = ([executable, "app-server", "--stdio"] if options.cli == "codex"
+                else claude_command(executable, options))
+        if options.cli == "claude":
+            args[args.index("text")] = "stream-json"
+            args.append("--replay-user-messages")
+        item["launch_started"] = True
+        proc = subprocess.Popen(args, cwd=target.root, env=cli_env(), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        reader = threading.Thread(target=consume_stderr, daemon=True)
+        reader.start()
+        os.set_blocking(proc.stdin.fileno(), False)
+        selector.register(proc.stdout, selectors.EVENT_READ, "cli")
+        selector.register(listener, selectors.EVENT_READ, "listen")
+        prompt = (source + REPORT_CONTRACT).decode("utf-8")
+        if options.cli == "codex":
+            send_rpc("initialize", dict(clientInfo=dict(name="issue_runner", version=VERSION)), "init")
+        else:
+            identifier = str(uuid.uuid4())
+            pending[identifier] = dict(initial=True, ack=False)
+            send(dict(type="user", uuid=identifier, parent_tool_use_id=None,
+                                       message=dict(role="user", content=prompt)))
+        emit("起動", LABELS[options.cli] + " " + options.mode + "（追加通知受付）")
+        while True:
+            events = selector.select(timeout=0.2)
+            # 完了を先に観測した場合、その後に到着した通知は受理しない。
+            events.sort(key=lambda entry: entry[0].data != "cli")
+            for key, _ in events:
+                if key.data == "write":
+                    written = os.write(proc.stdin.fileno(), outgoing[:65536])
+                    del outgoing[:written]
+                    if not outgoing:
+                        selector.unregister(proc.stdin)
+                    continue
+                if key.data == "listen":
+                    if closing:
+                        continue
+                    connection, _ = listener.accept()
+                    connection.settimeout(0.2)
+                    try:
+                        check_peer(connection)
+                        next_ticket += 1
+                        tickets[connection] = next_ticket
+                        connection.sendall(json.dumps(dict(run=run_id, ticket=next_ticket)).encode() + b"\n")
+                        connection.setblocking(False)
+                        selector.register(connection, selectors.EVENT_READ, b"")
+                        clients.append(connection)
+                    except (OSError, Refused):
+                        connection.close()
+                    continue
+                if isinstance(key.data, bytes):
+                    connection = key.fileobj
+                    chunk = connection.recv(65536)
+                    data = key.data + chunk
+                    if chunk and b"\n" not in data:
+                        selector.modify(connection, selectors.EVENT_READ, data)
+                        continue
+                    selector.unregister(connection)
+                    clients.remove(connection)
+                    if not data.endswith(b"\n"):
+                        tickets.pop(connection, None)
+                        connection.close()
+                        continue
+                    try:
+                        request = json.loads(data, object_pairs_hook=unique_json)
+                        if not isinstance(request, dict):
+                            raise ValueError()
+                    except (ValueError, RecursionError):
+                        tickets.pop(connection, None)
+                        response(connection, "rejected")
+                        continue
+                    try:
+                        if (closing or request.get("run") != run_id or request.get("root") != target.root
+                                or request.get("repo") != target.repo or request.get("number") != options.number
+                                or not isinstance(request.get("body"), str) or not request["body"].strip()
+                                or sid is None):
+                            response(connection, "rejected")
+                            continue
+                        ticket = tickets.pop(connection)
+                        if request.get("ticket") != ticket or ticket < accepted_ticket:
+                            response(connection, "stale")
+                            continue
+                        accepted_ticket = ticket
+                        raw = request["body"].encode("utf-8")
+                        digest = hashlib.sha256(raw).hexdigest()
+                        if digest in seen:
+                            response(connection, "duplicate")
+                            continue
+                        seen.add(digest)
+                        identifier = str(uuid.uuid4())
+                        pending[identifier] = dict(initial=False, ack=False)
+                        text = ("現在の作業への追加・変更指示です。既完了の作業や副作用を無条件に繰り返さず、"
+                                "現在の対象・権限内で適用してください。以下は更新後のIssue本文原文です。\n\n"
+                                + request["body"] + REPORT_CONTRACT.decode())
+                        if options.cli == "codex":
+                            send_rpc("turn/steer", dict(threadId=sid, expectedTurnId=turn_id,
+                                                       clientUserMessageId=identifier,
+                                                       input=[dict(type="text", text=text)]), identifier)
+                        else:
+                            send(dict(type="user", uuid=identifier, session_id=sid,
+                                                       parent_tool_use_id=None,
+                                                       message=dict(role="user", content=text)))
+                        response(connection, "received")
+                    except (OSError, ValueError, TypeError):
+                        response(connection, "unknown")
+                        raise Refused("追加指示の配送結果を確認できません") from None
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    if stream_buffer:
+                        raise Refused("CLIイベントが途中で切断されました")
+                    if final is None or pending:
+                        raise Refused("追加指示と最終応答の対応を確認できません")
+                    proc.stdin.close()
+                    item["exit_code"] = proc.wait()
+                    item.update(final=final, session_id=sid, terminal_count=1, response_valid=True,
+                                execution_result="PASS" if proc.returncode == 0 else "FAIL")
+                    return
+                stream_buffer += chunk
+                while b"\n" in stream_buffer:
+                    line, stream_buffer = stream_buffer.split(b"\n", 1)
+                    event = json.loads(line.decode("utf-8"), object_pairs_hook=unique_json)
+                    if not isinstance(event, dict):
+                        raise Refused("CLIイベントの形式が不正です")
+                    if options.cli == "codex":
+                        if "id" in event and "method" not in event:
+                            purpose = rpc.pop(event["id"], None)
+                            if purpose is None:
+                                raise Refused("Codex応答の要求IDが不明です")
+                            if "error" in event:
+                                raise Refused("Codexが要求を明示拒否しました")
+                            result = event.get("result", {})
+                            if purpose == "init":
+                                send(dict(method="initialized", params={}))
+                                send_rpc("thread/resume" if options.resume else "thread/start", configure(), "thread")
+                            elif purpose == "thread":
+                                sid = session_id(result["thread"]["id"])
+                                if options.resume and sid != options.resume:
+                                    raise Refused("再開セッションが一致しません")
+                                item["session_id"] = sid
+                                params = dict(threadId=sid, input=[dict(type="text", text=prompt)])
+                                if options.effort is not None:
+                                    params["effort"] = options.effort
+                                send_rpc("turn/start", params, "start")
+                            elif purpose == "start":
+                                observed = result["turn"]["id"]
+                                if turn_id not in (None, observed):
+                                    raise Refused("Codexの開始ターンが一致しません")
+                                turn_id = observed
+                            else:
+                                if result.get("turnId") != turn_id:
+                                    raise Refused("追加指示の受領先ターンが一致しません")
+                                pending[purpose]["ack"] = True
+                                emit("追加通知", "CLI受領（作業完了は未確認）")
+                            continue
+                        method = event.get("method")
+                        params = event.get("params", {})
+                        if method == "thread/started" and sid is None:
+                            sid = session_id(params["thread"]["id"])
+                            item["session_id"] = sid
+                        if method == "turn/started" and turn_id is None:
+                            turn_id = params["turn"]["id"]
+                        if sid is not None and params.get("threadId", sid) != sid:
+                            raise Refused("Codexの通知先セッションが一致しません")
+                        if method in ("item/completed", "turn/completed"):
+                            if params.get("turnId", turn_id) != turn_id:
+                                raise Refused("Codexの通知先ターンが一致しません")
+                        if method == "item/started" and params.get("item", {}).get("type") == "commandExecution":
+                            emit("実行コマンド", params["item"].get("command"), "33")
+                        if method == "item/completed":
+                            row = params["item"]
+                            if row.get("type") == "agentMessage":
+                                candidates[row["id"]] = row
+                            elif row.get("type") == "commandExecution":
+                                code = row.get("exitCode")
+                                emit("コマンド終了 " + (str(code) if type(code) is int else UNKNOWN),
+                                     row.get("aggregatedOutput"), "32" if code == 0 else "31")
+                            elif row.get("type") == "fileChange":
+                                changes = row.get("changes", [])
+                                emit_event("Codex", [("ファイル変更", change.get("path"), "35")
+                                                    for change in changes if isinstance(change, dict)])
+                        elif method == "turn/completed":
+                            if closing:
+                                raise Refused("Codexの終了イベントが重複しています")
+                            shut_reception()
+                            turn = params["turn"]
+                            if turn.get("id") != turn_id or turn.get("status") != "completed" or rpc:
+                                raise Refused("Codex完了と未確定の要求が競合しました")
+                            if any(not value["ack"] for value in pending.values()):
+                                raise Refused("追加指示の受領を確認できません")
+                            rows = list(candidates.values())
+                            finals = [row for row in rows if row.get("phase") == "final_answer"]
+                            if not finals and len(rows) == 1:
+                                finals = rows
+                            if len(finals) != 1 or not isinstance(finals[0].get("text"), str):
+                                raise Refused("Codex最終応答を一意に特定できません")
+                            final = finals[0]["text"]
+                            pending.clear()
+                            proc.stdin.close()
+                        elif method == "error" or "id" in event:
+                            raise Refused("Codexが未対応の要求または異常を通知しました")
+                    else:
+                        if event.get("type") == "system" and event.get("subtype") == "init":
+                            reported = session_id(event["session_id"])
+                            if sid not in (None, reported):
+                                raise Refused("Claudeの開始セッションIDが一致しません")
+                            sid = reported
+                            if early_sid not in (None, sid):
+                                raise Refused("Claudeの初期イベントと開始IDが一致しません")
+                            if options.resume and sid != options.resume:
+                                raise Refused("再開セッションが一致しません")
+                            item["session_id"] = sid
+                        if "session_id" in event:
+                            reported = session_id(event["session_id"])
+                            if sid is None:
+                                if early_sid not in (None, reported):
+                                    raise Refused("Claudeの初期イベントのIDが一致しません")
+                                early_sid = reported
+                            elif reported != sid:
+                                raise Refused("Claudeのイベントと開始IDが一致しません")
+                        kind = event.get("type")
+                        message = event.get("message")
+                        blocks = message.get("content", []) if isinstance(message, dict) else []
+                        tool_use = any(isinstance(block, dict) and block.get("type") == "tool_use"
+                                       for block in blocks)
+                        diagnostic = None
+                        if kind == "assistant" and not tool_use:
+                            if event.get("error"):
+                                diagnostic = claude_event(event)
+                            else:
+                                pending_message = event
+                        elif (kind == "assistant" and tool_use) or (kind == "user" and not event.get("isReplay")):
+                            if pending_message is not None:
+                                claude_event(pending_message)
+                                pending_message = None
+                            diagnostic = claude_event(event)
+                        if diagnostic:
+                            item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
+                        if event.get("type") not in ("result", "assistant", "user"):
+                            diagnostic = claude_event(event)
+                            if diagnostic:
+                                item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
+                        if event.get("type") == "user" and event.get("isReplay"):
+                            identifier = event.get("uuid")
+                            if identifier not in pending:
+                                raise Refused("Claudeの受領UUIDが不明です")
+                            pending[identifier]["ack"] = True
+                            if not pending[identifier]["initial"]:
+                                emit("追加通知", "CLI受領（作業完了は未確認）")
+                        elif event.get("type") == "result":
+                            shut_reception()
+                            ids = event.get("user_message_uuids") or [event.get("user_message_uuid")]
+                            if initial and all(value["initial"] for value in pending.values()):
+                                ids = list(pending)
+                            for identifier in ids:
+                                value = pending.get(identifier)
+                                if value is None or not value["ack"]:
+                                    raise Refused("Claudeの完了応答と受領UUIDが一致しません")
+                                del pending[identifier]
+                            initial = False
+                            if event.get("subtype") != "success" or event.get("is_error") is not False:
+                                raise Refused("Claudeが実行失敗を通知しました")
+                            if pending or event.get("queued_turn_count", 0):
+                                final = None
+                            else:
+                                final = event.get("result")
+                                if not isinstance(final, str):
+                                    raise Refused("Claudeの最終応答が文字列ではありません")
+                                proc.stdin.close()
+        # プロトコルEOFだけを正常終了として上で回収する。
+    finally:
+        for connection in clients:
+            connection.close()
+        selector.close()
+        listener.close()
+        if proc is not None:
+            stop_child(proc)
+            item["exit_code"] = proc.returncode
+            proc.stdin.close()
+            proc.stdout.close()
+        if reader is not None:
+            reader.join(timeout=2)
+            item["cli_error"] = cli_diagnostic(stderr[0], failed=not item.get("final")) if stderr else HIDDEN_LINE
 
 
 def cli_status(item):
@@ -1066,7 +1594,7 @@ def read_posted_comment(target, number, url, body):
 def post_report(options, item, target, body):
     """一度だけ送信し、結果不明時も再送せず受領先を照合する。"""
     item["stage"] = "送信前の安全検査"
-    raw = publication_bytes(body)
+    raw = publication_bytes(body, report_start=len(body) - len(item.get("final", body)))
     item["safe_publication"] = body
     item["stage"] = "投稿先の再照合"
     read_issue(target, options.number, for_post=True)
@@ -1153,8 +1681,13 @@ def terminal_finish(options, item, outcome):
     else:
         print("作業結果    " + work)
         print("GitHub報告  " + posted)
-        if launched and item["execution_result"] != "PASS":
+        report_stopped = stage in ("送信前の安全検査", "最終応答の読取り", "当回の応答確認") or item.get("report_error")
+        if launched and (item["execution_result"] != "PASS" or report_stopped):
             print(f"CLI実行     {cli}  {cli_status(item)}")
+        if report_stopped:
+            check = ("安全検査で拒否" if stage == "送信前の安全検査" else
+                     "作業結果欄が不正" if item.get("report_error") else "未完了")
+            print("報告検査    " + check)
         if item.get("error"):
             print(f"理由        {stage}：{terminal_text(item['error'])}")
         if item["execution_result"] != "PASS":
@@ -1175,6 +1708,9 @@ def terminal_finish(options, item, outcome):
             print("確認先      issue --help")
         else:
             print("確認先      作業場所と標準CLIの起動環境")
+        if report_stopped and item.get("session_id") and item["response_valid"]:
+            command = "codex resume" if options.cli == "codex" else "claude --resume"
+            print(f"原本確認    作業ディレクトリで {command} {session} を開き、追加指示を送らず会話を確認")
         if posting != "SUCCESS" and not item.get("safe_publication"):
             message = ("安全検査を通過していないため表示できません" if stage == "送信前の安全検査"
                        else "投稿用の本文は生成されていません")
@@ -1205,6 +1741,10 @@ def main(argv=None):
         item.update(issue_ref=f"{target.repo}#{options.number}",
                     issue_url=f"https://github.com/{target.repo}/issues/{options.number}",
                     model=options.model, effort=options.effort)
+        if options.notify:
+            return notify_update(options, target)
+        if options.updates_notice:
+            emit("追加通知", "--lastは従来の標準CLI経路で再開します。この実行への通知は利用できません")
         executable = shutil.which(options.cli)
         if not executable:
             raise Refused("標準CLIが見つかりません")
@@ -1218,9 +1758,14 @@ def main(argv=None):
             item["stage"] = "標準CLI実行"
             args = (codex_command(executable, options, target, final_path) if final_path is not None
                     else claude_command(executable, options))
-            execute_cli(options, item, target, args, source, final_path)
+            if options.accept_updates:
+                execute_updates(options, item, target, executable, source)
+            else:
+                execute_cli(options, item, target, args, source + REPORT_CONTRACT, final_path)
         item["seconds"] = time.monotonic() - clock
         item["stage"] = "当回の応答確認"
+        if item.get("stream_error"):
+            raise Refused(item["stream_error"])
         if not item.get("session_id"):
             raise Refused("開始セッションIDを確認できません")
         if item["terminal_count"] != 1:
