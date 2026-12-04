@@ -109,7 +109,7 @@ issue 123
 
 1. RunnerがGitの `origin` で対象を確認し、Issue本文を取得します。サブディレクトリから起動した場合、そこがCLIの作業場所です。
 2. 既定では通知受付を有効にしてCodexが新しい会話でレビューします。作業中のコマンド・結果は端末に表示されます。
-3. 終了後、見出しのRunner終了コードと「作業結果」「GitHub報告」を確認します。「投稿済み」のURLを開くと、読み戻し済みの全文があります。
+3. 終了後、見出しのRunner終了コードと `Work result`（作業結果）、`GitHub report`（GitHub報告）を確認します。`posted and verified` のURLを開くと、読み戻し済みの全文があります。
 
 Git管理外では `issue 'owner/repo#123'` または `issue 'https://github.com/owner/repo/issues/123'` を使います。`owner/repo` は対象の所有者名とリポジトリ名です。`#` 付き指定は一重引用符で囲んでください。Git管理下で明示したリポジトリがoriginの取得先と異なる場合は停止します。対象はgithub.comです。
 
@@ -149,7 +149,7 @@ CLI・モデル・セッションIDの再指定は不要です。通知側は取
 
 受付はOS利用者・作業ルートの実パス・repo・Issue番号で識別します。同じ組合せの受付は一つです。他の作業コピーへの通知には、その起動ルートへ移動する必要があります。従来経路の実行や異なるIssueの実行は排他しません。同じ本文のSHA-256は当回のメモリで重複配送を防ぎます。以前の本文に戻した場合も当回受理済みなら再配送しません。永続ログ・台帳・ソケットファイルは作成しません。
 
-通知は「受理済み・CLI受領未確認」を返して終了します。終了コード0はRunner受付の成功を示します。旧通知の拒否も終了コード3です。初回本文と同じ場合も「再配送なし」で終了します。親Runnerは後でCLIの受領を確認できたときに通知します。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
+通知は `🎫 📥 Update accepted (CLI receipt unconfirmed)` を返して終了します。終了コード0はRunner受付の成功を示します。旧通知の拒否も終了コード3です。初回本文と同じ場合も`Identical body already accepted (not delivered again)` で終了します。親Runnerは後でCLIの受領を確認できたときに `🎫 📨 CLI received the update (work completion unconfirmed)` を表示します。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
 
 完了イベントを観測すると受付は自動で閉じます。`/finish` や端末入力は不要です。終了との競合では、Codexが受領を確定できない場合やClaudeの受領UUIDと応答対応が成立しない場合は未投稿で停止します。受付終了後の要求を別セッションに配送したり、完了済みCodexターンを再開したりすることはありません。Claudeは既に受理した入力が次のターンに回る場合があります。
 
@@ -176,7 +176,7 @@ Codexの追加なし、追加受領・報告反映、明示resume、長時間ツ
 ```text
 usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
              [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]
-             [--accept-updates | --no-accept-updates | --notify] [-- 表示引数]
+             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
        issue -h | --help | --version
 ```
 
@@ -208,59 +208,79 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.1.40は、見出しにRunnerの処理結果と終了コード（シェルの `$?`）を表示します。「対象」はリポジトリとIssue番号、「セッション」は今回起動したCLIとその会話IDです。対象を確認する前に止まった場合は「対象未確定」、セッションを開始していない場合は「未起動」、起動後にIDを確認できなかった場合は「ID未確認」と表示します。
+Issue Runner 0.1.41の案内は `🎫`（Runner共通）・種別絵文字・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。helpとバージョン表示にも同じ接頭辞を付けます。
 
 ```text
+🎫 🚀 Starting Codex (implement)
+🎫 ℹ️ Codex output
+────────────────────
+変更内容を調査しています。
+────────────────────
+
 ━━━━━━━━━━━━━━━━━━━━
-Issue Runner 正常終了（終了コード 0）
-対象        owner/repo#123
-セッション  Codex  11111111-1111-4111-8111-111111111111
-作業結果    完了（PASS）　｜　GitHub報告  投稿済み https://github.com/owner/repo/issues/123#issuecomment-123456
-終了時刻    2026-11-30 09:15:42 JST（実行時間 8分37.8秒）
+🎫 ✅ Runner completed (exit 0)
+🎫 ℹ️ Issue: owner/repo#123
+🎫 ℹ️ Session: Codex / 11111111-1111-4111-8111-111111111111
+🎫 ℹ️ Work result: PASS
+🎫 ✅ GitHub report: posted and verified https://github.com/owner/repo/issues/123#issuecomment-123456
+🎫 ℹ️ Finished: 2026-12-04 09:15:42 JST (elapsed 8m 37.8s)
 ━━━━━━━━━━━━━━━━━━━━
 ```
 
-終了時刻は端末のタイムゾーンに従います。実行時間は起動からの経過時間で、中断・起動前停止でも同じ行に表示します。公開可能なモデル・推論レベルなどの詳細は投稿済みコメントのヘッダで確認できます。
+`Issue` はリポジトリとIssue番号、`Session` は今回起動したCLIとその会話IDです。対象未確定は `Issue: unconfirmed`、未起動は `Session: not started`、起動後にIDを確認できなかった場合は `ID unconfirmed` と表示します。
+
+`Finished` は端末のタイムゾーンでの終了時刻、`elapsed` は起動からの経過時間です。時間・分・秒は `h`・`m`・`s` で表し、中断・起動前停止でも同じ行に表示します。モデル・推論レベルなどの公開可能な詳細は投稿済みコメントのヘッダで確認できます。Runnerが付加する投稿ヘッダも英語ですが、AIの最終報告原文は変更しません。
 
 ### 7.2 メッセージの分類
 
-実行中の「実行コマンド」「コマンド終了」「ファイル変更」「Claude ツール失敗」などは、個々の操作の途中経過です。コマンド終了に続く数値はその操作の終了コードです。Runner全体の終了コードは最後の罫線内の見出しで、依頼した作業の結果は「作業結果」で確認します。
-
-| 終了コード | 終了見出し | 意味 |
+| 接頭辞 | 種別 | 表示例 |
 | --- | --- | --- |
-| 0 | 正常終了 | CLIの正常完了、有効な作業結果、GitHub投稿の本文一致を確認。レビューで要修正や一部完了と報告された場合も含む |
-| 2 | 起動前停止 | 引数、作業場所、CLIの有無、Issueの取得などで停止。作業は未実行 |
-| 3 | Codex実行異常／Claude実行異常 | 当回の報告を投稿できてもCLIの終了コードまたは実行イベントが異常。端末に観測した値を表示 |
-| 3 | 作業結果を判定できません | AIの回答に結果欄がない、形式・値が不正など。安全な本文は投稿できる |
-| 3 | 〈段階〉で停止 | 応答の確認、投稿本文の作成、送信前の安全検査、投稿先の再照合などで停止。「理由」で具体的な段階と診断を確認 |
-| 3 | GitHub投稿拒否／GitHub投稿結果不明 | 下表の「GitHub報告」と確認先を参照 |
-| 130 | 中断 | 利用者の操作やシグナルで中断。セッションと対象Issueで当回の状態を確認 |
+| 🎫 🚀 | 起動 | `Starting Codex (implement)` |
+| 🎫 ℹ️ | 案内・識別情報・CLI出力の見出し | `Issue: owner/repo#123`、`Codex output`、`Claude Code output` |
+| 🎫 ⏳ | 処理中・コマンド要求 | `Codex command started`、`Claude Code started` |
+| 🎫 📥 | Runnerが追加通知を受理 | `Update accepted (CLI receipt unconfirmed)` |
+| 🎫 📨 | CLIが追加指示を受領 | `CLI received the update (work completion unconfirmed)` |
+| 🎫 ✅ | 該当処理の成功 | `Command completed (exit 0)`、`GitHub report: posted and verified` |
+| 🎫 ⚠️ | 注意・結果不明・安全上の非表示 | `GitHub report: outcome unknown`、`Output hidden for safety` |
+| 🎫 ❌ | 該当処理の失敗・拒否 | `Codex error`、`Reason: ...` |
+| 🎫 ⏹️ | Runner中断 | `Runner interrupted (exit 130)` |
 
-「作業結果」はAIによる申告です。完了（PASS）、要修正（FAIL）、一部完了（PARTIAL）、未受入、不明（AI報告）の5種類があります。「未実行」はCLIを起動する前に停止した場合、「判定不能」は当回の応答や有効な結果欄を確認できなかった場合です。
+途中の成功・失敗は個々の操作の状態です。CLIがエラーを通知した後も作業を続ける場合があります。Runner全体の終了コードは最後の太い罫線内の見出し、依頼した作業の結果は `Work result` で確認します。
 
-| GitHub報告 | 意味と確認先 |
+| 終了コード | 終了見出し（`Runner` に続く部分） | 意味 |
+| --- | --- | --- |
+| 0 | `completed` | CLIの正常完了、有効な作業結果、GitHub投稿の本文一致を確認。作業結果がFAIL・PARTIALの場合も含む |
+| 2 | `stopped before launch` | 引数、作業場所、CLIの有無、Issueの取得などで停止。作業は未実行 |
+| 3 | `Codex execution failed` / `Claude Code execution failed` | CLIの終了コードまたは実行イベントが異常。報告の投稿結果は別に表示 |
+| 3 | `work result undetermined` | 結果欄の欠落や形式・値の不正。安全な本文は投稿できる |
+| 3 | `stopped during <stage>` | 応答確認、安全検査、投稿先照合などで停止。`Reason` で段階と診断を確認 |
+| 3 | `GitHub report rejected` / `GitHub report outcome unknown` | 下表を参照 |
+| 130 | `interrupted` | 操作やシグナルによる中断。セッションと対象Issueで状態を確認 |
+
+`Work result` はAIの申告で、PASS・FAIL・PARTIAL・UNKNOWN (agent report)・NOT ACCEPTED（報告値は「未受入」）の5種類です。CLI起動前の停止は `not run`、当回応答や有効な結果欄を確認できない場合は `undetermined` です。Runnerの正常終了を作業PASSと読み替えないでください。
+
+| `GitHub report` | 意味と確認先 |
 | --- | --- |
-| 投稿済み | コメントのID・対象Issue・本文の一致を確認。併記したURLで全文を読める |
-| 未送信 | 送信前に停止。「理由」で停止した段階を確認 |
-| 投稿拒否 | GitHubから明示的な拒否応答を受信。診断に応じて、対象Issue・アクセス権・投稿内容を確認 |
-| 投稿結果不明 | 送信を試みたが受領または本文一致を確認できていない。再送前に表示された受領URLや対象Issueを確認。自動再送はしない |
+| `posted and verified` | コメントのID・対象Issue・全文一致を確認。併記URLで読める |
+| `not sent` | 送信前に停止。`Reason` の段階を確認 |
+| `rejected` | GitHubの明示拒否。対象Issue・アクセス権・投稿内容を確認 |
+| `outcome unknown` | 送信を試みたが受領や全文一致を確認できていない。再送前に受領URLや対象Issueを確認。自動再送はしない |
 
 ### 7.3 異常時の診断と報告本文
 
-複数の問題があるときは、見出しに加えて「作業結果」「GitHub報告」「CLI実行」「理由」を確認します。たとえば、Codexのプロセス終了コードが0でも、実行中にエラーを通知すれば「CLI実行」にその事実を表示します。投稿が成立していれば「GitHub報告」は「投稿済み」で、確認先は当回のCLIセッションです。
+複数の問題があるときは、見出しに加えて`Work result`・`GitHub report`・`CLI execution`・`Reason`を確認します。たとえば、Codexのプロセス終了コードが0でも、実行中にエラーを通知すれば`CLI execution`にその事実を表示します。投稿が成立していれば`GitHub report`は`posted and verified`で、確認先は当回のCLIセッションです。
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━
-Issue Runner GitHub投稿拒否（終了コード 3）
-対象        owner/repo#123
-セッション  Codex  11111111-1111-4111-8111-111111111111
-作業結果    完了（PASS）
-GitHub報告  投稿拒否
-理由        投稿：gh終了値 1（非0終了） / GitHubが投稿を拒否しました / stderr HTTP 403
-確認先      上記のGitHub応答と対象Issue  https://github.com/owner/repo/issues/123
-終了時刻    2026-11-30 09:15:42 JST（実行時間 12.3秒）
-
-投稿を拒否された報告本文（全文）
+🎫 ❌ Runner GitHub report rejected (exit 3)
+🎫 ℹ️ Issue: owner/repo#123
+🎫 ℹ️ Session: Codex / 11111111-1111-4111-8111-111111111111
+🎫 ℹ️ Work result: PASS
+🎫 ❌ GitHub report: rejected
+🎫 ❌ Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
+🎫 ℹ️ Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
+🎫 ℹ️ Finished: 2026-12-04 09:15:42 JST (elapsed 12.3s)
+🎫 ℹ️ Report body (full, safety checked; rejected)
 ━━━━━━━━━━━━━━━━━━━━
 〈実際の画面では、ここに投稿用のヘッダとAIの回答全文が入ります〉
 ━━━━━━━━━━━━━━━━━━━━
@@ -268,17 +288,17 @@ GitHub報告  投稿拒否
 
 投稿済みの場合は本文を端末に重ねて表示しません。未送信・投稿拒否・投稿結果不明で安全検査済みの投稿本文があれば、中央と末尾の罫線の間に全文を表示します。本文を作成できなかった場合や安全検査で止まった場合は、要約に理由を表示します。資格情報を含む可能性のある診断は固定案内で伏せます。投稿結果不明時は `gh issue view 123 -R owner/repo --comments` でも確認できます。
 
-不可視文字が混入したときは、「理由」で保存済み回答のどこを調べるかが分かります。たとえば「U+200C、分類Cf、1件、最初は報告原文 33行 424文字目」は、投稿用ヘッダを除いた最終回答の位置です。行・行内位置は1始まりで、LFで次の行に進みます。タブ、結合文字、絵文字も各コードポイントで数えるため、端末の表示幅やUTF-8バイト数とは異なります。
+不可視文字が混入したときは、`Reason`で保存済み回答のどこを調べるかが分かります。たとえば`U+200C, category Cf, count 1, first in report text at line 33, character 424 (1-based code points)`は、投稿用ヘッダを除いた最終回答の位置です。行・行内位置は1始まりで、LFで次の行に進みます。タブ、結合文字、絵文字も各コードポイントで数えるため、端末の表示幅やUTF-8バイト数とは異なります。
 
 原文に禁止文字があれば、その件数と最初の位置を示します。原文が通ってもJSONエスケープの復号で禁止文字が現れれば、復号文字列全体での検出件数と、最初に検出した文字列内の位置を示します。構造化報告の文字列は、キーを含めた出現順の番号で識別します。該当行やキー名、拒否本文は表示しません。UTF-8として解釈できないバイト列にはUnicode位置を付けません。
 
-「CLI実行」が終了コード0、「作業結果」がPARTIALでも、「報告検査」が安全検査で拒否ならGitHub報告は未送信です。原本は当回の作業ディレクトリで標準CLIの保存済み会話を開いて確認してください。対象を確定できた場合は「原本確認」に `codex resume <UUID>` または `claude --resume <UUID>` が出ます。会話を読むだけなら追加指示の入力や `issue` の再実行は不要です。
+`CLI execution`が終了コード0、`Work result`がPARTIALでも、`Report validation`が安全検査で拒否ならGitHub報告は未送信です。原本は当回の作業ディレクトリで標準CLIの保存済み会話を開いて確認してください。対象を確定できた場合は`Original`に `codex resume <UUID>` または `claude --resume <UUID>` が出ます。会話を読むだけなら追加指示の入力や `issue` の再実行は不要です。
 
-ghの失敗は「Issue取得」「投稿先の再照合」「投稿」「投稿の読戻し」の段階と合わせて読みます。終了値が得られた場合はその値を表示し、非0終了、timeout、起動不能、応答の解析・照合失敗を区別します。stderrは完全な単一行を検査して最大400文字まで表示します。複数行、秘密・制御文字を含む値、期限時点の断片などは固定案内になります。取得で止まったら、同じ端末で `gh issue view 123 -R owner/repo --json number,body,state,url >/dev/null` を実行し、直後の `echo $?` で現在の読取可否を確認できます。現在の成功だけで過去の失敗原因は特定できません。
+ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の段階と合わせて読みます。終了値が得られた場合はその値を表示し、非0終了、timeout、起動不能、応答の解析・照合失敗を区別します。stderrは完全な単一行を検査して最大400文字まで表示します。複数行、秘密・制御文字を含む値、期限時点の断片などは固定案内になります。取得で止まったら、同じ端末で `gh issue view 123 -R owner/repo --json number,body,state,url >/dev/null` を実行し、直後の `echo $?` で現在の読取可否を確認できます。現在の成功だけで過去の失敗原因は特定できません。
 
 ### 7.4 Codex・Claude Codeからのエラー通知
 
-実行中は通知の次の行にCLIが返した理由を表示します。たとえば、再開直後に `Codex エラー` と出たら、その下のメッセージで内容を確認できます。個々の操作の失敗後もCLIが作業を続けることがあるため、当回の成否は最後の罫線内で確認してください。
+実行中はRunnerの見出しと細い罫線の下に、CLIが返した理由を表示します。たとえば、再開直後に `🎫 ❌ Codex error` と出たら、その下のメッセージで内容を確認できます。個々の操作の失敗後もCLIが作業を続けることがあるため、当回の成否は最後の罫線内で確認してください。
 
 | CLI・場面 | 表示する内容 |
 | --- | --- |
@@ -288,7 +308,7 @@ ghの失敗は「Issue取得」「投稿先の再照合」「投稿」「投稿�
 | Claude Codeの実行失敗 | 最終イベントのエラー一覧・起動失敗理由・終了種別。最終回答が届かなかった場合も、取得できた理由を端末で確認できます |
 | 標準エラー出力（両CLI） | `error:`、`warning:`、`warn:`、`fatal:`、`caused by:` の診断行、日時付きの `ERROR`・`WARN`、JSONのエラーメッセージ。CLI異常時は単独の説明行も対象です |
 
-CLI実行が異常なら、終了要約の「CLI診断」に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ「詳細なし」と表示します。これらの診断をGitHub報告に追記することはありません。
+CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
 
 診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。従来から表示するCodexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は従来どおり報告本文として扱います。
 
@@ -297,6 +317,7 @@ CLI実行が異常なら、終了要約の「CLI診断」に直近のイベン�
 ルート直下の [issue](issue) が実行・配布の正本、このREADMEが唯一の説明文書、[test_issue.py](test_issue.py) が合成回帰試験です。公開helpは実行ファイルが生成します。開発・配布・実行のための専用の管理ファイルや監督処理は追加しません。
 
 - 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。追加コメントの取得や指示の解析はしません。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
+- Runnerの端末表示は共通の `🎫` と種別絵文字、英語で統一します。CLIの本文・エラー理由は検査後に細い罫線内で元の言語を保ちます。終了要約と安全検査済み報告全文は太い罫線で区切ります。
 - 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、従来のCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告には通常の日本語・Markdownを使います。LF、CRLF、タブを許可し、それ以外のCc・Cf・Cs・Zl・Zpは拒否します。技術識別子に混入した不可視文字やANSIエスケープなどを説明するときは、文字そのものを貼らず `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントのJSONから取得した報告原文をRunnerが再検査し、禁止文字の削除、正規化、改行変換、再生成は行いません。

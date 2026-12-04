@@ -293,13 +293,14 @@ class Integration(Fixture):
                         else:
                             self.assertEqual("--continue" in args, operation == ("--last",))
                             self.assertEqual("--resume" in args, bool(operation) and operation[0] == "--resume")
-                        self.assert_summary(out, "正常終了")
+                        self.assert_summary(out, "completed")
                         summary = out.split(ISSUE.SUMMARY_RULE)[1].strip().splitlines()
                         sid = OTHER if operation[:1] == ("--resume",) else SID
                         self.assertEqual(summary[:-1], [
-                            "Issue Runner 正常終了（終了コード 0）", "対象        fixture/one#1",
-                            f"セッション  {ISSUE.LABELS[cli]}  {sid}",
-                            "作業結果    完了（PASS）　｜　GitHub報告  投稿済み " + reference(identifier=300),
+                            "🎫 ✅ Runner completed (exit 0)", "🎫 ℹ️ Issue: fixture/one#1",
+                            f"🎫 ℹ️ Session: {ISSUE.LABELS[cli]} / {sid}",
+                            "🎫 ℹ️ Work result: PASS",
+                            "🎫 ✅ GitHub report: posted and verified " + reference(identifier=300),
                         ])
         self.assertFalse((self.home / ".local/state").exists())
         self.assertEqual(len(self.posts()), 12)
@@ -383,9 +384,9 @@ class Integration(Fixture):
     def test_claude_wrong_result_id_is_not_substituted_from_assistant(self):
         self.control(result_sid=OTHER)
         out = self.invoke("1", "--cli", "claude", expected=3)
-        self.assertIn("開始IDが一致しません", out)
+        self.assertIn("start session ID mismatch", out)
         self.assertEqual(self.posts(), [])
-        self.assertNotIn("報告本文（全文）", out)
+        self.assertNotIn("Report body (full, safety checked", out)
 
     def test_end_event_failures_do_not_change_cli_failure_to_success(self):
         for cli in ("codex", "claude"):
@@ -396,11 +397,11 @@ class Integration(Fixture):
                     self.control(**{anomaly: True})
                     before = len(self.posts())
                     out = self.invoke("1", "--cli", cli, expected=3)
-                    self.assertIn("プロセス終了コード 0", out)
+                    self.assertIn("Process exit 0", out)
                     self.assertEqual(len(self.posts()), before + (anomaly == "failed_event"))
                     if anomaly == "failed_event":
-                        self.assert_summary(out, "Codex実行異常", 3)
-                        reason = "プロセス終了コード 0、ターンの失敗を通知（turn.failed）"
+                        self.assert_summary(out, "Codex execution failed", 3)
+                        reason = "Process exit 0, turn failure reported (turn.failed)"
                         self.assertIn(reason, out)
                         self.assertIn(reason, (self.base / "posted.txt").read_text())
 
@@ -414,7 +415,7 @@ class Integration(Fixture):
             for setting in (dict(missing_start=True), dict(bad_report=True, prose="")):
                 self.control(**setting)
                 out = self.invoke("1", "--cli", cli, expected=3)
-                self.assertIn("プロセス終了コード 0", out)
+                self.assertIn("Process exit 0", out)
         self.assertEqual(self.posts(), [])
 
     def test_safe_report_without_work_result_is_posted_by_both_clis(self):
@@ -435,32 +436,32 @@ class Integration(Fixture):
                     count = len(self.posts())
                     out = self.invoke("1", "--cli", cli, expected=3)
                     self.assertEqual(len(self.posts()), count + 1)
-                    self.assertIn("プロセス終了コード 0", out)
-                    self.assertIn("報告検査    作業結果欄が不正", out)
-                    self.assertIn("GitHub報告  投稿済み", out)
-                    self.assertIn("作業結果    判定不能", out)
-                    self.assertIn("作業結果を判定できません", out)
+                    self.assertIn("Process exit 0", out)
+                    self.assertIn("Report validation: invalid work result", out)
+                    self.assertIn("GitHub report: posted and verified", out)
+                    self.assertIn("Work result: undetermined", out)
+                    self.assertIn("work result undetermined", out)
                     self.assertTrue((self.base / "posted.txt").read_bytes().endswith(final.encode()))
         self.assertEqual(len(self.posts()), 2 * len(cases))
 
     def test_nonzero_exit_keeps_work_and_post_result_separate(self):
         self.control(exit_code=7)
         out = self.invoke("1", expected=3)
-        self.assertIn("プロセス終了コード 7", out)
-        self.assertIn("作業結果    完了（PASS）", out)
-        self.assertIn("GitHub報告  投稿済み", out)
+        self.assertIn("Process exit 7", out)
+        self.assertIn("Work result: PASS", out)
+        self.assertIn("GitHub report: posted and verified", out)
 
     def test_cli_and_post_failures_keep_both_reasons_and_exact_body(self):
         self.control(failed_event=True, post="lost", prose="一部完了の報告\n")
         self.write("report.json", {**REPORT, "result": "PARTIAL"})
         out = self.invoke("1", expected=3)
         before, summary, body, after = out.split(ISSUE.SUMMARY_RULE)
-        self.assertIn("起動", before)
-        self.assertIn("Issue Runner GitHub投稿結果不明（終了コード 3）", summary)
-        self.assertIn("作業結果    一部完了（PARTIAL）", summary)
-        self.assertIn("CLI実行     Codex  プロセス終了コード 0、ターンの失敗を通知", summary)
-        self.assertIn("理由        投稿：gh終了値 1", summary)
-        self.assertIn("再送前に既存コメントを確認", summary)
+        self.assertIn("Starting", before)
+        self.assertIn("Runner GitHub report outcome unknown (exit 3)", summary)
+        self.assertIn("Work result: PARTIAL", summary)
+        self.assertIn("CLI execution: Codex / Process exit 0, turn failure reported", summary)
+        self.assertIn("Reason: Posting: gh exit 1", summary)
+        self.assertIn("check existing comments before resending", summary)
         self.assertEqual(body, "\n" + (self.base / "posted.txt").read_text() + "\n")
         self.assertEqual(after, "\n")
         self.assertEqual(len(self.posts()), 1)
@@ -472,34 +473,34 @@ class Integration(Fixture):
         self.assertEqual(self.posts(), [])
 
     def test_post_states_and_precise_readback_without_retry(self):
-        for control, expected in (("reject", "投稿拒否"), ("lost", "投稿結果不明"),
-                                  ("readback_fail", "投稿結果不明"), ("wrong_id", "投稿結果不明"),
-                                  ("wrong_body", "投稿結果不明"), ("nonzero_receipt", "投稿済み"),
-                                  ("receipt_fragment", "投稿結果不明")):
+        for control, expected in (("reject", "rejected"), ("lost", "outcome unknown"),
+                                  ("readback_fail", "outcome unknown"), ("wrong_id", "outcome unknown"),
+                                  ("wrong_body", "outcome unknown"), ("nonzero_receipt", "posted and verified"),
+                                  ("receipt_fragment", "outcome unknown")):
             with self.subTest(control=control):
                 before = len(self.posts())
                 self.control(post=control)
-                out = self.invoke("1", expected=0 if expected == "投稿済み" else 3)
-                self.assertIn("GitHub報告  " + expected, out)
+                out = self.invoke("1", expected=0 if expected == "posted and verified" else 3)
+                self.assertIn("GitHub report: " + expected, out)
                 self.assertEqual(len(self.posts()), before + 1)
                 if control in ("lost", "readback_fail"):
-                    self.assertIn("gh終了値 1（非0終了）", out)
-                    self.assertIn("stderr 空", out)
-                if expected == "投稿済み":
-                    self.assertIn("GitHub報告  投稿済み " + reference(identifier=300), out)
-                    self.assertNotIn("報告本文（全文）", out)
+                    self.assertIn("gh exit 1 (nonzero)", out)
+                    self.assertIn("stderr empty", out)
+                if expected == "posted and verified":
+                    self.assertIn("GitHub report: posted and verified " + reference(identifier=300), out)
+                    self.assertNotIn("Report body (full, safety checked", out)
                 else:
-                    self.assertNotIn("GitHub報告  投稿済み", out)
-                    self.assertIn("報告本文（全文）", out)
+                    self.assertNotIn("GitHub report: posted and verified", out)
+                    self.assertIn("Report body (full, safety checked", out)
                     self.assertIn("実施内容\nISSUE_REPORT: ", out)
-                    self.assertEqual("確認先      " + reference(identifier=300) in out,
+                    self.assertEqual("Check: " + reference(identifier=300) in out,
                                      control in ("readback_fail", "wrong_id", "wrong_body"))
         self.assertFalse(any("--paginate" in row["args"] for row in self.calls()))
 
     def test_long_post_rejection_or_missing_receipt_preserves_report_without_retry(self):
         prose = "日本語の実施記録です。\n" * 1000
         final = prose + "ISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)
-        for post, status in (("too_long", "投稿拒否"), ("lost", "投稿結果不明")):
+        for post, status in (("too_long", "rejected"), ("lost", "outcome unknown")):
             with self.subTest(post=post):
                 before = len(self.calls())
                 self.control(prose=prose, post=post)
@@ -510,34 +511,34 @@ class Integration(Fixture):
                 self.assertFalse(any(row["args"][0] == "api" for row in calls))
                 body = (self.base / "posted.txt").read_bytes()
                 self.assertTrue(body.endswith(final.encode()))
-                self.assertTrue(out.endswith("報告本文（全文）\n" + ISSUE.SUMMARY_RULE + "\n" + body.decode()
+                self.assertTrue(out.endswith("Report body (full, safety checked; " + status + ")\n" + ISSUE.SUMMARY_RULE + "\n" + body.decode()
                                              + "\n" + ISSUE.SUMMARY_RULE + "\n"))
-                self.assertNotIn("CLI実行     ", out)
-                self.assertIn("作業結果    完了（PASS）", out)
-                self.assertIn("GitHub報告  " + status, out)
-                self.assertIn("gh終了値 1（非0終了）", out)
-                self.assertIn("確認先      ", out)
+                self.assertNotIn("CLI execution: ", out)
+                self.assertIn("Work result: PASS", out)
+                self.assertIn("GitHub report: " + status, out)
+                self.assertIn("gh exit 1 (nonzero)", out)
+                self.assertIn("Check: ", out)
                 if post == "too_long":
                     self.assertIn("Body is too long (HTTP 422)", out)
                 else:
-                    self.assertIn("再送前に既存コメントを確認", out)
+                    self.assertIn("check existing comments before resending", out)
 
     def test_gh_errors_identify_stage_and_never_echo_stdout_or_retry(self):
-        for stage, label, posting in (("fetch", "Issue取得", "未送信"),
-                                      ("precheck", "投稿先の再照合", "未送信"),
-                                      ("send", "投稿", "投稿結果不明"),
-                                      ("readback", "投稿の読戻し", "投稿結果不明")):
+        for stage, label, posting in (("fetch", "Issue fetch", "not sent"),
+                                      ("precheck", "Destination recheck", "not sent"),
+                                      ("send", "Posting", "outcome unknown"),
+                                      ("readback", "Readback", "outcome unknown")):
             for code in (7, 0):
                 with self.subTest(stage=stage, code=code):
                     self.control(gh_stage=stage, gh_code=code, gh_stderr="gh: 接続先を確認" if code else "")
                     posts, launches = len(self.posts()), len(self.launches())
                     out = self.invoke("1", expected=2 if stage == "fetch" else 3)
-                    self.assertIn("理由        " + label + "：", out)
-                    self.assertIn(f"gh終了値 {code}", out)
-                    self.assertIn("gh: 接続先を確認" if code else "応答解析不成立", out)
+                    self.assertIn("Reason: " + label + ":", out)
+                    self.assertIn(f"gh exit {code}", out)
+                    self.assertIn("gh: 接続先を確認" if code else "Invalid response", out)
                     if not code:
-                        self.assertIn("stderr 空", out)
-                    self.assertIn("GitHub報告  " + posting, out)
+                        self.assertIn("stderr empty", out)
+                    self.assertIn("GitHub report: " + posting, out)
                     self.assertNotIn("stdout fixture must stay private", out)
                     self.assertEqual(len(self.posts()) - posts, int(stage in ("send", "readback")))
                     self.assertEqual(len(self.launches()) - launches, int(stage != "fetch"))
@@ -549,10 +550,10 @@ class Integration(Fixture):
             with self.subTest(stderr=value):
                 self.control(gh_stage="fetch", gh_code=6, gh_stderr=value)
                 out = self.invoke("1", expected=2)
-                self.assertIn("gh終了値 6", out)
+                self.assertIn("gh exit 6", out)
                 self.assertIn(ISSUE.HIDDEN_LINE, out)
                 for fragment in ("fixture", "$FIXTURE_REF", "aaaa", "stdout fixture"):
-                    self.assertNotIn(fragment, out.split("Issue取得：", 1)[1].splitlines()[0])
+                    self.assertNotIn(fragment, out.split("Issue fetch:", 1)[1].splitlines()[0])
         self.assertFalse(self.launches() or self.posts())
 
     def test_identical_reports_from_separate_invocations_are_not_rejected(self):
@@ -561,18 +562,18 @@ class Integration(Fixture):
         self.assertEqual(len(self.posts()), 2)
 
     def test_work_failure_does_not_become_cli_failure(self):
-        for result, label in (("FAIL", "要修正（FAIL）"), ("PARTIAL", "一部完了（PARTIAL）"),
-                              ("未受入", "未受入"), ("UNKNOWN", "不明（AI報告）")):
+        for result, label in (("FAIL", "FAIL"), ("PARTIAL", "PARTIAL"),
+                              ("未受入", "NOT ACCEPTED"), ("UNKNOWN", "UNKNOWN (agent report)")):
             with self.subTest(result=result):
                 self.write("report.json", {**REPORT, "result": result})
                 out = self.invoke("1")
-                self.assertIn("作業結果    " + label + "　｜　GitHub報告  投稿済み", out)
-                self.assert_summary(out, "正常終了")
+                self.assertIn("Work result: " + label + "\n🎫 ✅ GitHub report: posted and verified", out)
+                self.assert_summary(out, "completed")
 
     def test_model_effort_and_native_argument_boundaries(self):
         out = self.invoke("1", "--model", "gpt-6.2-sol", "--effort", "high", "--color=never")
         self.assertNotIn("gpt-6.2-sol", out)
-        self.assertIn("- モデル指定: gpt-6.2-sol", (self.base / "posted.txt").read_text())
+        self.assertIn("- Requested model: gpt-6.2-sol", (self.base / "posted.txt").read_text())
         args = self.launches()[-1]["args"]
         self.assertIn('model_reasoning_effort="high"', args)
         self.assertIn("--color=never", args)
@@ -585,17 +586,17 @@ class Integration(Fixture):
                 self.env["TZ"] = tz
                 before = int(time.time())
                 out = self.invoke("1", "--not-a-runner-option", expected=2)
-                self.assert_summary(out, "起動前停止", 2)
-                stamp = out.split("終了時刻    ", 1)[1].split("（実行時間", 1)[0]
+                self.assert_summary(out, "stopped before launch", 2)
+                stamp = out.split("🎫 ℹ️ Finished: ", 1)[1].split(" (elapsed", 1)[0]
                 local, zone = stamp.rsplit(" ", 1)
                 self.assertEqual(zone, label)
                 timestamp = datetime.fromisoformat(local + offset).timestamp()
                 self.assertLessEqual(before, timestamp)
                 self.assertLessEqual(timestamp, time.time())
-                self.assertIn("対象        対象未確定", out)
-                self.assertIn("引数確認", out)
-                self.assertIn("セッション  未起動", out)
-                self.assertIn("作業結果    未実行", out)
+                self.assertIn("Issue: unconfirmed", out)
+                self.assertIn("Argument validation", out)
+                self.assertIn("Session: not started", out)
+                self.assertIn("Work result: not run", out)
                 self.assertNotIn("報告コメント", out)
         self.assertEqual(self.calls(), [])
 
@@ -633,7 +634,7 @@ class Integration(Fixture):
             self.assertEqual(proc.wait(timeout=8), 130)
             out, error = proc.communicate(timeout=8)
             self.assertEqual(proc.returncode, 130, out + error)
-            self.assert_summary(out, "中断", 130)
+            self.assert_summary(out, "interrupted", 130)
             self.assertEqual(list(temporary.iterdir()), [])
             self.assertEqual(self.posts(), [])
             with self.assertRaises(ProcessLookupError):
@@ -672,7 +673,7 @@ class Integration(Fixture):
         self.control(start_sid=SID)
         for cli in ("codex", "claude"):
             out = self.invoke("1", "--cli", cli, "--resume", OTHER, expected=3)
-            self.assertIn("開始セッションIDが一致しません", out)
+            self.assertIn("start session ID mismatch", out)
             self.assertIn(OTHER, self.launches()[-1]["args"])
         self.assertEqual(len(self.launches()), 2)
         self.assertEqual(self.posts(), [])
@@ -746,8 +747,8 @@ class Integration(Fixture):
                     self.assertEqual(detail in summary, code != 0)
                     self.assertNotIn(detail, posted)
                 if code == 0:
-                    self.assertLess(progress.index(details[0]), progress.index("Codex 処理開始"))
-                self.assertIn("投稿済み", summary)
+                    self.assertLess(progress.index(details[0]), progress.index("Codex turn started"))
+                self.assertIn("posted and verified", summary)
 
     def test_tool_and_api_failures_show_cli_reasons_without_changing_outcome(self):
         for cli, events, expected in (
@@ -770,7 +771,7 @@ class Integration(Fixture):
                 self.control(events=events)
                 out = self.invoke("1", "--cli", cli)
                 progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
-                self.assertIn("正常終了（終了コード 0）", summary)
+                self.assertIn("Runner completed (exit 0)", summary)
                 self.assertNotIn("非公開引数", out)
                 for detail in expected:
                     self.assertIn(detail, progress)
@@ -816,7 +817,7 @@ class Integration(Fixture):
                 self.assertNotIn("前段", out)
                 self.assertNotIn("後段", out)
                 self.assertIn(ISSUE.HIDDEN_LINE, out)
-                self.assertIn("試験成功" if cli == "codex" else "Claude 処理開始", out)
+                self.assertIn("試験成功" if cli == "codex" else "Claude Code started", out)
 
     def test_punctuated_credentials_hide_whole_output_and_refuse_publication(self):
         value = "合成前段 password=fixtureHead!mark:fixtureTail 合成後段"
@@ -825,7 +826,7 @@ class Integration(Fixture):
                 self.control(progress=value, prose=value + "\n", observed_model=value)
                 out = self.invoke("1", "--cli", cli, "--model", value, expected=3)
                 self.assertIn(ISSUE.HIDDEN_LINE, out)
-                self.assertIn("GitHub報告  未送信", out)
+                self.assertIn("GitHub report: not sent", out)
                 self.assertNotIn("観測モデル ：", out)
                 self.assertNotIn("モデル指定 ", out)
                 for part in ("合成前段", "fixtureHead", "fixtureTail", "合成後段"):
@@ -842,7 +843,7 @@ class Integration(Fixture):
                 self.control(bad_report=True, prose=final)
                 before = len(self.calls())
                 out = self.invoke("1", "--cli", cli)
-                self.assertIn("GitHub報告  投稿済み", out)
+                self.assertIn("GitHub report: posted and verified", out)
                 calls = self.calls()[before:]
                 self.assertEqual(sum(r["args"][:2] == ["issue", "comment"] for r in calls), 1)
                 self.assertEqual(sum(r["args"][:1] == ["api"] for r in calls), 1)
@@ -853,7 +854,7 @@ class Integration(Fixture):
                     unsafe = markdown + "ISSUE_REPORT: " + json.dumps({**REPORT, "detail": field})
                     self.control(bad_report=True, prose=unsafe, progress=json.dumps(field))
                     out = self.invoke("1", "--cli", cli, expected=3)
-                    self.assertIn("GitHub報告  未送信", out)
+                    self.assertIn("GitHub report: not sent", out)
                     self.assertNotIn(json.dumps(field), out)
                     self.assertNotIn("fake!tail", out)
                     self.assertNotIn("$RUNTIME_KEY", out)
@@ -878,7 +879,7 @@ class Integration(Fixture):
                         self.assertNotIn(prefix, out)
                     else:
                         self.assertIn(sample, out)
-                        self.assertIn("GitHub報告  投稿済み", out)
+                        self.assertIn("GitHub report: posted and verified", out)
                         self.assertTrue((self.base / "posted.txt").read_bytes().endswith(final.encode()))
 
     def test_ambiguous_termination_does_not_publish_either_cli(self):
@@ -889,17 +890,17 @@ class Integration(Fixture):
                     self.control(**({"oversize": True, "oversize_eof": True} if case == "oversize_eof"
                                     else {case: True}))
                     out = self.invoke("1", "--cli", cli, expected=3)
-                    self.assertIn("作業結果    判定不能", out)
-                    self.assertIn("プロセス終了コード 0", out)
-                    self.assertIn("GitHub報告  未送信", out)
-                    self.assertNotIn("報告本文（全文）", out)
+                    self.assertIn("Work result: undetermined", out)
+                    self.assertIn("Process exit 0", out)
+                    self.assertIn("GitHub report: not sent", out)
+                    self.assertNotIn("Report body (full, safety checked", out)
         self.assertEqual(self.posts(), [])
 
     def test_claude_result_missing_id_or_body_cannot_use_assistant_message(self):
         for case in ("missing_result_id", "bad_result"):
             self.control(**{case: True})
             out = self.invoke("1", "--cli", "claude", expected=3)
-            self.assertIn("GitHub報告  未送信", out)
+            self.assertIn("GitHub report: not sent", out)
         self.assertEqual(self.posts(), [])
 
     def test_secret_after_long_report_text_is_refused_without_disclosure(self):
@@ -911,8 +912,8 @@ class Integration(Fixture):
             with self.subTest(cli=cli):
                 self.control(raw_report=raw)
                 out = self.invoke("1", "--cli", cli, expected=3)
-                self.assertIn("秘密検査に抵触しました", out)
-                self.assertIn("GitHub報告  未送信", out)
+                self.assertIn("Secret detected", out)
+                self.assertIn("GitHub report: not sent", out)
                 self.assertNotIn("ISSUE_REPORT:", out)
                 self.assertNotIn(escaped_secret, out)
         self.assertEqual(self.posts(), [])
@@ -949,12 +950,12 @@ class Integration(Fixture):
             self.assertNotIn("全体結果\n", body)
             self.assertNotIn(prose.splitlines()[0], out)
             self.assertNotIn(sha, out)
-            self.assert_summary(out, "正常終了")
-            self.assertIn("対象        fixture/one#1", out)
+            self.assert_summary(out, "completed")
+            self.assertIn("🎫 ℹ️ Issue: fixture/one#1", out)
             self.assertNotIn("fixture-model", out)
-            self.assertIn(f"セッション  {ISSUE.LABELS[cli]}  {SID}", out)
-            self.assertIn("GitHub報告  投稿済み " + reference(identifier=300), out)
-            self.assertIn("（実行時間 ", out)
+            self.assertIn(f"Session: {ISSUE.LABELS[cli]} / {SID}", out)
+            self.assertIn("GitHub report: posted and verified " + reference(identifier=300), out)
+            self.assertIn(" (elapsed ", out)
             self.assertNotIn("観測モデル", out)
             calls = self.calls()[before:]
             self.assertEqual(sum(row["args"][:2] == ["issue", "comment"] for row in calls), 1)
@@ -965,26 +966,26 @@ class Integration(Fixture):
         name = "test_collector_owner_ledger_registration.py"
         for cli in ("codex", "claude"):
             for prose, hidden, reason in (
-                (f"export API_TOKEN='{sha}'\n", sha, "秘密検査"),
-                (f'```json\n{{"password": "{name}"}}\n```\n', name, "秘密検査"),
-                (f"--api-key '{name}'\n", name, "秘密検査"),
-                (f"https://git:{OTHER}@example.invalid/\n", OTHER, "秘密検査"),
-                (f'API_TOKEN_SHA256="{sha}"\n', sha, "秘密検査"),
-                (f"Authorization: Bearer {OTHER}\n", OTHER, "秘密検査"),
-                ("-----BEGIN PRIVATE KEY-----\n合成内容\n", "合成内容", "秘密検査"),
-                ("表示不可\x1b\n", "表示不可", "制御文字"),
+                (f"export API_TOKEN='{sha}'\n", sha, "Secret detected"),
+                (f'```json\n{{"password": "{name}"}}\n```\n', name, "Secret detected"),
+                (f"--api-key '{name}'\n", name, "Secret detected"),
+                (f"https://git:{OTHER}@example.invalid/\n", OTHER, "Secret detected"),
+                (f'API_TOKEN_SHA256="{sha}"\n', sha, "Secret detected"),
+                (f"Authorization: Bearer {OTHER}\n", OTHER, "Secret detected"),
+                ("-----BEGIN PRIVATE KEY-----\n合成内容\n", "合成内容", "Secret detected"),
+                ("表示不可\x1b\n", "表示不可", "control character"),
             ):
                 with self.subTest(cli=cli, reason=reason):
                     self.control(prose=prose)
                     out = self.invoke("1", "--cli", cli, expected=3)
                     self.assertIn(reason, out)
-                    self.assert_summary(out, "送信前の安全検査で停止", 3)
-                    self.assertIn("安全検査を通過していないため表示できません", out)
-                    self.assertIn(f"セッション  {ISSUE.LABELS[cli]}  {SID}", out)
-                    self.assertIn("GitHub報告  未送信", out)
-                    self.assertIn("プロセス終了コード 0", out)
-                    self.assertIn("報告検査    安全検査で拒否", out)
-                    self.assertNotIn("報告本文（全文）", out)
+                    self.assert_summary(out, "stopped during Publication safety check", 3)
+                    self.assertIn("hidden because safety validation did not pass", out)
+                    self.assertIn(f"Session: {ISSUE.LABELS[cli]} / {SID}", out)
+                    self.assertIn("GitHub report: not sent", out)
+                    self.assertIn("Process exit 0", out)
+                    self.assertIn("Report validation: rejected by safety check", out)
+                    self.assertNotIn("Report body (full, safety checked", out)
                     self.assertNotIn(prose.strip(), out)
                     self.assertNotIn(hidden, out)
         self.assertEqual(self.posts(), [])
@@ -993,8 +994,8 @@ class Integration(Fixture):
         prefix = "\r\n" * 32 + "日" * 418 + "💡e\u0301\ts"
         for cli, resume in (("codex", "codex resume"), ("claude", "claude --resume")):
             for prose, extra, expected in (
-                (prefix + "\u200c非公開断片\n", {}, "報告原文 33行 424文字目"),
-                ("非公開断片\n", {"非公開項目": ["日\n💡\u200c"]}, "JSON復号文字列内 2行 2文字目"),
+                (prefix + "\u200c非公開断片\n", {}, "report text at line 33, character 424"),
+                ("非公開断片\n", {"非公開項目": ["日\n💡\u200c"]}, "decoded JSON string at line 2, character 2"),
             ):
                 with self.subTest(cli=cli, decoded=bool(extra)):
                     self.control(prose=prose, escape_events=cli == "claude",
@@ -1002,39 +1003,39 @@ class Integration(Fixture):
                     before = len(self.calls())
                     out = self.invoke("1", "--cli", cli, expected=3)
                     self.assertEqual([row["tool"] for row in self.calls()[before:]], ["gh", cli])
-                    self.assertIn("U+200C、分類Cf、1件", out)
+                    self.assertIn("U+200C, category Cf, count 1", out)
                     self.assertIn(expected, out)
                     if extra:
-                        self.assertIn("構造化報告の文字列#5", out)
+                        self.assertIn("structured report string #5", out)
                     self.assertIn(resume + " " + SID, out)
-                    self.assertIn("プロセス終了コード 0", out)
-                    self.assertIn("一部完了（PARTIAL）", out)
-                    self.assertIn("GitHub報告  未送信", out)
+                    self.assertIn("Process exit 0", out)
+                    self.assertIn("PARTIAL", out)
+                    self.assertIn("GitHub report: not sent", out)
                     for private in ("非公開断片", "非公開項目", "\u200c", "ISSUE_REPORT:"):
                         self.assertNotIn(private, out)
 
     def test_invalid_transport_diagnostics_do_not_expose_or_retry(self):
         for cli in ("codex", "claude"):
-            for setting, reason in (("invalid_utf8_event", "イベントをUTF-8"),
-                                    ("malformed_event", "イベントを完全なJSON")):
+            for setting, reason in (("invalid_utf8_event", "native CLI event UTF-8"),
+                                    ("malformed_event", "native CLI event JSON")):
                 self.control(**{setting: True})
                 out = self.invoke("1", "--cli", cli, expected=3)
                 self.assertIn(reason, out)
                 self.assertNotIn("private", out)
-                self.assertIn("GitHub報告  未送信", out)
+                self.assertIn("GitHub report: not sent", out)
         self.control(invalid_utf8_final=True)
         out = self.invoke("1", expected=3)
-        self.assertIn("最終応答の読取り", out)
-        self.assertIn("UTF-8文字列として読めません", out)
+        self.assertIn("Final response read", out)
+        self.assertIn("Invalid UTF-8 text", out)
         self.assertNotIn("private", out)
         self.control(terminal={"result": "private\ud800"}, escape_events=True)
         out = self.invoke("1", "--cli", "claude", expected=3)
-        self.assertIn("U+D800、分類Cs", out)
+        self.assertIn("U+D800, category Cs", out)
         self.assertNotIn("private", out)
         self.assertEqual(len(self.launches()), 6)
         self.control(body="private\n日\ud800", escape_events=True)
         out = self.invoke("1", expected=2)
-        self.assertIn("U+D800、分類Cs、1件、最初はIssue本文 2行 2文字目", out)
+        self.assertIn("U+D800, category Cs, count 1, first in Issue body at line 2, character 2", out)
         self.assertNotIn("private", out)
         self.assertEqual(len(self.launches()), 6)
         self.assertFalse(self.posts())
@@ -1055,14 +1056,14 @@ class Integration(Fixture):
                 with self.subTest(cli=cli, case=index):
                     self.control(bad_report=True, prose=final)
                     out = self.invoke("1", "--cli", cli, expected=3)
-                    self.assertIn("秘密検査に抵触しました", out)
-                    self.assertIn("GitHub報告  未送信", out)
-                    self.assertIn("当回の標準CLIの保存済み会話", out)
+                    self.assertIn("Secret detected", out)
+                    self.assertIn("GitHub report: not sent", out)
+                    self.assertIn("saved conversation for this native CLI run", out)
                     self.assertNotIn(SECRET_VALUES[5], out)
                     self.assertNotIn(escaped, out)
                     self.assertNotIn(FINGERPRINT, out)
-                    self.assertNotIn("報告本文（全文）", out)
-                    self.assert_summary(out, "送信前の安全検査で停止", 3)
+                    self.assertNotIn("Report body (full, safety checked", out)
+                    self.assert_summary(out, "stopped during Publication safety check", 3)
         self.assertEqual(self.posts(), [])
         self.assertFalse((self.base / "posted.txt").exists())
 
@@ -1071,7 +1072,7 @@ class Integration(Fixture):
         out = self.invoke("1")
         body = (self.base / "posted.txt").read_bytes().decode()
         self.assertTrue(body.endswith("ISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)))
-        self.assertIn("GitHub報告  投稿済み " + reference(identifier=300), out)
+        self.assertIn("GitHub report: posted and verified " + reference(identifier=300), out)
         self.assertEqual(len(self.posts()), 1)
 
     def test_long_reports_keep_full_header_original_and_readback_for_both_clis(self):
@@ -1091,16 +1092,16 @@ class Integration(Fixture):
                     self.assertTrue(original == final.encode(), "報告の原文が一致しません")
                     label = ISSUE.LABELS[cli]
                     lines = header.decode().splitlines()
-                    self.assertRegex(lines[4], r"^- 実行時間: \d+\.\d秒$")
+                    self.assertRegex(lines[4], r"^- Elapsed: \d+\.\ds$")
                     del lines[4]
-                    expected = [f"{label} CLI実行報告（Issue #1）", f"- 対象: {REPO}#1",
-                                f"- {label}: プロセス終了コード 0", "- 作業結果: PASS",
-                                "- 標準CLIセッション: " + SID, "- モデル指定: fixture-model",
-                                "- 推論レベル指定: high"]
+                    expected = [f"{label} CLI execution report (Issue #1)", f"- Issue: {REPO}#1",
+                                f"- {label}: Process exit 0", "- Work result: PASS",
+                                "- Native CLI session: " + SID, "- Requested model: fixture-model",
+                                "- Requested effort: high"]
                     if cli == "claude":
-                        expected.append("- 観測モデル: claude-opus-4-20250514")
+                        expected.append("- Observed model: claude-opus-4-20250514")
                     self.assertEqual(lines, expected)
-                    self.assertIn("GitHub報告  投稿済み", out)
+                    self.assertIn("GitHub report: posted and verified", out)
                     calls = self.calls()[before:]
                     self.assertEqual(sum(row["args"][:2] == ["issue", "comment"] for row in calls), 1)
                     self.assertEqual(sum(row["args"][-1] == f"repos/{REPO}/issues/comments/300" for row in calls), 1)
@@ -1121,15 +1122,51 @@ class Integration(Fixture):
         lines = output.rstrip().splitlines()
         start = lines.index(ISSUE.SUMMARY_RULE)
         self.assertEqual(lines.count(ISSUE.SUMMARY_RULE), 2)
-        self.assertEqual(lines[start + 1], f"Issue Runner {title}（終了コード {code}）")
-        stamps = [line for line in lines[start:] if line.startswith("終了時刻    ")]
+        icon = {0: "✅", 2: "❌", 130: "⏹️"}.get(code, "❌")
+        self.assertEqual(lines[start + 1], f"🎫 {icon} Runner {title} (exit {code})")
+        stamps = [line for line in lines[start:] if line.startswith("🎫 ℹ️ Finished: ")]
         self.assertEqual(len(stamps), 1)
-        self.assertRegex(stamps[0], r"^終了時刻    \d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+（実行時間 .+\.\d秒）$")
+        self.assertRegex(stamps[0], r"^🎫 ℹ️ Finished: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+ \(elapsed .+\.\ds\)$")
         self.assertEqual(lines[-1], ISSUE.SUMMARY_RULE)
+        native_body = False
+        for line in lines:
+            if line == ISSUE.BODY_RULE:
+                native_body = not native_body
+            elif not native_body and line and line != ISSUE.SUMMARY_RULE:
+                self.assertRegex(line, r"^🎫 (?:🚀|ℹ️|⏳|📥|📨|✅|⚠️|❌|⏹️) ")
+        self.assertFalse(native_body)
 
 
 
 class Contracts(unittest.TestCase):
+    def test_runner_prefix_and_native_body_boundaries_preserve_language(self):
+        native = "日本語の説明\n次の行"
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.emit("Codex output", native)
+            ISSUE.claude_event({"type": "assistant", "message": {
+                "content": [{"type": "text", "text": native}]}})
+            ISSUE.show_cli_diagnostic("Claude Code API retry", "再試行の理由", icon="⚠️")
+        self.assertEqual(output.getvalue(),
+                         "🎫 ℹ️ Codex output\n" + ISSUE.BODY_RULE + "\n" + native + "\n" + ISSUE.BODY_RULE + "\n"
+                         "🎫 ℹ️ Claude Code output\n" + ISSUE.BODY_RULE + "\n" + native + "\n" + ISSUE.BODY_RULE + "\n"
+                         "🎫 ⚠️ Claude Code API retry\n" + ISSUE.BODY_RULE + "\n再試行の理由\n" + ISSUE.BODY_RULE + "\n")
+        with redirect_stdout(io.StringIO()) as hidden:
+            ISSUE.emit("Codex output", SECRET_VALUES[0])
+        self.assertEqual(hidden.getvalue(), "🎫 ℹ️ Codex output\n🎫 ⚠️ " + ISSUE.HIDDEN_LINE + "\n")
+
+    def test_help_and_version_use_english_runner_prefix(self):
+        for flag in ("--help", "--version"):
+            with self.subTest(flag=flag), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(SystemExit) as result:
+                    ISSUE.parse_args([flag])
+                self.assertEqual(result.exception.code, 0)
+                lines = output.getvalue().splitlines()
+                self.assertTrue(lines)
+                self.assertTrue(all(line.startswith("🎫 ℹ️ ") for line in lines))
+                self.assertNotRegex(output.getvalue(), r"[ぁ-んァ-ヶ一-龠]")
+                if flag == "--version":
+                    self.assertEqual(lines, ["🎫 ℹ️ Issue Runner " + ISSUE.VERSION])
+
     def test_report_character_policy_counts_codepoints_without_disclosure(self):
         for char in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u202e", "\u2069",
                      "\x00", "\x1b", "\x7f", "\r", "\u2028", "\u2029", "\udfff"):
@@ -1138,7 +1175,7 @@ class Contracts(unittest.TestCase):
                 ISSUE.publication_bytes(text)
             detail = str(err.exception)
             self.assertIn(f"U+{ord(char):04X}", detail)
-            self.assertIn("2件、最初は報告原文 1行 10文字目", detail)
+            self.assertIn("count 2, first in report text at line 1, character 10", detail)
             self.assertFalse(ISSUE.has_control(detail))
             self.assertNotIn("非公開", detail)
             self.assertNotIn(SECRET_VALUES[5], detail)
@@ -1146,11 +1183,11 @@ class Contracts(unittest.TestCase):
             self.assertEqual(ISSUE.publication_bytes(safe), safe.encode())
         with self.assertRaises(ISSUE.ReportError) as err:
             ISSUE.publication_bytes(r'ISSUE_REPORT: {"x":["\u200b","\u200d"]}')
-        self.assertIn("2件、最初はJSON復号文字列内 1行 1文字目", str(err.exception))
+        self.assertIn("count 2, first in decoded JSON string at line 1, character 1", str(err.exception))
         pieces = ["非公開の前半", "分断\u200cされた値", "非公開の後半"]
         with redirect_stdout(io.StringIO()) as output:
-            ISSUE.emit_event("Codex", [("作業項目", part, "36") for part in pieces])
-        self.assertEqual(output.getvalue(), "Codex\n" + ISSUE.HIDDEN_LINE + "\n")
+            ISSUE.emit_event("Codex", [("Task item", part, "36") for part in pieces])
+        self.assertEqual(output.getvalue(), "🎫 ℹ️ Codex output\n🎫 ⚠️ " + ISSUE.HIDDEN_LINE + "\n")
         self.assertEqual(ISSUE.cli_diagnostic(r'warning: {"x":"hidden\u200c"}'), ISSUE.HIDDEN_LINE)
 
     def test_codex_final_uses_delivery_identity_and_matching_completion(self):
@@ -1168,8 +1205,8 @@ class Contracts(unittest.TestCase):
             ISSUE.codex_final([final],[notice])
 
     def test_elapsed_time_rounds_before_splitting_minutes_and_hours(self):
-        for seconds, result in ((0, "0.0秒"), (59.99, "1分0.0秒"), (517.8, "8分37.8秒"),
-                                (3599.99, "1時間0分0.0秒"), (4724.7, "1時間18分44.7秒")):
+        for seconds, result in ((0, "0.0s"), (59.99, "1m 0.0s"), (517.8, "8m 37.8s"),
+                                (3599.99, "1h 0m 0.0s"), (4724.7, "1h 18m 44.7s")):
             with self.subTest(seconds=seconds):
                 self.assertEqual(ISSUE.elapsed_time(seconds), result)
 
@@ -1379,23 +1416,23 @@ class Contracts(unittest.TestCase):
                 if readback is not None:
                     self.assertEqual(gh.call_args_list[1].args[-1], f"repos/{REPO}/issues/comments/300")
                     if expected == ISSUE.UNKNOWN:
-                        self.assertIn("送信時はgh timeout", item["error"])
+                        self.assertIn("sending gh timed out", item["error"])
 
     def test_gh_transport_errors_preserve_stage_and_uncertain_send(self):
         options, target = SimpleNamespace(number=1), SimpleNamespace(repo=REPO)
         issue = {"number": 1, "state": "OPEN", "url": reference().split("#")[0]}
         checked = subprocess.CompletedProcess([], 0, json.dumps(issue).encode(), b"")
         sent = subprocess.CompletedProcess([], 0, (reference(identifier=300) + "\n").encode(), b"")
-        for error, expected in ((FileNotFoundError("fixture private"), "gh起動不能"),
+        for error, expected in ((FileNotFoundError("fixture private"), "Cannot start gh"),
                                 (subprocess.TimeoutExpired(["fixture private"], 40, output=b"fixture",
                                                            stderr=b"HTTP 403 fixture"), "gh timeout")):
-            for stage, replies in (("Issue取得", [error]), ("投稿先の再照合", [error]),
-                                   ("投稿", [checked, error]), ("投稿の読戻し", [checked, sent, error])):
+            for stage, replies in (("Issue fetch", [error]), ("Destination recheck", [error]),
+                                   ("Posting", [checked, error]), ("Readback", [checked, sent, error])):
                 with self.subTest(error=expected, stage=stage), \
                      mock.patch.object(ISSUE, "run", side_effect=replies) as run:
-                    item = {"stage": "Issue取得", "posting": "NOT_POSTED"}
+                    item = {"stage": "Issue fetch", "posting": "NOT_POSTED"}
                     try:
-                        if stage == "Issue取得":
+                        if stage == "Issue fetch":
                             ISSUE.read_issue(target, 1)
                         else:
                             ISSUE.post_report(options, item, target, "試験報告")
@@ -1410,7 +1447,7 @@ class Contracts(unittest.TestCase):
 
     def test_gh_stderr_limits_only_checked_single_lines(self):
         self.assertEqual(ISSUE.gh_stderr(b"gh: status\r\n"), "gh: status")
-        self.assertEqual(ISSUE.gh_stderr(b""), "空")
+        self.assertEqual(ISSUE.gh_stderr(b""), "empty")
         self.assertEqual(ISSUE.gh_stderr(b"a"*401), "a"*399 + "…")
         for raw in (b"a"*ISSUE.GH_STDERR_BYTE_LIMIT + b"x", b"\xff", b"a\x00b", b"x\ny"):
             self.assertEqual(ISSUE.gh_stderr(raw), ISSUE.HIDDEN_LINE)
@@ -1446,7 +1483,7 @@ class InstallationGuide(unittest.TestCase):
                         self.destination.write_bytes(b"old")
                     result = self.invoke(shell)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(), "Issue Runner " + ISSUE.VERSION)
+                    self.assertEqual(result.stdout.strip(), "🎫 ℹ️ Issue Runner " + ISSUE.VERSION)
                     self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
                     self.assertEqual(self.destination.stat().st_mode & 0o777, 0o755)
                     self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
@@ -1564,7 +1601,7 @@ class Updates(Fixture):
         output.seek(0)
         text = output.read().decode()
         self.assertEqual(proc.returncode, 0, text)
-        self.assertIn("GitHub報告  投稿済み", text)
+        self.assertIn("GitHub report: posted and verified", text)
         self.assertNotIn("（追加通知受付）", text)
         self.assertEqual(len(self.posts()), 1)
         return text
@@ -1576,8 +1613,8 @@ class Updates(Fixture):
                 proc, output = self.start_updates(cli)
                 self.control(body="日本語の追加\n次の行\n")
                 shown = self.invoke("1", "--notify")
-                self.assertIn("受理済み・CLI受領未確認", shown)
-                self.assertIn("再配送なし", self.invoke("1", "--notify"))
+                self.assertIn("Update accepted (CLI receipt unconfirmed)", shown)
+                self.assertIn("not delivered again", self.invoke("1", "--notify"))
                 self.finish_updates(proc, output)
                 content=(self.base/"updates.txt").read_text()
                 self.assertEqual(len(content.splitlines()),1)
@@ -1599,7 +1636,7 @@ class Updates(Fixture):
         self.invoke("1","--notify")
         self.assertEqual(proc.wait(timeout=8),3)
         output.seek(0)
-        self.assertIn("受領UUID",output.read().decode())
+        self.assertIn("receipt UUID",output.read().decode())
         self.assertFalse(self.posts())
 
     def test_notify_absent_wrong_issue_and_invalid_fetch(self):
@@ -1685,7 +1722,7 @@ class Updates(Fixture):
         self.assertEqual(len(self.posts()),1)
         self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
         output.seek(0)
-        self.assertIn("作業結果    判定不能",output.read().decode())
+        self.assertIn("Work result: undetermined",output.read().decode())
 
     def test_claude_multiple_results_only_publish_last(self):
         self.control(multiple_results=True)
@@ -1704,7 +1741,7 @@ class Updates(Fixture):
             self.assertEqual(proc.wait(timeout=8),3)
             self.assertFalse(self.posts())
             output.seek(0)
-            self.assertNotIn("報告本文（全文）",output.read().decode())
+            self.assertNotIn("Report body (full, safety checked",output.read().decode())
 
     def test_fragmented_ipc_and_truncated_reply(self):
         import socket
@@ -1804,7 +1841,7 @@ class Updates(Fixture):
             with mock.patch.object(ISSUE,"read_issue",side_effect=fetch),redirect_stdout(io.StringIO()) as output:
                 result=ISSUE.notify_update(SimpleNamespace(number=1),target)
             self.assertEqual(result,3)
-            self.assertIn("受領未確認",output.getvalue())
+            self.assertIn("receipt unconfirmed",output.getvalue())
         finally:
             trigger.set()
             worker.join(5)
