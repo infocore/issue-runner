@@ -33,7 +33,7 @@
 結果の見方
     正常終了でも作業結果は要修正や一部完了の場合がある。GitHub報告が投稿済みなら
     コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
-    Runnerの表示は🎫・種別絵文字・英語で識別し、CLI出力は罫線内で原文の言語を保つ。
+    Runnerの表示は🔗・種別絵文字・[owner/repo#番号]・英語で識別する。CLI出力は罫線内で原文の言語を保つ。
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
@@ -63,7 +63,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.41"
+VERSION = "0.1.42"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -557,17 +557,23 @@ def terminal_text(value):
     return value.replace("\r\n", "\n").rstrip()
 
 
-def runner_line(message, icon="ℹ️", tone="36"):
+def runner_line(message, icon="ℹ️", tone="36", *, issue="unresolved"):
     """Runnerの一行を共通の識別子と種別で表示する。"""
-    print(color("🎫 " + icon + " " + terminal_text(message), tone), flush=True)
+    if issue not in ("runner", "unresolved"):
+        try:
+            repo, number = issue_ref(issue)
+            issue = f"{repo}#{number}" if repo and public_metadata(issue) else "unresolved"
+        except (TypeError, ValueError):
+            issue = "unresolved"
+    print(color("🔗 " + icon + " [" + issue + "] " + terminal_text(message), tone), flush=True)
 
 
-def emit(label, value="", tone="36", *, icon="ℹ️"):
+def emit(label, value="", tone="36", *, icon="ℹ️", issue="unresolved"):
     """Runnerの見出しと、検査済みのCLI出力を罫線で区別する。"""
     clean = "" if isinstance(value, str) and RAW_REPORT.search(value) else terminal_text(value)
-    runner_line(label, icon, tone)
+    runner_line(label, icon, tone, issue=issue)
     if clean == HIDDEN_LINE:
-        runner_line(HIDDEN_LINE, "⚠️", "33")
+        runner_line(HIDDEN_LINE, "⚠️", "33", issue=issue)
     elif clean:
         print(BODY_RULE + "\n" + clean + "\n" + BODY_RULE, flush=True)
 
@@ -594,10 +600,11 @@ def diagnostic_text(parts, *, full=False):
     return clean[:200] + "…" + clean[-199:] if len(clean) > 400 else clean
 
 
-def show_cli_diagnostic(label, *parts, full=False, icon="❌"):
+def show_cli_diagnostic(label, *parts, full=False, icon="❌", issue="unresolved"):
     """進捗に理由を表示し、異常終了時にも使用できる検査済みの一行を返す。"""
     detail = diagnostic_text(parts, full=full) or "No details provided"
-    emit(label, detail, "33" if icon == "⚠️" else "31", icon=icon)
+    emit(label, detail, "33" if icon == "⚠️" else "31",
+         icon="🏁" if label.startswith("Finished: ") else icon, issue=issue)
     return label + ": " + (diagnostic_text([detail]) if full else detail)
 
 
@@ -645,15 +652,15 @@ def event_id(cli, event):
     return None
 
 
-def codex_event(event):
+def codex_event(event, *, issue="unresolved"):
     """Codexのイベントからコマンド、応答、変更などの途中経過を表示する。"""
     kind = event.get("type")
     if kind in ("turn.failed", "error"):
-        label = "Codex turn failed" if kind == "turn.failed" else "Codex error event"
-        return show_cli_diagnostic(label, event.get("error"), event.get("message"))
+        label = "Finished: Codex turn | ❌ Failed" if kind == "turn.failed" else "Codex error event"
+        return show_cli_diagnostic(label, event.get("error"), event.get("message"), issue=issue)
     if kind in ("turn.started", "turn.completed"):
-        emit("Codex turn started" if kind == "turn.started" else "Codex turn completed",
-             icon="⏳" if kind == "turn.started" else "✅")
+        emit("Started: Codex turn" if kind == "turn.started" else "Finished: Codex turn | ✅ Completed",
+             icon="🚀" if kind == "turn.started" else "🏁", issue=issue)
     if kind not in ("item.started", "item.updated", "item.completed"):
         return
     item = event.get("item")
@@ -661,25 +668,27 @@ def codex_event(event):
         return
     typ = item.get("type")
     if typ == "command_execution" and kind == "item.started":
-        emit("Codex command started", item.get("command"), "33", icon="⏳")
+        emit("Started: Codex command", item.get("command"), "33", icon="🚀", issue=issue)
     if kind != "item.completed":
         return
     if typ == "error":
-        return show_cli_diagnostic("Codex error", item.get("message"), item.get("error"))
+        return show_cli_diagnostic("Codex error", item.get("message"), item.get("error"), issue=issue)
     if typ == "command_execution":
         code = item.get("exit_code")
         if (type(code) is int and code != 0) or item.get("status") == "failed" or item.get("error"):
-            label = "Command failed (exit " + (str(code) if type(code) is int else "unknown") + ")"
-            return show_cli_diagnostic(label, item.get("aggregated_output"), item.get("error"), full=True)
-        emit("Command completed (exit " + (str(code) if type(code) is int else UNKNOWN) + ")",
+            label = "Finished: Codex command | ❌ Failed (exit " + (str(code) if type(code) is int else "unknown") + ")"
+            return show_cli_diagnostic(label, item.get("aggregated_output"), item.get("error"), full=True, issue=issue)
+        result = "✅ Completed" if type(code) is int and code == 0 else "⚠️ Unknown"
+        emit("Finished: Codex command | " + result +
+             " (exit " + (str(code) if type(code) is int else UNKNOWN) + ")",
              item.get("aggregated_output"), "32" if code == 0 else "31",
-             icon="✅" if code == 0 else "❌")
+             icon="🏁", issue=issue)
     elif typ != "file_change" and (item.get("status") == "failed" or item.get("error")):
-        return show_cli_diagnostic("Codex operation failed", typ, item.get("error"), item.get("message"))
+        return show_cli_diagnostic("Finished: Codex operation | ❌ Failed", typ, item.get("error"), item.get("message"), issue=issue)
     elif typ in ("agent_message", "reasoning"):
         if typ == "agent_message" and isinstance(item.get("text"), str) and RAW_REPORT.search(item["text"]):
             return
-        emit("Codex output" if typ == "agent_message" else "Codex reasoning", item.get("text"))
+        emit("Codex output" if typ == "agent_message" else "Codex reasoning", item.get("text"), issue=issue)
     elif typ in ("file_change", "todo_list"):
         entries, field, label, tone = (("changes", "path", "File changed", "35") if typ == "file_change"
                                        else ("items", "text", "Task item", "36"))
@@ -690,33 +699,35 @@ def codex_event(event):
         if item.get("status") == "failed" or item.get("error"):
             error = item.get("error")
             detail = error.get("message") if isinstance(error, dict) else error
-            outputs.append(("Codex operation failed", detail or item.get("message"), "31"))
-        return emit_event("Codex", outputs)
+            outputs.append(("Finished: Codex operation | ❌ Failed", detail or item.get("message"), "31"))
+        return emit_event("Codex", outputs, issue=issue)
     else:
-        emit("Codex event", typ)
+        emit("Codex event", typ, issue=issue)
 
 
-def claude_event(event):
+def claude_event(event, *, issue="unresolved"):
     """Claudeの途中経過と標準ツールの要求・結果を表示する。"""
     kind = event.get("type")
     if kind == "system" and event.get("subtype") == "init":
-        emit("Claude Code started", icon="⏳")
+        emit("Started: Claude Code session", icon="🚀", issue=issue)
     subtype = event.get("subtype")
     if kind == "result" and (event.get("is_error") is True or isinstance(subtype, str) and subtype.startswith("error")):
         errors = event.get("errors")
-        return show_cli_diagnostic("Claude Code execution failed", *(errors if isinstance(errors, list) else [errors]),
-                                   event.get("error"), event.get("startup_failure_reason"), subtype)
+        return show_cli_diagnostic("Finished: Claude Code turn | ❌ Failed", *(errors if isinstance(errors, list) else [errors]),
+                                   event.get("error"), event.get("startup_failure_reason"), subtype, issue=issue)
+    if kind == "result" and subtype == "success" and event.get("is_error") is False and isinstance(event.get("result"), str):
+        emit("Finished: Claude Code turn | ✅ Completed", icon="🏁", issue=issue)
     if kind == "system" and event.get("subtype") == "api_retry":
         status = event.get("error_status")
         return show_cli_diagnostic("Claude Code API retry", event.get("error"),
-                                   f"HTTP {status}" if type(status) is int else None, icon="⚠️")
+                                   f"HTTP {status}" if type(status) is int else None, icon="⚠️", issue=issue)
     if kind == "rate_limit_event":
         info = event.get("rate_limit_info")
         if isinstance(info, dict) and info.get("status") in ("rejected", "allowed_warning"):
             return show_cli_diagnostic("Claude Code rate limit notice", info["status"], info.get("rateLimitType"),
-                                       info.get("message"), icon="⚠️")
+                                       info.get("message"), icon="⚠️", issue=issue)
     if kind == "error":
-        return show_cli_diagnostic("Claude Code error", event.get("error"), event.get("message"))
+        return show_cli_diagnostic("Claude Code error", event.get("error"), event.get("message"), issue=issue)
     if kind not in ("assistant", "user"):
         return
     message = event.get("message")
@@ -725,7 +736,7 @@ def claude_event(event):
         reasons = []
         if isinstance(blocks, list):
             reasons = [b.get("text") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-        return show_cli_diagnostic("Claude Code API error", *reasons, event["error"])
+        return show_cli_diagnostic("Claude Code API error", *reasons, event["error"], issue=issue)
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
         return
     if kind == "assistant" and any(
@@ -745,13 +756,14 @@ def claude_event(event):
             data = block.get("input")
             data = data if isinstance(data, dict) else {}
             if name == "Bash":
-                outputs.append(("Command requested", data.get("command"), "33"))
+                outputs.append(("Started: Claude Code command request", data.get("command"), "33"))
             elif name in ("Read", "Glob", "Grep", "Edit", "Write"):
-                outputs.append(("Claude Code " + name + " requested", data.get("file_path") or data.get("path"), "33"))
+                outputs.append(("Started: Claude Code " + name + " request", data.get("file_path") or data.get("path"), "33"))
             else:
-                outputs.append(("Claude Code tool requested", name, "33"))
+                outputs.append(("Started: Claude Code tool request", name, "33"))
         elif typ == "tool_result":
-            label = "Claude Code tool failed" if block.get("is_error") else "Claude Code tool output"
+            label = "Finished: Claude Code tool | " + ("❌ Failed" if block.get("is_error") is True else
+                                                       "✅ Completed" if block.get("is_error") is False else "⚠️ Unknown")
             content = block.get("content")
             tone = "31" if block.get("is_error") else "36"
             if isinstance(content, list):
@@ -760,10 +772,10 @@ def claude_event(event):
                     outputs.extend((label, text, tone) for text in texts or [None])
             else:
                 outputs.append((label, content, tone))
-    return emit_event("Claude Code", outputs)
+    return emit_event("Claude Code", outputs, issue=issue)
 
 
-def emit_event(cli, outputs):
+def emit_event(cli, outputs, *, issue="unresolved"):
     """一つのイベントで表示する断片とその連結値を、最初の表示前に検査する。"""
     if len(outputs) > 1:
         values = [v for _, v, _ in outputs if isinstance(v, str)]
@@ -771,14 +783,15 @@ def emit_event(cli, outputs):
         if (any(has_secret(v) or control_detail(v) for v in values) or has_secret("".join(values))
                 or control_detail("".join(values))
                 or (has_failure and diagnostic_text(values) == HIDDEN_LINE)):
-            emit(cli + " output", HIDDEN_LINE)
+            emit(cli + " output", HIDDEN_LINE, issue=issue)
             return HIDDEN_LINE if has_failure else None
     reasons = []
     for label, value, tone in outputs:
         if tone == "31":
-            reasons.append(show_cli_diagnostic(label, value, full=label == "Claude Code tool failed"))
+            reasons.append(show_cli_diagnostic(label, value, full=label.startswith("Finished: Claude Code tool |"), issue=issue))
         else:
-            emit(label, value, tone, icon="⏳" if tone == "33" else "ℹ️")
+            emit(label, value, tone, icon="🏁" if label.startswith("Finished: ") else
+                 "🚀" if label.startswith("Started: ") else "ℹ️", issue=issue)
     return diagnostic_text(reasons)
 
 
@@ -815,7 +828,7 @@ class Parser(argparse.ArgumentParser):
         """helpと版表示にもRunnerの識別子を付ける。"""
         if message:
             for line in message.rstrip("\n").split("\n"):
-                print("🎫 ℹ️ " + line, file=file or sys.stdout)
+                print("🔗 ℹ️ [runner] " + line, file=file or sys.stdout)
 
     def error(self, message):
         """解析器が受け取った不正な入力値を表示せず、指定方法を案内して停止する。"""
@@ -882,7 +895,7 @@ def parse_args(argv):
                            "  Codex: --color auto|always|never    Claude Code: --name NAME\n"
                            "Example: issue 'owner/repo#123' --cli claude --mode implement -- --name 'Implementation'\n"
                            "Outside Git, qualify the repository. --last uses the native path without updates; check the session.\n"
-                           "Runner messages use 🎫 + a type icon + English; native CLI text stays in its original language.\n"
+                           "Runner messages use 🔗 + a type icon + [OWNER/REPO#NUMBER] + English; native CLI text stays in its original language.\n"
                            "Unsafe output is hidden. Safe reports are posted once and read back in full.\n"
                            "If validation stops, check the reason and session, then read the native CLI's saved conversation.\n"
                            "If posting is uncertain, check the Issue before resending.")
@@ -960,6 +973,7 @@ def claude_command(executable, options):
 
 def handle_event(item, event, options):
     """当回の開始ID、終了イベント、最終応答の所属をメモリ上で照合する。"""
+    issue = item.get("issue_ref", "unresolved")
     sid = event_id(options.cli, event)
     if sid:
         if (item.get("session_id") is not None or (options.resume is not None and options.resume != sid)
@@ -1033,8 +1047,8 @@ def handle_event(item, event, options):
     if tool_activity and not item["terminal_count"]:
         pending = item.pop("pending_message", None)
         if pending is not None:
-            display(pending)
-    diagnostic = display(event)
+            display(pending, issue=issue)
+    diagnostic = display(event, issue=issue)
     if diagnostic:
         history = item.setdefault("event_diagnostics", deque(maxlen=4))
         if diagnostic not in history:
@@ -1071,6 +1085,7 @@ def read_cli_stderr(stream):
 
 def execute_cli(options, item, target, args, prompt, final_path):
     """当回のイベントを処理し、ログを作らず標準CLIの終了を待つ。"""
+    issue = f"{target.repo}#{options.number}"
     proc = None
     reader = None
     stderr = []
@@ -1087,7 +1102,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
                                     start_new_session=True)
             reader = threading.Thread(target=consume_stderr, args=(proc.stderr,), daemon=True)
             reader.start()
-            emit("Starting " + LABELS[options.cli] + " (" + options.mode + ")", icon="🚀")
+            emit("Started: Runner (" + LABELS[options.cli] + " / " + options.mode + ")", icon="🚀", issue=issue)
             with proc.stdout:
                 for line in proc.stdout:
                     try:
@@ -1215,6 +1230,7 @@ def wire_read(stream):
 
 def notify_update(options, target):
     """新しいCLIを起動せず、同じ作業ルートのRunnerに本文更新を一度通知する。"""
+    issue = f"{target.repo}#{options.number}"
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(5)
         try:
@@ -1231,7 +1247,7 @@ def notify_update(options, target):
                                        number=options.number, body=body))
                 reply = wire_read(stream)
             except (OSError, ValueError, Refused):
-                runner_line("Update receipt unconfirmed (no automatic retry)", "⚠️")
+                runner_line("Update receipt unconfirmed (no automatic retry)", "⚠️", issue=issue)
                 return 3
     states = {"received": "Update accepted (CLI receipt unconfirmed)", "ack": "CLI received the update (work completion unconfirmed)",
               "duplicate": "Identical body already accepted (not delivered again)", "rejected": "Update explicitly rejected",
@@ -1241,14 +1257,14 @@ def notify_update(options, target):
     if status not in states or reply.get("run") != run_id:
         raise Refused("Cannot verify update execution identity")
     runner_line(states[status], {"received": "📥", "ack": "📨", "duplicate": "ℹ️",
-                               "rejected": "❌", "stale": "⚠️", "unknown": "⚠️"}[status])
-    runner_line("Issue: " + target.repo + "#" + str(options.number))
-    runner_line("Body SHA-256: " + hashlib.sha256(body.encode()).hexdigest())
+                               "rejected": "❌", "stale": "⚠️", "unknown": "⚠️"}[status], issue=issue)
+    runner_line("Body SHA-256: " + hashlib.sha256(body.encode()).hexdigest(), issue=issue)
     return 0 if status in ("ack", "duplicate", "received") else 3
 
 
 def execute_updates(options, item, target, executable, source):
     """当回だけのIPCとCLI入力を多重化し、受付を閉じてから最終応答を確定する。"""
+    issue = f"{target.repo}#{options.number}"
     listener = socket.socket(socket.AF_UNIX)
     try:
         listener.bind(update_address(target, options.number))
@@ -1343,7 +1359,7 @@ def execute_updates(options, item, target, executable, source):
             pending[identifier] = dict(initial=True, ack=False)
             send(dict(type="user", uuid=identifier, parent_tool_use_id=None,
                                        message=dict(role="user", content=prompt)))
-        emit("Starting " + LABELS[options.cli] + " (" + options.mode + ")", icon="🚀")
+        emit("Started: Runner (" + LABELS[options.cli] + " / " + options.mode + ")", icon="🚀", issue=issue)
         while True:
             events = selector.select(timeout=0.2)
             # 完了を先に観測した場合、その後に到着した通知は受理しない。
@@ -1474,7 +1490,7 @@ def execute_updates(options, item, target, executable, source):
                                 if result.get("turnId") != turn_id:
                                     raise Refused("Update receipt turn mismatch")
                                 pending[purpose]["ack"] = True
-                                runner_line("CLI received the update (work completion unconfirmed)", "📨")
+                                runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                             continue
                         method = event.get("method")
                         params = event.get("params", {})
@@ -1485,24 +1501,29 @@ def execute_updates(options, item, target, executable, source):
                             turn_id = params["turn"]["id"]
                         if sid is not None and params.get("threadId", sid) != sid:
                             raise Refused("Codex update session mismatch")
+                        if method == "turn/started":
+                            emit("Started: Codex turn", icon="🚀", issue=issue)
                         if method == "item/completed":
                             if params.get("turnId") != turn_id:
                                 raise Refused("Codex update turn mismatch")
                         if method == "item/started" and params.get("item", {}).get("type") == "commandExecution":
-                            emit("Codex command started", params["item"].get("command"), "33", icon="⏳")
+                            emit("Started: Codex command", params["item"].get("command"), "33", icon="🚀", issue=issue)
                         if method == "item/completed":
                             row = params["item"]
                             if row.get("type") == "agentMessage":
                                 candidates.append(row)
                             elif row.get("type") == "commandExecution":
                                 code = row.get("exitCode")
-                                emit("Command completed (exit " + (str(code) if type(code) is int else UNKNOWN) + ")",
+                                result = ("✅ Completed" if type(code) is int and code == 0 else
+                                          "❌ Failed" if type(code) is int else "⚠️ Unknown")
+                                emit("Finished: Codex command | " + result +
+                                     " (exit " + (str(code) if type(code) is int else UNKNOWN) + ")",
                                      row.get("aggregatedOutput"), "32" if code == 0 else "31",
-                                     icon="✅" if code == 0 else "❌")
+                                     icon="🏁", issue=issue)
                             elif row.get("type") == "fileChange":
                                 changes = row.get("changes", [])
                                 emit_event("Codex", [("File changed", change.get("path"), "35")
-                                                    for change in changes if isinstance(change, dict)])
+                                                    for change in changes if isinstance(change, dict)], issue=issue)
                         elif method == "turn/completed":
                             if closing:
                                 raise Refused("Duplicate Codex completion event")
@@ -1513,6 +1534,7 @@ def execute_updates(options, item, target, executable, source):
                             if any(not value["ack"] for value in pending.values()):
                                 raise Refused("CLI receipt of updates unconfirmed")
                             _, final = codex_final(candidates, turn.get("items", []))
+                            emit("Finished: Codex turn | ✅ Completed", icon="🏁", issue=issue)
                             pending.clear()
                             proc.stdin.close()
                         elif method == "error" or "id" in event:
@@ -1544,18 +1566,18 @@ def execute_updates(options, item, target, executable, source):
                         diagnostic = None
                         if kind == "assistant" and not tool_use:
                             if event.get("error"):
-                                diagnostic = claude_event(event)
+                                diagnostic = claude_event(event, issue=issue)
                             else:
                                 pending_message = event
                         elif (kind == "assistant" and tool_use) or (kind == "user" and not event.get("isReplay")):
                             if pending_message is not None:
-                                claude_event(pending_message)
+                                claude_event(pending_message, issue=issue)
                                 pending_message = None
-                            diagnostic = claude_event(event)
+                            diagnostic = claude_event(event, issue=issue)
                         if diagnostic:
                             item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
                         if event.get("type") not in ("result", "assistant", "user"):
-                            diagnostic = claude_event(event)
+                            diagnostic = claude_event(event, issue=issue)
                             if diagnostic:
                                 item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
                         if event.get("type") == "user" and event.get("isReplay"):
@@ -1564,7 +1586,7 @@ def execute_updates(options, item, target, executable, source):
                                 raise Refused("Unknown Claude Code receipt UUID")
                             pending[identifier]["ack"] = True
                             if not pending[identifier]["initial"]:
-                                runner_line("CLI received the update (work completion unconfirmed)", "📨")
+                                runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                         elif event.get("type") == "result":
                             shut_reception()
                             ids = event.get("user_message_uuids") or [event.get("user_message_uuid")]
@@ -1693,6 +1715,7 @@ def elapsed_time(seconds):
 
 def terminal_finish(options, item, outcome):
     """要約を罫線で囲み、異常の理由と安全確認済みの報告本文を必要時だけ添える。"""
+    issue = item.get("issue_ref", "unresolved")
     posting = item["posting"]
     stage = item["stage"]
     cli = LABELS[options.cli] if options else ""
@@ -1709,67 +1732,57 @@ def terminal_finish(options, item, outcome):
     if posting == "SUCCESS":
         posted += " " + terminal_text(item["comment_url"])
 
-    if outcome != 3:
-        title = {0: "completed", 2: "stopped before launch", 130: "interrupted"}[outcome]
-    elif posting in ("REJECTED", UNKNOWN):
-        title = "GitHub report " + {"REJECTED": "rejected", UNKNOWN: "outcome unknown"}[posting]
-    elif item.get("error"):
-        title = "stopped during " + stage
-    elif item["execution_result"] != "PASS":
-        title = cli + " execution failed"
-    else:
-        title = "work result undetermined"
+    title = {0: "✅ Completed", 2: "❌ Not started", 130: "⏹️ Interrupted"}.get(outcome,
+                "⚠️ Unknown" if posting == UNKNOWN else "❌ Rejected" if posting == "REJECTED" else "❌ Failed")
 
     if not outcome and item.get("cli_error"):
-        emit("CLI diagnostic", item["cli_error"], "33", icon="⚠️")
+        emit("CLI diagnostic", item["cli_error"], "33", icon="⚠️", issue=issue)
     print("\n" + SUMMARY_RULE)
-    icon = {0: "✅", 2: "❌", 130: "⏹️"}.get(outcome, "⚠️" if posting == UNKNOWN else "❌")
-    runner_line(f"Runner {title} (exit {outcome})", icon)
-    runner_line("Issue: " + item.get("issue_ref", "unconfirmed"))
-    runner_line("Session: " + " / ".join(filter(None, (cli, session))))
-    runner_line("Work result: " + work)
+    runner_line(f"Finished: Runner | {title} (exit {outcome})", "🏁", issue=issue)
+    runner_line("Session: " + " / ".join(filter(None, (cli, session))), issue=issue)
+    runner_line("Work result: " + work, issue=issue)
     runner_line("GitHub report: " + posted,
-                {"SUCCESS": "✅", "NOT_POSTED": "ℹ️", "REJECTED": "❌", UNKNOWN: "⚠️"}[posting])
+                {"SUCCESS": "✅", "NOT_POSTED": "ℹ️", "REJECTED": "❌", UNKNOWN: "⚠️"}[posting], issue=issue)
     if outcome != 0:
         report_stopped = stage in ("Publication safety check", "Final response read", "Current response validation") or item.get("report_error")
         if launched and (item["execution_result"] != "PASS" or report_stopped):
-            runner_line(f"CLI execution: {cli} / {cli_status(item)}")
+            runner_line(f"CLI execution: {cli} / {cli_status(item)}", issue=issue)
         if report_stopped:
             check = ("rejected by safety check" if stage == "Publication safety check" else
                      "invalid work result" if item.get("report_error") else "incomplete")
-            runner_line("Report validation: " + check, "❌")
+            runner_line("Report validation: " + check, "❌", issue=issue)
         if item.get("error"):
-            runner_line(f"Reason: {stage}: {item['error']}", "❌")
+            runner_line(f"Reason: {stage}: {item['error']}", "❌", issue=issue)
         if item["execution_result"] != "PASS":
             for diagnostic in item.get("event_diagnostics", ()):
-                runner_line("CLI diagnostic: " + diagnostic, "❌")
+                runner_line("CLI diagnostic: " + diagnostic, "❌", issue=issue)
         if item.get("cli_error"):
-            runner_line("CLI diagnostic: " + item["cli_error"], "❌")
+            runner_line("CLI diagnostic: " + item["cli_error"], "❌", issue=issue)
         if posting == UNKNOWN:
             url = item.get("receipt_url") or item["issue_url"]
-            runner_line("Check: " + url + " (check existing comments before resending)", "⚠️")
+            runner_line("Check: " + url + " (check existing comments before resending)", "⚠️", issue=issue)
         elif posting == "REJECTED":
-            runner_line("Check: GitHub diagnostic above and " + item["issue_url"])
+            runner_line("Check: GitHub diagnostic above and " + item["issue_url"], issue=issue)
         elif stage in ("Destination recheck", "Issue fetch"):
-            runner_line("Check: Issue state and access permissions at " + item["issue_url"])
+            runner_line("Check: Issue state and access permissions at " + item["issue_url"], issue=issue)
         elif launched:
-            runner_line("Check: saved conversation for this native CLI run")
+            runner_line("Check: saved conversation for this native CLI run", issue=issue)
         elif stage == "Argument validation":
-            runner_line("Check: issue --help")
+            runner_line("Check: issue --help", issue=issue)
         else:
-            runner_line("Check: working directory and native CLI environment")
+            runner_line("Check: working directory and native CLI environment", issue=issue)
         if report_stopped and item.get("session_id") and item["response_valid"]:
             command = "codex resume" if options.cli == "codex" else "claude --resume"
-            runner_line(f"Original: open {command} {session} in the working directory; read without sending new instructions")
+            runner_line(f"Original: open {command} {session} in the working directory; read without sending new instructions", issue=issue)
         if posting != "SUCCESS" and not item.get("safe_publication"):
             message = ("hidden because safety validation did not pass" if stage == "Publication safety check"
                        else "publication body was not generated")
-            runner_line("Report body: " + message)
+            runner_line("Report body: " + message, issue=issue)
 
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-    runner_line(f"Finished: {stamp} (elapsed {elapsed_time(item['seconds'])})")
+    runner_line(f"Time: {stamp} (elapsed {elapsed_time(item['seconds'])})", issue=issue)
     if posting != "SUCCESS" and item.get("safe_publication"):
-        runner_line("Report body (full, safety checked; " + posted + ")")
+        runner_line("Report body (full, safety checked; " + posted + ")", issue=issue)
         print(SUMMARY_RULE)
         body = item["safe_publication"]
         print(body, end="" if body.endswith("\n") else "\n")
@@ -1778,6 +1791,7 @@ def terminal_finish(options, item, outcome):
 
 def main(argv=None):
     """当回の対象・指示を照合し、標準CLIの実行と一度の投稿を行う。"""
+    issue = "unresolved"
     options = None
     clock = time.monotonic()
     item = dict(posting="NOT_POSTED", launch_started=False, terminal_count=0,
@@ -1789,10 +1803,11 @@ def main(argv=None):
         item.update(issue_ref=f"{target.repo}#{options.number}",
                     issue_url=f"https://github.com/{target.repo}/issues/{options.number}",
                     model=options.model, effort=options.effort)
+        issue = item["issue_ref"]
         if options.notify:
             return notify_update(options, target)
         if options.updates_notice:
-            runner_line("--last uses the native CLI path. Updates are unavailable for this run", "⚠️")
+            runner_line("--last uses the native CLI path. Updates are unavailable for this run", "⚠️", issue=issue)
         executable = shutil.which(options.cli)
         if not executable:
             raise Refused("Native CLI executable not found")

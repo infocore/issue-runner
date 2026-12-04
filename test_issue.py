@@ -278,6 +278,15 @@ class Fixture(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         return result.stdout
 
+    def assert_runner_prefix(self, output, ref):
+        native_body = False
+        for line in output.rstrip().splitlines():
+            if line == ISSUE.BODY_RULE:
+                native_body = not native_body
+            elif not native_body and line and line != ISSUE.SUMMARY_RULE:
+                self.assertRegex(line, r"^🔗 (?:🚀|🏁|ℹ️|⏳|📥|📨|✅|⚠️|❌|⏹️) \[" + re.escape(ref) + r"\] ")
+        self.assertFalse(native_body)
+
 class Integration(Fixture):
     def test_both_clis_all_modes_and_native_resume_without_runner_history(self):
         for cli in ("codex", "claude"):
@@ -293,14 +302,14 @@ class Integration(Fixture):
                         else:
                             self.assertEqual("--continue" in args, operation == ("--last",))
                             self.assertEqual("--resume" in args, bool(operation) and operation[0] == "--resume")
-                        self.assert_summary(out, "completed")
+                        self.assert_summary(out, "Completed")
                         summary = out.split(ISSUE.SUMMARY_RULE)[1].strip().splitlines()
                         sid = OTHER if operation[:1] == ("--resume",) else SID
                         self.assertEqual(summary[:-1], [
-                            "🎫 ✅ Runner completed (exit 0)", "🎫 ℹ️ Issue: fixture/one#1",
-                            f"🎫 ℹ️ Session: {ISSUE.LABELS[cli]} / {sid}",
-                            "🎫 ℹ️ Work result: PASS",
-                            "🎫 ✅ GitHub report: posted and verified " + reference(identifier=300),
+                            "🔗 🏁 [fixture/one#1] Finished: Runner | ✅ Completed (exit 0)",
+                            f"🔗 ℹ️ [fixture/one#1] Session: {ISSUE.LABELS[cli]} / {sid}",
+                            "🔗 ℹ️ [fixture/one#1] Work result: PASS",
+                            "🔗 ✅ [fixture/one#1] GitHub report: posted and verified " + reference(identifier=300),
                         ])
         self.assertFalse((self.home / ".local/state").exists())
         self.assertEqual(len(self.posts()), 12)
@@ -400,7 +409,7 @@ class Integration(Fixture):
                     self.assertIn("Process exit 0", out)
                     self.assertEqual(len(self.posts()), before + (anomaly == "failed_event"))
                     if anomaly == "failed_event":
-                        self.assert_summary(out, "Codex execution failed", 3)
+                        self.assert_summary(out, "Failed", 3)
                         reason = "Process exit 0, turn failure reported (turn.failed)"
                         self.assertIn(reason, out)
                         self.assertIn(reason, (self.base / "posted.txt").read_text())
@@ -440,7 +449,7 @@ class Integration(Fixture):
                     self.assertIn("Report validation: invalid work result", out)
                     self.assertIn("GitHub report: posted and verified", out)
                     self.assertIn("Work result: undetermined", out)
-                    self.assertIn("work result undetermined", out)
+                    self.assertIn("Finished: Runner | ❌ Failed (exit 3)", out)
                     self.assertTrue((self.base / "posted.txt").read_bytes().endswith(final.encode()))
         self.assertEqual(len(self.posts()), 2 * len(cases))
 
@@ -456,8 +465,8 @@ class Integration(Fixture):
         self.write("report.json", {**REPORT, "result": "PARTIAL"})
         out = self.invoke("1", expected=3)
         before, summary, body, after = out.split(ISSUE.SUMMARY_RULE)
-        self.assertIn("Starting", before)
-        self.assertIn("Runner GitHub report outcome unknown (exit 3)", summary)
+        self.assertIn("Started: Runner", before)
+        self.assertIn("Finished: Runner | ⚠️ Unknown (exit 3)", summary)
         self.assertIn("Work result: PARTIAL", summary)
         self.assertIn("CLI execution: Codex / Process exit 0, turn failure reported", summary)
         self.assertIn("Reason: Posting: gh exit 1", summary)
@@ -482,6 +491,9 @@ class Integration(Fixture):
                 self.control(post=control)
                 out = self.invoke("1", expected=0 if expected == "posted and verified" else 3)
                 self.assertIn("GitHub report: " + expected, out)
+                result = {"rejected": "❌ Rejected", "outcome unknown": "⚠️ Unknown",
+                          "posted and verified": "✅ Completed"}[expected]
+                self.assertIn("Finished: Runner | " + result, out)
                 self.assertEqual(len(self.posts()), before + 1)
                 if control in ("lost", "readback_fail"):
                     self.assertIn("gh exit 1 (nonzero)", out)
@@ -567,8 +579,8 @@ class Integration(Fixture):
             with self.subTest(result=result):
                 self.write("report.json", {**REPORT, "result": result})
                 out = self.invoke("1")
-                self.assertIn("Work result: " + label + "\n🎫 ✅ GitHub report: posted and verified", out)
-                self.assert_summary(out, "completed")
+                self.assertIn("Work result: " + label + "\n🔗 ✅ [fixture/one#1] GitHub report: posted and verified", out)
+                self.assert_summary(out, "Completed")
 
     def test_model_effort_and_native_argument_boundaries(self):
         out = self.invoke("1", "--model", "gpt-6.2-sol", "--effort", "high", "--color=never")
@@ -586,14 +598,14 @@ class Integration(Fixture):
                 self.env["TZ"] = tz
                 before = int(time.time())
                 out = self.invoke("1", "--not-a-runner-option", expected=2)
-                self.assert_summary(out, "stopped before launch", 2)
-                stamp = out.split("🎫 ℹ️ Finished: ", 1)[1].split(" (elapsed", 1)[0]
+                self.assert_summary(out, "Not started", 2)
+                stamp = out.split("🔗 ℹ️ [unresolved] Time: ", 1)[1].split(" (elapsed", 1)[0]
                 local, zone = stamp.rsplit(" ", 1)
                 self.assertEqual(zone, label)
                 timestamp = datetime.fromisoformat(local + offset).timestamp()
                 self.assertLessEqual(before, timestamp)
                 self.assertLessEqual(timestamp, time.time())
-                self.assertIn("Issue: unconfirmed", out)
+                self.assertIn("[unresolved]", out)
                 self.assertIn("Argument validation", out)
                 self.assertIn("Session: not started", out)
                 self.assertIn("Work result: not run", out)
@@ -634,7 +646,7 @@ class Integration(Fixture):
             self.assertEqual(proc.wait(timeout=8), 130)
             out, error = proc.communicate(timeout=8)
             self.assertEqual(proc.returncode, 130, out + error)
-            self.assert_summary(out, "interrupted", 130)
+            self.assert_summary(out, "Interrupted", 130)
             self.assertEqual(list(temporary.iterdir()), [])
             self.assertEqual(self.posts(), [])
             with self.assertRaises(ProcessLookupError):
@@ -747,7 +759,7 @@ class Integration(Fixture):
                     self.assertEqual(detail in summary, code != 0)
                     self.assertNotIn(detail, posted)
                 if code == 0:
-                    self.assertLess(progress.index(details[0]), progress.index("Codex turn started"))
+                    self.assertLess(progress.index(details[0]), progress.index("Started: Codex turn"))
                 self.assertIn("posted and verified", summary)
 
     def test_tool_and_api_failures_show_cli_reasons_without_changing_outcome(self):
@@ -771,7 +783,7 @@ class Integration(Fixture):
                 self.control(events=events)
                 out = self.invoke("1", "--cli", cli)
                 progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
-                self.assertIn("Runner completed (exit 0)", summary)
+                self.assertIn("Finished: Runner | ✅ Completed (exit 0)", summary)
                 self.assertNotIn("非公開引数", out)
                 for detail in expected:
                     self.assertIn(detail, progress)
@@ -817,7 +829,7 @@ class Integration(Fixture):
                 self.assertNotIn("前段", out)
                 self.assertNotIn("後段", out)
                 self.assertIn(ISSUE.HIDDEN_LINE, out)
-                self.assertIn("試験成功" if cli == "codex" else "Claude Code started", out)
+                self.assertIn("試験成功" if cli == "codex" else "Started: Claude Code session", out)
 
     def test_punctuated_credentials_hide_whole_output_and_refuse_publication(self):
         value = "合成前段 password=fixtureHead!mark:fixtureTail 合成後段"
@@ -950,8 +962,8 @@ class Integration(Fixture):
             self.assertNotIn("全体結果\n", body)
             self.assertNotIn(prose.splitlines()[0], out)
             self.assertNotIn(sha, out)
-            self.assert_summary(out, "completed")
-            self.assertIn("🎫 ℹ️ Issue: fixture/one#1", out)
+            self.assert_summary(out, "Completed")
+            self.assertIn("[fixture/one#1]", out)
             self.assertNotIn("fixture-model", out)
             self.assertIn(f"Session: {ISSUE.LABELS[cli]} / {SID}", out)
             self.assertIn("GitHub report: posted and verified " + reference(identifier=300), out)
@@ -979,7 +991,7 @@ class Integration(Fixture):
                     self.control(prose=prose)
                     out = self.invoke("1", "--cli", cli, expected=3)
                     self.assertIn(reason, out)
-                    self.assert_summary(out, "stopped during Publication safety check", 3)
+                    self.assert_summary(out, "Failed", 3)
                     self.assertIn("hidden because safety validation did not pass", out)
                     self.assertIn(f"Session: {ISSUE.LABELS[cli]} / {SID}", out)
                     self.assertIn("GitHub report: not sent", out)
@@ -1063,7 +1075,7 @@ class Integration(Fixture):
                     self.assertNotIn(escaped, out)
                     self.assertNotIn(FINGERPRINT, out)
                     self.assertNotIn("Report body (full, safety checked", out)
-                    self.assert_summary(out, "stopped during Publication safety check", 3)
+                    self.assert_summary(out, "Failed", 3)
         self.assertEqual(self.posts(), [])
         self.assertFalse((self.base / "posted.txt").exists())
 
@@ -1123,22 +1135,54 @@ class Integration(Fixture):
         start = lines.index(ISSUE.SUMMARY_RULE)
         self.assertEqual(lines.count(ISSUE.SUMMARY_RULE), 2)
         icon = {0: "✅", 2: "❌", 130: "⏹️"}.get(code, "❌")
-        self.assertEqual(lines[start + 1], f"🎫 {icon} Runner {title} (exit {code})")
-        stamps = [line for line in lines[start:] if line.startswith("🎫 ℹ️ Finished: ")]
+        ref = "unresolved" if code == 2 else "fixture/one#1"
+        self.assertEqual(lines[start + 1], f"🔗 🏁 [{ref}] Finished: Runner | {icon} {title} (exit {code})")
+        stamps = [line for line in lines[start:] if line.startswith(f"🔗 ℹ️ [{ref}] Time: ")]
         self.assertEqual(len(stamps), 1)
-        self.assertRegex(stamps[0], r"^🎫 ℹ️ Finished: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+ \(elapsed .+\.\ds\)$")
+        self.assertRegex(stamps[0], r"^🔗 ℹ️ \[" + re.escape(ref) + r"\] Time: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+ \(elapsed .+\.\ds\)$")
         self.assertEqual(lines[-1], ISSUE.SUMMARY_RULE)
-        native_body = False
-        for line in lines:
-            if line == ISSUE.BODY_RULE:
-                native_body = not native_body
-            elif not native_body and line and line != ISSUE.SUMMARY_RULE:
-                self.assertRegex(line, r"^🎫 (?:🚀|ℹ️|⏳|📥|📨|✅|⚠️|❌|⏹️) ")
-        self.assertFalse(native_body)
+        self.assert_runner_prefix(output, ref)
 
 
 
 class Contracts(unittest.TestCase):
+    def test_issue_prefix_does_not_leak_or_persist_between_calls(self):
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.runner_line("First", issue="Fixture/one#1")
+            ISSUE.runner_line("Second", issue="fixture/two#2")
+            ISSUE.emit("Codex output", "日本語\n次の行", issue="fixture/one#1")
+            ISSUE.runner_line("No target")
+            for value in ("invalid\nname", SECRET_VALUES[0], "fixture/one#1\u200c", None):
+                ISSUE.runner_line("Invalid target", issue=value)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[:3], ["🔗 ℹ️ [fixture/one#1] First", "🔗 ℹ️ [fixture/two#2] Second",
+                                   "🔗 ℹ️ [fixture/one#1] Codex output"])
+        self.assertEqual(lines[3:7], [ISSUE.BODY_RULE, "日本語", "次の行", ISSUE.BODY_RULE])
+        self.assertEqual(lines[7:], ["🔗 ℹ️ [unresolved] No target"] + ["🔗 ℹ️ [unresolved] Invalid target"] * 4)
+
+    def test_native_lifecycle_uses_fixed_start_finish_icons_and_observed_results(self):
+        with redirect_stdout(io.StringIO()) as output:
+            for event in ({"type": "turn.started"}, {"type": "turn.completed"}, {"type": "turn.failed"}):
+                ISSUE.codex_event(event, issue="fixture/one#1")
+            for code in (0, 9, None, False):
+                ISSUE.codex_event({"type": "item.completed", "item": {
+                    "type": "command_execution", "exit_code": code}}, issue="fixture/one#1")
+            ISSUE.claude_event({"type": "system", "subtype": "init"}, issue="fixture/one#1")
+            for is_error in (False, True, None):
+                ISSUE.claude_event({"type": "user", "message": {"content": [{
+                    "type": "tool_result", "is_error": is_error, "content": "ツールの説明"}]}}, issue="fixture/one#1")
+            ISSUE.claude_event({"type": "result", "subtype": "success", "is_error": False, "result": "原文"},
+                               issue="fixture/one#1")
+        headers = [line for line in output.getvalue().splitlines() if line.startswith("🔗")]
+        self.assertIn("🔗 🚀 [fixture/one#1] Started: Codex turn", headers)
+        self.assertIn("🔗 🚀 [fixture/one#1] Started: Claude Code session", headers)
+        for process in ("Codex turn", "Codex command", "Claude Code tool"):
+            for result in ("✅ Completed", "❌ Failed"):
+                self.assertTrue(any(f"🏁 [fixture/one#1] Finished: {process} | {result}" in line for line in headers))
+        self.assertEqual(headers.count("🔗 🏁 [fixture/one#1] Finished: Codex command | ⚠️ Unknown (exit UNKNOWN)"), 2)
+        self.assertIn("🔗 🏁 [fixture/one#1] Finished: Claude Code tool | ⚠️ Unknown", headers)
+        self.assertIn("🔗 🏁 [fixture/one#1] Finished: Claude Code turn | ✅ Completed", headers)
+
     def test_runner_prefix_and_native_body_boundaries_preserve_language(self):
         native = "日本語の説明\n次の行"
         with redirect_stdout(io.StringIO()) as output:
@@ -1147,12 +1191,12 @@ class Contracts(unittest.TestCase):
                 "content": [{"type": "text", "text": native}]}})
             ISSUE.show_cli_diagnostic("Claude Code API retry", "再試行の理由", icon="⚠️")
         self.assertEqual(output.getvalue(),
-                         "🎫 ℹ️ Codex output\n" + ISSUE.BODY_RULE + "\n" + native + "\n" + ISSUE.BODY_RULE + "\n"
-                         "🎫 ℹ️ Claude Code output\n" + ISSUE.BODY_RULE + "\n" + native + "\n" + ISSUE.BODY_RULE + "\n"
-                         "🎫 ⚠️ Claude Code API retry\n" + ISSUE.BODY_RULE + "\n再試行の理由\n" + ISSUE.BODY_RULE + "\n")
+                         "🔗 ℹ️ [unresolved] Codex output\n" + ISSUE.BODY_RULE + "\n" + native + "\n" + ISSUE.BODY_RULE + "\n"
+                         "🔗 ℹ️ [unresolved] Claude Code output\n" + ISSUE.BODY_RULE + "\n" + native + "\n" + ISSUE.BODY_RULE + "\n"
+                         "🔗 ⚠️ [unresolved] Claude Code API retry\n" + ISSUE.BODY_RULE + "\n再試行の理由\n" + ISSUE.BODY_RULE + "\n")
         with redirect_stdout(io.StringIO()) as hidden:
             ISSUE.emit("Codex output", SECRET_VALUES[0])
-        self.assertEqual(hidden.getvalue(), "🎫 ℹ️ Codex output\n🎫 ⚠️ " + ISSUE.HIDDEN_LINE + "\n")
+        self.assertEqual(hidden.getvalue(), "🔗 ℹ️ [unresolved] Codex output\n🔗 ⚠️ [unresolved] " + ISSUE.HIDDEN_LINE + "\n")
 
     def test_help_and_version_use_english_runner_prefix(self):
         for flag in ("--help", "--version"):
@@ -1162,10 +1206,10 @@ class Contracts(unittest.TestCase):
                 self.assertEqual(result.exception.code, 0)
                 lines = output.getvalue().splitlines()
                 self.assertTrue(lines)
-                self.assertTrue(all(line.startswith("🎫 ℹ️ ") for line in lines))
+                self.assertTrue(all(line.startswith("🔗 ℹ️ [runner] ") for line in lines))
                 self.assertNotRegex(output.getvalue(), r"[ぁ-んァ-ヶ一-龠]")
                 if flag == "--version":
-                    self.assertEqual(lines, ["🎫 ℹ️ Issue Runner " + ISSUE.VERSION])
+                    self.assertEqual(lines, ["🔗 ℹ️ [runner] Issue Runner " + ISSUE.VERSION])
 
     def test_report_character_policy_counts_codepoints_without_disclosure(self):
         for char in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u202e", "\u2069",
@@ -1187,7 +1231,7 @@ class Contracts(unittest.TestCase):
         pieces = ["非公開の前半", "分断\u200cされた値", "非公開の後半"]
         with redirect_stdout(io.StringIO()) as output:
             ISSUE.emit_event("Codex", [("Task item", part, "36") for part in pieces])
-        self.assertEqual(output.getvalue(), "🎫 ℹ️ Codex output\n🎫 ⚠️ " + ISSUE.HIDDEN_LINE + "\n")
+        self.assertEqual(output.getvalue(), "🔗 ℹ️ [unresolved] Codex output\n🔗 ⚠️ [unresolved] " + ISSUE.HIDDEN_LINE + "\n")
         self.assertEqual(ISSUE.cli_diagnostic(r'warning: {"x":"hidden\u200c"}'), ISSUE.HIDDEN_LINE)
 
     def test_codex_final_uses_delivery_identity_and_matching_completion(self):
@@ -1483,7 +1527,7 @@ class InstallationGuide(unittest.TestCase):
                         self.destination.write_bytes(b"old")
                     result = self.invoke(shell)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(), "🎫 ℹ️ Issue Runner " + ISSUE.VERSION)
+                    self.assertEqual(result.stdout.strip(), "🔗 ℹ️ [runner] Issue Runner " + ISSUE.VERSION)
                     self.assertEqual(self.destination.read_bytes(), self.source.read_bytes())
                     self.assertEqual(self.destination.stat().st_mode & 0o777, 0o755)
                     self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
@@ -1602,6 +1646,7 @@ class Updates(Fixture):
         text = output.read().decode()
         self.assertEqual(proc.returncode, 0, text)
         self.assertIn("GitHub report: posted and verified", text)
+        self.assert_runner_prefix(text, "fixture/one#1")
         self.assertNotIn("（追加通知受付）", text)
         self.assertEqual(len(self.posts()), 1)
         return text
@@ -1614,6 +1659,7 @@ class Updates(Fixture):
                 self.control(body="日本語の追加\n次の行\n")
                 shown = self.invoke("1", "--notify")
                 self.assertIn("Update accepted (CLI receipt unconfirmed)", shown)
+                self.assert_runner_prefix(shown, "fixture/one#1")
                 self.assertIn("not delivered again", self.invoke("1", "--notify"))
                 self.finish_updates(proc, output)
                 content=(self.base/"updates.txt").read_text()
