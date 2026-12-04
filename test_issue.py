@@ -1146,6 +1146,90 @@ class Integration(Fixture):
 
 
 class Contracts(unittest.TestCase):
+    def test_claude_result_origin_cannot_supply_initial_input_identity(self):
+        pending = {SID: dict(initial=True, ack=True)}
+        event = dict(type="result", subtype="success", is_error=False, session_id=SID)
+        self.assertEqual(ISSUE.claude_result_inputs(event,pending,True,SID),[SID])
+        for kind in ISSUE.CLAUDE_NON_HUMAN_ORIGINS:
+            with self.subTest(kind=kind):
+                foreign = {**event,"origin":{"kind":kind}}
+                self.assertIsNone(ISSUE.claude_result_inputs(foreign,pending,True,SID))
+                self.assertIsNone(ISSUE.claude_result_inputs({**foreign,"user_message_uuids":[]},pending,True,SID))
+                self.assertEqual(ISSUE.claude_result_inputs({**foreign,"user_message_uuids":[SID]},pending,True,SID),[SID])
+        for fields in (dict(origin={"kind":"unknown"}), dict(user_message_uuids=None),
+                       dict(user_message_uuids=[]), dict(user_message_uuids=[SID],user_message_uuid=OTHER)):
+            with self.subTest(fields=tuple(fields)),self.assertRaises(ISSUE.Refused):
+                ISSUE.claude_result_inputs({**event,**fields},pending,True,SID)
+        self.assertEqual(ISSUE.claude_result_inputs({**event,"user_message_uuids":[SID],"user_message_uuid":SID},pending,True,SID),[SID])
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.claude_result_inputs(event,pending,False,SID)
+
+    def test_codex_protocol_diagnostics_hide_error_fragments_and_arbitrary_ids(self):
+        private = SECRET_VALUES[0] + "\u200cprivate"
+        event = dict(id=private,method=private,params=dict(threadId=private,turnId=private,willRetry=private))
+        detail = ISSUE.codex_protocol_detail(event,{1:"start"},SID,OTHER)
+        self.assertIn("request_id=invalid",detail)
+        self.assertIn("will_retry=invalid",detail)
+        self.assertIn("turn_match=False",detail)
+        self.assertNotIn("private",detail)
+        item = {}
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.codex_error_diagnostic(item,"Codex native retry",dict(message="pass",additionalDetails="word=fixtureTail"),
+                                        issue="fixture/one#1",icon="⚠️")
+        self.assertIn(ISSUE.HIDDEN_LINE,output.getvalue())
+        self.assertNotIn("fixtureTail",output.getvalue())
+        self.assertFalse(ISSUE.has_control(detail))
+        self.assertFalse(ISSUE.has_secret(detail))
+
+    def test_claude_replay_classifies_only_explicit_same_session_synthetic_messages(self):
+        pending = {SID: dict(initial=True, ack=False)}
+        own = dict(type="user", isReplay=True, uuid=SID, session_id=SID)
+        synthetic = dict(type="user", isReplay=True, isSynthetic=True, uuid=OTHER, session_id=SID,
+                         parent_tool_use_id=None, message=dict(role="user", content="private\u200c"))
+        self.assertEqual(ISSUE.claude_replay_receipt(own, pending, SID), SID)
+        self.assertIsNone(ISSUE.claude_replay_receipt(synthetic, pending, SID))
+        self.assertFalse(pending[SID]["ack"])
+        self.assertEqual(len(pending), 1)
+        for replacement in (dict(isSynthetic=False), dict(isSynthetic="true"), dict(isReplay="true"),
+                            dict(session_id=OTHER), dict(parent_tool_use_id="private"),
+                            dict(message={}), dict(uuid=None), dict(uuid=SECRET_VALUES[0])):
+            with self.subTest(fields=tuple(replacement)), self.assertRaises(ISSUE.Refused):
+                ISSUE.claude_replay_receipt({**synthetic, **replacement}, pending, SID)
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.claude_replay_receipt(synthetic, pending, None)
+
+    def test_claude_protocol_diagnostic_never_quotes_payload_or_invalid_metadata(self):
+        pending = {SID: dict(ack=True), OTHER: dict(ack=False)}
+        private = SECRET_VALUES[0] + "\u200cprivate"
+        event = dict(type="user", uuid=private, session_id=private, isReplay=private, isSynthetic=private,
+                     origin={"kind":private}, parent_tool_use_id=private,
+                     message={"role":"user", "content":private})
+        detail = ISSUE.claude_protocol_detail(event, pending, SID)
+        self.assertIn("uuid=invalid", detail)
+        self.assertIn("synthetic=invalid", detail)
+        self.assertIn("pending=2; acked=1", detail)
+        self.assertIn("content=text", detail)
+        self.assertLessEqual(len(detail),400)
+        self.assertNotIn("private", detail)
+        self.assertNotIn(SECRET_VALUES[0], detail)
+        self.assertFalse(ISSUE.has_control(detail))
+        self.assertFalse(ISSUE.has_secret(detail))
+        result = ISSUE.claude_protocol_detail(dict(type="result",user_message_uuids=[private,{}]), {}, SID)
+        self.assertIn("result_inputs=[invalid,invalid]", result)
+        self.assertNotIn("private", result)
+
+    def test_child_cleanup_reports_only_a_successful_termination_request(self):
+        proc = SimpleNamespace(pid=999999,returncode=None)
+        def wait(**_kwargs):
+            proc.returncode = -signal.SIGTERM
+        proc.wait = wait
+        with mock.patch.object(ISSUE.os,"killpg") as kill:
+            self.assertTrue(ISSUE.stop_child(proc))
+            kill.assert_called_once_with(proc.pid,signal.SIGTERM)
+        with mock.patch.object(ISSUE.os,"killpg") as kill:
+            self.assertFalse(ISSUE.stop_child(proc))
+            kill.assert_not_called()
+
     def test_issue_prefix_does_not_leak_or_persist_between_calls(self):
         with redirect_stdout(io.StringIO()) as output:
             ISSUE.runner_line("First", issue="Fixture/one#1")
@@ -1568,14 +1652,26 @@ def complete():
   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="answer",phase="final_answer",text=text))))
   if control.get("ambiguous"):
    emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="other",phase="final_answer",text="候補"))))
-  emit(dict(method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed",items=[dict(type="agentMessage",id="answer",phase="final_answer",text=text)]))))
+  emit(dict(method="turn/completed",params=dict(threadId=sid,turn=None if control.get("bad_turn") else dict(id="turn-one",
+            status="failed" if control.get("codex_failed_turn") else "completed",
+            error=dict(message="fixture failed turn") if control.get("codex_failed_turn") else None,
+            items=[dict(type="agentMessage",id="answer",phase="final_answer",text=text)]))))
  else:
   if control.get("multiple_results") and len(users)>1:
    emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result="途中",
              user_message_uuids=users[:1],queued_turn_count=1))
    del users[:1]
-  emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result=text,
-            user_message_uuids=[] if control.get("missing_mapping") and len(users)>1 else list(users)))
+  result=dict(type="result",subtype="success",is_error=False,session_id=sid,result=text,
+            user_message_uuids=[] if control.get("missing_mapping") and len(users)>1 else
+            list(users)+(["22222222-2222-4222-8222-222222222222"] if control.get("synthetic_result") else []))
+  if control.get("no_input_references"):result.pop("user_message_uuids")
+  if control.get("empty_result_reference"):result["user_message_uuids"]=[]
+  if control.get("null_result_reference"):result["user_message_uuids"]=None
+  if control.get("malformed_result_reference"):result["user_message_uuids"]=True
+  if control.get("error_result"):
+   result.update(subtype="error_during_execution",is_error=True,errors=["fixture provider error"],user_message_uuids=[])
+  if control.get("singular_mismatch"):result["user_message_uuid"]="22222222-2222-4222-8222-222222222222"
+  emit(result)
 deadline=None
 while True:
  wait=max(0,deadline-time.monotonic()) if deadline else None
@@ -1602,13 +1698,35 @@ while True:
    result=dict(turnId="turn-one")
    users.append(row["params"]["clientUserMessageId"])
    with (root/"updates.txt").open("a") as f:print(json.dumps(row),file=f)
-  emit(dict(id=row["id"],result=result))
+  if method=="initialize" and control.get("codex_reject"):
+   emit(dict(id=row["id"],error=dict(code=-32600,message="fixture RPC denied")))
+   continue
+  response_id=True if control.get("boolean_response_id") else 999999 if control.get("wrong_response_id") else row["id"]
+  emit(dict(id=response_id,result=None if control.get("bad_result") else result))
+  if method=="turn/start" and control.get("bad_params"):
+   emit(dict(method="error",params=None))
+  if method=="turn/start" and control.get("bad_item"):
+   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=None)))
+  if method=="turn/start" and control.get("request_as_completion"):
+   emit(dict(id=999,method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed",items=[]))))
+  if method=="turn/start" and any(control.get(k) for k in ("codex_retry","codex_fatal","codex_wrong_turn_retry")):
+   emit(dict(method="error",params=dict(threadId=sid,turnId="other-turn" if control.get("codex_wrong_turn_retry") else "turn-one",
+                                       willRetry=not control.get("codex_fatal"),
+                                       error=dict(message="fixture reconnecting",additionalDetails="native retry"))))
  else:
   if not users:emit(dict(type="command_lifecycle",session_id=sid))
   init_sid="22222222-2222-4222-8222-222222222222" if users and control.get("wrong_init") else sid
   emit(dict(type="system",subtype="init",session_id=init_sid))
   users.append(row["uuid"])
   if not control.get("lost_ack"):emit(dict(type="user",isReplay=True,uuid=row["uuid"],session_id=sid))
+  if control.get("extra_replay"):
+   emit(dict(type="user",isReplay=True,isSynthetic=control["extra_replay"]=="synthetic",
+             uuid="22222222-2222-4222-8222-222222222222",session_id=sid,parent_tool_use_id=None,
+             message=dict(role="user",content="private replay fixture\u200c")))
+  if control.get("foreign_result"):
+   emit(dict(type="result",subtype="success",is_error=False,session_id=sid,num_turns=0,
+             origin=dict(kind="task-notification"),result="Foreign task report\nISSUE_REPORT: "+json.dumps({"schema_version":1,"result":"PASS"})))
+   if control.get("foreign_only"):sys.exit(0)
   if deadline is not None:
    with (root/"updates.txt").open("a") as f:print(json.dumps(row),file=f)
   deadline=time.monotonic()+1.8
@@ -1675,6 +1793,123 @@ class Updates(Fixture):
             self.finish_updates(proc, output)
             (self.base/"calls.jsonl").unlink()
 
+    def test_codex_retry_notification_keeps_native_turn_running(self):
+        self.control(codex_retry=True)
+        proc, output = self.start_updates("codex")
+        self.control(body="再試行中の追加指示")
+        self.invoke("1","--notify")
+        text = self.finish_updates(proc, output)
+        self.assertIn("fixture reconnecting", text)
+        self.assertNotIn("CLI cleanup:", text)
+
+    def test_codex_fatal_retry_mismatch_failed_turn_and_rpc_errors_never_post(self):
+        for setting,reason in (("codex_fatal","Codex error notification"),
+                               ("codex_wrong_turn_retry","does not match the active turn"),
+                               ("codex_failed_turn","fixture failed turn"),("codex_reject","fixture RPC denied")):
+            with self.subTest(setting=setting):
+                self.control(**{setting:True})
+                proc,output = self.start_updates("codex")
+                self.assertEqual(proc.wait(timeout=8),3)
+                output.seek(0)
+                text = output.read().decode()
+                self.assertIn(reason,text)
+                self.assertFalse(self.posts())
+                if setting=="codex_wrong_turn_retry":
+                    self.assertIn("turn_match=False",text)
+                    self.assertNotIn("fixture reconnecting",text)
+                if setting=="codex_reject":self.assertIn("RPC code -32600",text)
+
+    def test_codex_unknown_boolean_response_and_server_request_ids_are_not_receipts(self):
+        for setting in ("wrong_response_id","boolean_response_id","request_as_completion","bad_result","bad_params","bad_item","bad_turn"):
+            with self.subTest(setting=setting):
+                self.control(**{setting:True})
+                proc,output = self.start_updates("codex")
+                self.assertEqual(proc.wait(timeout=8),3)
+                output.seek(0)
+                text = output.read().decode()
+                self.assertIn("request_id=",text)
+                self.assertNotIn("Traceback",text)
+                self.assertFalse(self.posts())
+
+    def test_claude_foreign_result_cannot_replace_initial_input_report(self):
+        final = "当回の原文\r\nISSUE_REPORT: " + json.dumps(dict(schema_version=1,result="PARTIAL"))
+        self.control(foreign_result=True,final=final)
+        proc, output = self.start_updates("claude")
+        self.control(body="別由来の結果の後も追加指示")
+        self.invoke("1","--notify")
+        text = self.finish_updates(proc, output)
+        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+        self.assertNotIn("Foreign task report", (self.base/"posted.txt").read_text())
+        self.assertNotIn("Foreign task report", text)
+
+    def test_claude_foreign_only_result_and_conflicting_singular_reference_never_post(self):
+        for setting in ("foreign_only","singular_mismatch"):
+            with self.subTest(setting=setting):
+                self.control(foreign_result=setting=="foreign_only",**{setting:True})
+                proc,output = self.start_updates("claude")
+                self.assertEqual(proc.wait(timeout=8),3)
+                self.assertFalse(self.posts())
+
+    def test_claude_synthetic_replay_is_not_a_runner_receipt(self):
+        final = "合成通知後の原文\r\nISSUE_REPORT: " + json.dumps(dict(schema_version=1,result="PARTIAL"))
+        self.control(extra_replay="synthetic", final=final)
+        proc, output = self.start_updates("claude")
+        text = self.finish_updates(proc, output)
+        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+        self.assertIn("Work result: PARTIAL", text)
+        self.assertNotIn("private replay fixture", text)
+        self.assertNotIn("CLI received the update", text)
+
+    def test_claude_unknown_replay_shows_safe_diagnostic_and_cleanup_cause(self):
+        self.control(extra_replay="ordinary")
+        proc, output = self.start_updates("claude")
+        self.assertEqual(proc.wait(timeout=8),3)
+        output.seek(0)
+        text = output.read().decode()
+        self.assertIn("Unknown Claude Code receipt UUID", text)
+        self.assertIn("uuid=" + OTHER, text)
+        self.assertIn("session_match=True", text)
+        self.assertIn("synthetic=false", text)
+        self.assertIn("pending=1; acked=1", text)
+        self.assertIn("CLI cleanup: Runner requested child termination", text)
+        self.assertNotIn("private replay fixture", text)
+        self.assertNotIn("\u200c", text)
+        self.assertFalse(self.posts())
+
+    def test_claude_synthetic_replay_cannot_replace_ack_or_result_input(self):
+        for setting in ("lost_ack", "synthetic_result", "empty_result_reference", "null_result_reference", "malformed_result_reference"):
+            with self.subTest(setting=setting):
+                self.control(extra_replay="synthetic", **{setting:True})
+                proc, output = self.start_updates("claude")
+                self.assertEqual(proc.wait(timeout=8),3)
+                output.seek(0)
+                text = output.read().decode()
+                self.assertIn("Invalid Claude Code result input references" if setting in ("malformed_result_reference","empty_result_reference","null_result_reference")
+                              else "completion response and receipt UUID mismatch", text)
+                self.assertIn("event=result", text)
+                self.assertIn("result_inputs=[", text)
+                self.assertNotIn("private replay fixture", text)
+                self.assertFalse(self.posts())
+
+    def test_claude_initial_result_without_reference_fields_keeps_verified_input(self):
+        self.control(extra_replay="synthetic", no_input_references=True)
+        proc, output = self.start_updates("claude")
+        self.finish_updates(proc, output)
+        self.assertTrue((self.base/"posted.txt").read_text().endswith(json.dumps(REPORT)))
+
+    def test_claude_failed_result_preserves_native_error_before_reference_rejection(self):
+        self.control(error_result=True)
+        proc, output = self.start_updates("claude")
+        self.assertEqual(proc.wait(timeout=8),3)
+        output.seek(0)
+        text = output.read().decode()
+        progress, summary, _ = text.split(ISSUE.SUMMARY_RULE)
+        self.assertIn("fixture provider error", progress)
+        self.assertIn("fixture provider error", summary)
+        self.assertIn("Claude Code reported execution failure", summary)
+        self.assertNotIn("receipt UUID mismatch", summary)
+        self.assertFalse(self.posts())
+
     def test_missing_claude_mapping_never_posts(self):
         self.control(missing_mapping=True)
         proc, output = self.start_updates("claude")
@@ -1682,7 +1917,7 @@ class Updates(Fixture):
         self.invoke("1","--notify")
         self.assertEqual(proc.wait(timeout=8),3)
         output.seek(0)
-        self.assertIn("receipt UUID",output.read().decode())
+        self.assertIn("result input references",output.read().decode())
         self.assertFalse(self.posts())
 
     def test_notify_absent_wrong_issue_and_invalid_fetch(self):

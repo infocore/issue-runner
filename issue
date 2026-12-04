@@ -63,7 +63,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.42"
+VERSION = "0.1.44"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -115,6 +115,8 @@ REPORT_ERRORS = {
 }
 LABELS = {"codex": "Codex", "claude": "Claude Code"}
 RESULTS = ("PASS", "FAIL", "PARTIAL", UNKNOWN, "未受入")
+CLAUDE_NON_HUMAN_ORIGINS = frozenset(("task-notification", "auto-continuation", "unclassified",
+                                     "peer", "channel", "coordinator"))
 REPORT_CONTRACT = ("""
 
 【Issue Runnerへの最終報告】
@@ -1057,17 +1059,20 @@ def handle_event(item, event, options):
 
 def stop_child(proc):
     """当回起動した子を中断し、待機して終了を回収する。"""
+    requested = False
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if proc.returncode is not None:
-            return
+            return requested
         try:
             os.killpg(proc.pid, sig)
+            requested = True
         except ProcessLookupError:
             pass
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             continue
+    return requested
 
 
 def read_cli_stderr(stream):
@@ -1126,7 +1131,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
             item["exit_code"] = proc.wait()
         except BaseException:
             if proc is not None:
-                stop_child(proc)
+                item["termination_requested"] = stop_child(proc)
                 item["exit_code"] = proc.returncode
             else:
                 item["launch_started"] = False
@@ -1260,6 +1265,122 @@ def notify_update(options, target):
                                "rejected": "❌", "stale": "⚠️", "unknown": "⚠️"}[status], issue=issue)
     runner_line("Body SHA-256: " + hashlib.sha256(body.encode()).hexdigest(), issue=issue)
     return 0 if status in ("ack", "duplicate", "received") else 3
+
+
+def claude_protocol_detail(event, pending, expected_session):
+    """任意の本文・キー名を引用せず、受領照合に必要な固定項目だけを診断する。"""
+    def identifier(value):
+        if value is None:
+            return "missing"
+        return value if isinstance(value, str) and UUID.fullmatch(value) else "invalid"
+
+    def flag(name):
+        value = event.get(name)
+        return "missing" if name not in event else "true" if value is True else "false" if value is False else "invalid"
+
+    session = identifier(event.get("session_id"))
+    matches = (session.lower() == expected_session if expected_session and session not in ("missing", "invalid") else False)
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    shape = "text" if isinstance(content, str) else "blocks" if isinstance(content, list) else "missing" if content is None else "other"
+    kind = event.get("type") if event.get("type") in ("user", "result") else "other"
+    parent = "missing" if "parent_tool_use_id" not in event else "none" if event["parent_tool_use_id"] is None else "present"
+    origin = event.get("origin")
+    origin = origin.get("kind") if isinstance(origin, dict) else None
+    origin = (origin if isinstance(origin, str) and origin in CLAUDE_NON_HUMAN_ORIGINS | {"human", "plugin"}
+              else "missing" if origin is None else "other")
+    expected = ",".join(identifier(key) for key in list(pending)[:2]) or "none"
+    count = sum(value.get("ack") is True for value in pending.values())
+    detail = (f"event={kind}; uuid={identifier(event.get('uuid'))}; session={session}; session_match={matches}; "
+              f"replay={flag('isReplay')}; synthetic={flag('isSynthetic')}; parent={parent}; origin={origin}; content={shape}; "
+              f"pending={len(pending)}; acked={count}; expected=[{expected}]")
+    if kind == "result":
+        values = event.get("user_message_uuids") or [event.get("user_message_uuid")]
+        detail += "; result_inputs=[" + (",".join(identifier(value) for value in values[:2])
+                                        if isinstance(values, list) else "invalid") + "]"
+    return diagnostic_text([detail])
+
+
+def claude_replay_receipt(event, pending, expected_session):
+    """自分の入力の受領通知と、CLIが明示した合成メッセージを区別する。"""
+    identifier = event.get("uuid")
+    if event.get("isReplay") is True and isinstance(identifier, str) and UUID.fullmatch(identifier):
+        if identifier in pending:
+            return identifier
+        message = event.get("message")
+        if (event.get("isReplay") is True and event.get("isSynthetic") is True
+                and expected_session is not None and isinstance(event.get("session_id"), str)
+                and event["session_id"].lower() == expected_session
+                and "parent_tool_use_id" in event and event["parent_tool_use_id"] is None
+                and isinstance(message, dict) and message.get("role") == "user"
+                and isinstance(message.get("content"), (str, list))):
+            return None
+    raise Refused("Unknown Claude Code receipt UUID (" + claude_protocol_detail(event, pending, expected_session) + ")")
+
+
+def claude_result_inputs(event, pending, initial, expected_session):
+    """別由来の結果はNone、失敗は空列、それ以外は当回入力への参照を返す。"""
+    many, one = "user_message_uuids" in event, "user_message_uuid" in event
+    origin = event.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    no_references = not one and (not many or event["user_message_uuids"] == [])
+    if no_references and isinstance(kind, str) and kind in CLAUDE_NON_HUMAN_ORIGINS:
+        return None
+    if event.get("subtype") != "success" or event.get("is_error") is not False:
+        return []
+    if many:
+        inputs = event["user_message_uuids"]
+    elif one:
+        inputs = [event["user_message_uuid"]]
+    elif initial and pending and all(value["initial"] for value in pending.values()) and (origin is None or kind == "human"):
+        inputs = list(pending)
+    else:
+        inputs = None
+    if (not isinstance(inputs, list) or not inputs
+            or any(not isinstance(value, str) or not UUID.fullmatch(value) for value in inputs)
+            or one and (not isinstance(event["user_message_uuid"], str) or event["user_message_uuid"] not in inputs)):
+        raise Refused("Invalid Claude Code result input references ("
+                      + claude_protocol_detail(event, pending, expected_session) + ")")
+    return inputs
+
+
+def codex_protocol_detail(event, rpc, expected_thread, expected_turn):
+    """本文や任意のID値を引用せず、RPCと通知の照合状態を表示する。"""
+    params = event.get("params")
+    params = params if isinstance(params, dict) else {}
+    turn = params.get("turn")
+    turn = turn if isinstance(turn, dict) else {}
+    method = event.get("method")
+    method = method if method in ("error", "turn/completed") else "response" if "method" not in event else "request"
+    identifier = event.get("id")
+    identifier = str(identifier) if type(identifier) is int and abs(identifier) < 2**63 else "missing" if "id" not in event else "invalid"
+    retry = params.get("willRetry")
+    retry = "missing" if "willRetry" not in params else "true" if retry is True else "false" if retry is False else "invalid"
+    observed_turn = params.get("turnId", turn.get("id"))
+    status = turn.get("status")
+    status = status if status in ("inProgress", "completed", "failed", "interrupted") else "other"
+    thread_match = "unknown" if expected_thread is None or "threadId" not in params else str(params["threadId"] == expected_thread)
+    turn_match = "unknown" if expected_turn is None or observed_turn is None else str(observed_turn == expected_turn)
+    return (f"method={method}; request_id={identifier}; pending_rpc={len(rpc)}; will_retry={retry}; "
+            f"thread_match={thread_match}; turn_match={turn_match}; status={status}")
+
+
+def codex_error_diagnostic(item, label, error, *, issue, icon="❌"):
+    """Codexのエラー説明を共通検査へ渡し、終了要約にも安全な理由を残す。"""
+    parts = [error]
+    if isinstance(error, dict):
+        parts = [error.get("message"), error.get("additionalDetails")]
+        if type(error.get("code")) is int:
+            parts.append(f"RPC code {error['code']}")
+        info = error.get("codexErrorInfo")
+        if isinstance(info, str):
+            parts.append(info)
+        elif isinstance(info, dict):
+            parts.extend(f"HTTP {value['httpStatusCode']}" for value in info.values()
+                         if isinstance(value, dict) and type(value.get("httpStatusCode")) is int
+                         and 100 <= value["httpStatusCode"] <= 599)
+    detail = show_cli_diagnostic(label, *parts, icon=icon, issue=issue)
+    item.setdefault("event_diagnostics", deque(maxlen=4)).append(detail)
 
 
 def execute_updates(options, item, target, executable, source):
@@ -1462,13 +1583,22 @@ def execute_updates(options, item, target, executable, source):
                     if not isinstance(event, dict):
                         raise Refused("Invalid CLI event")
                     if options.cli == "codex":
+                        if "id" in event and "method" in event:
+                            raise Refused("Codex reported an unsupported request ("
+                                          + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                         if "id" in event and "method" not in event:
-                            purpose = rpc.pop(event["id"], None)
+                            purpose = rpc.pop(event["id"], None) if type(event["id"]) is int else None
                             if purpose is None:
-                                raise Refused("Unknown Codex response request ID")
+                                raise Refused("Unknown Codex response request ID ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             if "error" in event:
-                                raise Refused("Codex explicitly rejected the request")
+                                codex_error_diagnostic(item, "Codex request rejected", event["error"], issue=issue)
+                                raise Refused("Codex explicitly rejected the request ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             result = event.get("result", {})
+                            if not isinstance(result, dict):
+                                raise Refused("Invalid Codex response result ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             if purpose == "init":
                                 send(dict(method="initialized", params={}))
                                 send_rpc("thread/resume" if options.resume else "thread/start", configure(), "thread")
@@ -1494,6 +1624,12 @@ def execute_updates(options, item, target, executable, source):
                             continue
                         method = event.get("method")
                         params = event.get("params", {})
+                        if not isinstance(params, dict):
+                            raise Refused("Invalid Codex notification params ("
+                                          + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
+                        if method in ("item/started", "item/completed") and not isinstance(params.get("item"), dict):
+                            raise Refused("Invalid Codex item notification ("
+                                          + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                         if method == "thread/started" and sid is None:
                             sid = session_id(params["thread"]["id"])
                             item["session_id"] = sid
@@ -1529,16 +1665,33 @@ def execute_updates(options, item, target, executable, source):
                                 raise Refused("Duplicate Codex completion event")
                             shut_reception()
                             turn = params["turn"]
-                            if turn.get("id") != turn_id or turn.get("status") != "completed" or rpc:
-                                raise Refused("Codex completion conflicts with pending requests")
+                            if not isinstance(turn, dict):
+                                raise Refused("Invalid Codex completion event ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
+                            if turn.get("id") != turn_id or rpc:
+                                raise Refused("Codex completion conflicts with pending requests ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
+                            if turn.get("status") != "completed":
+                                codex_error_diagnostic(item, "Codex turn did not complete", turn.get("error"), issue=issue)
+                                raise Refused("Codex turn did not complete ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             if any(not value["ack"] for value in pending.values()):
                                 raise Refused("CLI receipt of updates unconfirmed")
                             _, final = codex_final(candidates, turn.get("items", []))
                             emit("Finished: Codex turn | ✅ Completed", icon="🏁", issue=issue)
                             pending.clear()
                             proc.stdin.close()
-                        elif method == "error" or "id" in event:
-                            raise Refused("Codex reported an unsupported request or error")
+                        elif method == "error":
+                            retry = params.get("willRetry") is True
+                            if (sid is None or turn_id is None
+                                    or params.get("threadId") != sid or params.get("turnId") != turn_id):
+                                raise Refused("Codex error notification does not match the active turn ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
+                            codex_error_diagnostic(item, "Codex native retry" if retry else "Codex error",
+                                                   params.get("error"), issue=issue, icon="⚠️" if retry else "❌")
+                            if not retry:
+                                raise Refused("Codex error notification ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                     else:
                         if event.get("type") == "system" and event.get("subtype") == "init":
                             reported = session_id(event["session_id"])
@@ -1581,25 +1734,32 @@ def execute_updates(options, item, target, executable, source):
                             if diagnostic:
                                 item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
                         if event.get("type") == "user" and event.get("isReplay"):
-                            identifier = event.get("uuid")
-                            if identifier not in pending:
-                                raise Refused("Unknown Claude Code receipt UUID")
+                            identifier = claude_replay_receipt(event, pending, sid)
+                            if identifier is None:
+                                continue
                             pending[identifier]["ack"] = True
                             if not pending[identifier]["initial"]:
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                         elif event.get("type") == "result":
+                            failed = event.get("subtype") != "success" or event.get("is_error") is not False
+                            diagnostic = claude_event(event, issue=issue) if failed else None
+                            if diagnostic:
+                                item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
+                            ids = claude_result_inputs(event, pending, initial, sid)
+                            if ids is None:
+                                continue
                             shut_reception()
-                            ids = event.get("user_message_uuids") or [event.get("user_message_uuid")]
-                            if initial and all(value["initial"] for value in pending.values()):
-                                ids = list(pending)
+                            if failed:
+                                raise Refused("Claude Code reported execution failure ("
+                                              + claude_protocol_detail(event, pending, sid) + ")")
+                            claude_event(event, issue=issue)
                             for identifier in ids:
-                                value = pending.get(identifier)
+                                value = pending.get(identifier) if isinstance(identifier, str) else None
                                 if value is None or not value["ack"]:
-                                    raise Refused("Claude Code completion response and receipt UUID mismatch")
+                                    raise Refused("Claude Code completion response and receipt UUID mismatch ("
+                                                  + claude_protocol_detail(event, pending, sid) + ")")
                                 del pending[identifier]
                             initial = False
-                            if event.get("subtype") != "success" or event.get("is_error") is not False:
-                                raise Refused("Claude Code reported execution failure")
                             if pending or event.get("queued_turn_count", 0):
                                 final = None
                             else:
@@ -1614,7 +1774,7 @@ def execute_updates(options, item, target, executable, source):
         selector.close()
         listener.close()
         if proc is not None:
-            stop_child(proc)
+            item["termination_requested"] = stop_child(proc)
             item["exit_code"] = proc.returncode
             proc.stdin.close()
             proc.stdout.close()
@@ -1747,6 +1907,8 @@ def terminal_finish(options, item, outcome):
         report_stopped = stage in ("Publication safety check", "Final response read", "Current response validation") or item.get("report_error")
         if launched and (item["execution_result"] != "PASS" or report_stopped):
             runner_line(f"CLI execution: {cli} / {cli_status(item)}", issue=issue)
+        if item.get("termination_requested"):
+            runner_line("CLI cleanup: Runner requested child termination after stopping this run", "⚠️", issue=issue)
         if report_stopped:
             check = ("rejected by safety check" if stage == "Publication safety check" else
                      "invalid work result" if item.get("report_error") else "incomplete")

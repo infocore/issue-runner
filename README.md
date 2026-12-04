@@ -147,27 +147,29 @@ issue 'owner/repo#123' --notify
 
 CLI・モデル・セッションIDの再指定は不要です。通知側は取得前に現在のRunnerへ接続し、実行UUIDと取得開始順番号を確定します。その接続を保って正規のgh取得で対象・OPEN状態・非空本文を確認し、最新本文の原文全体を渡します。コメントからの指示取得は行いません。ChatGPT等で作成した追加指示は本文に反映してください。更新本文は現在の作業への追加・変更として扱うよう指示します。既実行の副作用の扱いを明記してください。CLIの起動時の対象、権限、モデル設定は通知で変更できません。
 
-受付はOS利用者・作業ルートの実パス・repo・Issue番号で識別します。同じ組合せの受付は一つです。他の作業コピーへの通知には、その起動ルートへ移動する必要があります。従来経路の実行や異なるIssueの実行は排他しません。同じ本文のSHA-256は当回のメモリで重複配送を防ぎます。以前の本文に戻した場合も当回受理済みなら再配送しません。永続ログ・台帳・ソケットファイルは作成しません。
+受付はOS利用者・作業ルートの実パス・repo・Issue番号で識別します。同じ組合せの受付は一つです。他の作業コピーへの通知には、その起動ルートへ移動する必要があります。通知受付を無効にした実行や異なるIssueの実行は排他しません。同じ本文のSHA-256は当回のメモリで重複配送を防ぎます。本文を戻した場合も当回受理済みなら再配送しません。永続ログ・台帳・ソケットファイルは作成しません。
 
-通知は `🔗 📥 [owner/repo#123] Update accepted (CLI receipt unconfirmed)` を返して終了します。終了コード0はRunner受付の成功を示します。旧通知の拒否も終了コード3です。初回本文と同じ場合も`Identical body already accepted (not delivered again)` で終了します。親Runnerは後でCLIの受領を確認できたときに `🔗 📨 [owner/repo#123] CLI received the update (work completion unconfirmed)` を表示します。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
+通知は `🔗 📥 [owner/repo#123] Update accepted (CLI receipt unconfirmed)` を返して終了します。終了コード0はRunner受付の成功を示します。取得開始順が逆転した通知の拒否も終了コード3です。初回本文と同じ場合も`Identical body already accepted (not delivered again)` で終了します。親Runnerは後でCLIの受領を確認できたときに `🔗 📨 [owner/repo#123] CLI received the update (work completion unconfirmed)` を表示します。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
 
-完了イベントを観測すると受付は自動で閉じます。`/finish` や端末入力は不要です。終了との競合では、Codexが受領を確定できない場合やClaudeの受領UUIDと応答対応が成立しない場合は未投稿で停止します。受付終了後の要求を別セッションに配送したり、完了済みCodexターンを再開したりすることはありません。Claudeは既に受理した入力が次のターンに回る場合があります。
+完了イベントを観測すると受付は自動で閉じます。`/finish` や端末入力は不要です。終了との競合では、Codexが受領を確定できない場合やClaudeの受領UUIDと応答対応が成立しない場合は未投稿で停止します。受付終了後の要求を別セッションに配送したり、完了済みCodexターンを再開したりすることはありません。Claudeは既に受理した入力が次のターンに回る場合があります。受領照合用の入力UUIDと状態は当回プロセスのメモリ内だけに置き、Runner独自の台帳へ保存しません。セッションID・入力メッセージUUID・通知受付の実行UUIDは別の識別子です。標準CLI自身が会話履歴に記録するUUIDは標準CLIが管理します。
 
-`--accept-updates` は明示的な有効化です。`--no-accept-updates` を指定すると従来の標準CLI経路を選びます。両方の同時指定は拒否します。`--last` は従来経路で再開し、起動時に通知受付が使えないことを表示します。明示的な `--accept-updates --last` は拒否します。通知対応の再開には `--resume UUID` を使ってください。
+`--accept-updates` は明示的な有効化です。`--no-accept-updates` を指定すると、通知受付を使わずCodexの `exec` またはClaudeの `--print` で実行します。両方の同時指定は拒否します。`--last` も通知受付を使わず再開し、起動時に通知受付が使えないことを表示します。明示的な `--accept-updates --last` は拒否します。通知対応の再開には `--resume UUID` を使ってください。
 
 Codexの `--color` を指定する場合は `--no-accept-updates` を併用してください。通知対応経路での指定は理由を示して拒否します。Claudeの `--name` は両経路で標準CLIへ渡します。
 
-取得中に旧Runnerが終了しても、新Runnerへ自動再接続しません。並行通知は取得開始順で管理し、後発の通知を受理済みなら遅れて届いた先発通知を終了コード3で拒否します。GitHubのrevisionを取得する方式ではないため、異なる取得が実際にどの編集時点を読んだかまでは保証しません。確実に適用したい最終本文を確認してから通知してください。
+取得中に接続先のRunnerが終了しても、別の実行へ自動再接続しません。並行通知は取得開始順で管理し、後発の通知を受理済みなら遅れて届いた先発通知を終了コード3で拒否します。GitHubのrevisionを取得する方式ではないため、異なる取得が実際にどの編集時点を読んだかまでは保証しません。確実に適用したい最終本文を確認してから通知してください。
 
 この機能はLinuxのAbstract UNIX Domain SocketとSO_PEERCREDを使います。両側でOS利用者を確認し、接続ごとの実行UUIDも照合します。子CLIには受付ソケットを継承させず、プロセス終了時にOSが回収します。Ctrl-C・SIGHUPは当回の子を停止します。強制終了やSSH切断時は標準CLIの保存済み会話から回収し、受領未確認の指示を推測で再送しないでください。
 
-Codex 0.172.0のApp Server stdioとClaude Code 2.1.332のstream-json入力を対象に合成検証しています。Codexは当回turnのitem/completedとturn/completedの項目をID・本文・phase・deliveryで照合します。deliveryがasyncの通知は最終報告から除外し、通常配送の一意のfinal_answerを採用します。phaseがない旧形式は通常配送の候補が一つのときだけ扱い、既知のcommentaryやpartial_answerは最終報告にしません。同じIDの一致する記録は一項目として扱い、同じIDの不一致や異なる通常最終項目は拒否します。本文の類似性や長さ・出現順では選びません。Claudeはメッセージごとのinit再通知を同じセッションIDと照合して継続し、異なるIDは拒否します。replay UUIDとresultの入力UUID対応を要求します。初回だけで追加がない場合は一意の初回入力とresultを照合します。全受理入力の完了を確定し、入力EOF・子終了を回収してから最終原文を既存の検査・一回投稿・完全読戻しへ渡します。
+CodexはApp Server stdio、Claudeはstream-json入力で追加指示を受け取ります。Codexは当回turnのitem/completedとturn/completedの項目をID・本文・phase・deliveryで照合します。deliveryがasyncの通知は最終報告から除外し、通常配送の一意のfinal_answerを採用します。phaseがない場合は通常配送の候補が一つのときだけ扱い、既知のcommentaryやpartial_answerは最終報告にしません。同じIDの一致する記録は一項目として扱い、同じIDの不一致や異なる通常最終項目は拒否します。本文の類似性や長さ・出現順では選びません。Claudeはメッセージごとのinit再通知を同じセッションIDと照合して継続し、異なるIDは拒否します。replay UUIDとresultの入力UUID対応を要求します。初回だけで追加がない場合は一意の初回入力とresultを照合します。全受理入力の完了を確定し、入力EOF・子終了を回収してから最終原文を検査・一回投稿・完全読戻しへ渡します。
 
 通知対応には、選択した標準CLIがその端末から認証済みで実行できる環境が必要です。Claudeの `claude auth status` のログイン済み表示は、サービス側が現在の認証を受理する保証にはなりません。標準のtext入力でもHTTP 401になる場合は、利用者の通常端末で認証状態を確認してください。
 
 CodexのLinux sandboxは共有daemonディレクトリ `/tmp/codex-daemon-<UID>` を隠します。その内側で別のCodex sandboxを初期化すると、mode 000のマスクと内側の0700確認が衝突します。標準の `codex sandbox -- /bin/true` でも同じエラーになる環境では、親Codexのsandbox外にある通常のSSH端末から実行してください。ディレクトリの権限変更やsandbox緩和は行いません。
 
-Codexの追加なし、追加受領・報告反映、明示resume、長時間ツール中・終了直前の配送、合成ghへの一回投稿・読戻しは確認済みです。Claudeは通常SSH端末で追加なしの自動終了と一回投稿・読戻しを確認しています。Claudeのツールなし実行中の追加配送・受領UUID/result対応・入力EOF後の自動終了・同じUUIDでの明示resume・一回投稿と読戻しも確認済みです。Claudeの長時間ツール中・終了直前の通知も、試験専用の固定待機コマンドだけを子CLIのallowedToolsで許可した隔離試験で確認済みです。各実行でCLI受領・報告反映・作業結果PASS・一回投稿・完全読戻しが成立しました。通常運用のdontAskモードでは許可規則に合致しないBashが拒否されるため、ツールを必要とする依頼は標準CLIの既存の許可範囲で実行可能であることが前提です。Runnerが許可を追加することはありません。対象の導入版はCodex 0.172.0とClaude Code 2.1.332です。実モデル限定受入はgpt-6.2-sol・lowとhaiku・lowで行い、実GitHubへの試験投稿は行っていません。Claudeの今回のツール試験で観測した終端は各実行一つのresultで、複数resultの扱いと異常系は合成回帰で検証しています。導入版や標準CLIの権限条件が変わる場合は、その差に関係する範囲を確認してください。
+ツールを必要とする依頼は、標準CLIの許可範囲で実行可能であることが前提です。ClaudeのdontAskモードでは許可規則に合致しないBashが拒否されます。Runnerが許可を追加することはありません。
+
+検証対象はCodex 0.174.0とClaude Code 2.1.332です。現行ソースの通知・結果分類、複数result、異常系、一回投稿・完全読戻しは合成検証済みです。現行ソースでの実モデル受入は未実施です。導入版や標準CLIの権限条件が変わる場合は、その差に関係する範囲を確認してください。
 
 ## 6. コマンドリファレンス
 
@@ -186,7 +188,7 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
 | `--cli` | 任意、`codex` | `codex` または `claude` |
 | `--mode` | 任意、`review` | `review` は調査、`implement` は実装。権限の渡し方は下表 |
 | `--accept-updates` | 任意、既定有効 | Linuxで実行中の本文更新通知を受付。明示有効化 |
-| `--no-accept-updates` | 任意 | 従来の標準CLI経路を選び、通知受付を無効化 |
+| `--no-accept-updates` | 任意 | 通知受付を使わず、Codexの `exec` またはClaudeの `--print` で実行 |
 | `--notify` | 任意 | 同じ作業ルートの受付へ最新Issue本文を通知。新規CLIは起動しない |
 | `--last` | 任意、省略時は新規 | Codexの `exec resume --last`、Claudeの `--continue`。同一Issueに限定されない |
 | `--resume SESSION_ID` | 任意、`--last` と排他 | 指定した標準CLIのUUIDを再開。開始イベントのIDも照合 |
@@ -208,7 +210,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.1.42の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.1.44の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -320,7 +322,26 @@ ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の�
 
 CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
 
-診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。従来から表示するCodexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は従来どおり報告本文として扱います。
+診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。Codexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は報告本文として扱います。
+
+Claudeの追加通知対応経路では、`isReplay` だけをRunner入力の受領証拠とは扱いません。Runnerが送った入力UUIDと一致する場合だけ受領を更新します。未知UUIDでも、同じセッション・親ツールなし・userメッセージの形式が成立し、CLIが `isSynthetic: true` と明示した合成replayは、入力の受領として数えず処理を続けます。これによりCLI内部の合成通知を誤って受領照合エラーにしません。合成通知を受けても未確認入力を受領済みにはせず、最終resultに未知の入力UUIDが含まれた場合も拒否します。初回応答で参照項目自体がなく、originが未指定またはhumanの場合だけ、一意な受領済み初回入力との対応を使います。参照項目が明示されている場合は、その参照を初回入力へ置き換えません。複数入力の `user_message_uuids` と単一入力の `user_message_uuid` が両方ある場合は、単一参照が一覧に含まれることも確認します。それ以外の未知UUID・不正形式・セッション不一致は未投稿で停止します。
+
+Claudeのresultは入力参照とoriginで帰属を分けます。task-notification・peer・channel・coordinator・auto-continuation・unclassifiedなど別由来の結果が入力参照を持たない場合は、当回報告に採用せず、入力の受領・完了状態や通知受付を変更せずに待ちます。別由来の失敗resultで入力一覧が空の場合も同じです。当回の結果が来ないままEOFになれば未投稿で停止します。別由来のoriginでも当回入力への明示的な参照がある場合は、その参照を照合します。通常の当回結果では空・null・不正な型の参照を拒否します。
+
+Claudeが当回の失敗resultを返した場合は、通常経路と同じ診断処理でCLIのエラー理由を表示し、入力参照の照合エラーと区別します。受領UUIDや最終resultとの対応が成立しない場合は、`Reason` に固定項目の診断を添えます。受信UUID・セッションのUUID、セッション一致、replay・syntheticフラグ、親ツールの有無、originの分類、本文の形式、照合中の件数・受領済み件数、照合対象のUUID（最大2件）などです。識別子は妥当なUUID形式だけを表示し、本文、ツール引数、任意の項目名、不正なUUID値は表示しません。診断は既存の秘密・Unicode検査と最大400文字の制約を通します。CLI内部メッセージを含め、受信イベント全文を保存する独自ログは作成しません。
+
+```text
+🔗 ❌ [owner/repo#123] Reason: Native CLI execution: Unknown Claude Code receipt UUID (event=user; uuid=<UUID>; session=<UUID>; session_match=True; replay=true; synthetic=false; parent=none; origin=missing; content=text; pending=1; acked=1; expected=[<UUID>])
+🔗 ⚠️ [owner/repo#123] CLI cleanup: Runner requested child termination after stopping this run
+```
+
+`CLI cleanup` は停止後の後片付けでRunnerが子CLIに終了シグナルを送った場合に表示します。プロセス終了コードと区別して読み、143などの値だけでCLI自身が最初に異常終了したとは判断しないでください。Grepの利用不可やファイルへのアクセス拒否などのツールエラーも、Runnerの受領照合エラーとは別の問題です。原本は `Session` に示した標準CLIの保存済み会話で確認します。`--resume` による新しい指示の送信や `issue` の再実行は、原本確認だけの操作とは区別してください。
+
+Codexの追加通知対応経路では、JSON-RPCの応答IDと通知を区別します。自分が送った要求の整数IDだけを受領証拠とし、未知ID・boolean ID・未対応のサーバー要求を拒否します。Claudeのreplay用UUID分類をCodexへ流用しません。
+
+Codexが当回のthread・turnについて `error` 通知を出しても、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。別ターンの通知、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
+
+仕様は [Codex App Server](https://learn.chatgpt.com/docs/app-server) と [Claude Agent SDKのメッセージ仕様](https://code.claude.com/docs/en/agent-sdk/typescript#message-types) を参照してください。SDKをRunnerの依存関係として追加するものではありません。
 
 ## 8. 開発・保守
 
@@ -328,7 +349,7 @@ CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベン�
 
 - 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。追加コメントの取得や指示の解析はしません。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
 - Runnerの端末表示は共通の `🔗`・種別絵文字・`[owner/repo#番号]`・英語で統一します。対象識別情報は当回の呼出経路で受け渡し、永続化しません。CLIの本文・エラー理由は検査後に細い罫線内で元の言語を保ちます。終了要約と安全検査済み報告全文は太い罫線で区切ります。
-- 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、従来のCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
+- 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、通知受付を使わないCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告には通常の日本語・Markdownを使います。LF、CRLF、タブを許可し、それ以外のCc・Cf・Cs・Zl・Zpは拒否します。技術識別子に混入した不可視文字やANSIエスケープなどを説明するときは、文字そのものを貼らず `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントのJSONから取得した報告原文をRunnerが再検査し、禁止文字の削除、正規化、改行変換、再生成は行いません。
 - 送信前に原文とJSON文字列の復号表現を検査します。既知の資格情報署名、秘密鍵、パスワード付きURL、資格情報の実値代入などが対象です。妥当なJSONでは未設定の値 `null` と文字列の値を区別します。資格情報欄の空でない文字列は、文字列の `"null"` やシェル変数参照に似た表記も実値として検査します。シェル代入の変数参照はその文脈で扱います。検査用の解釈は投稿原文を変更しません。長いファイル名やハッシュだけでは拒否しません。同一イベントの表示断片はまとめて検査します。署名のない未知の秘密や、独立したイベント間に分かれた断片には検出の保証がありません。公開してよい内容だけを報告してください。
