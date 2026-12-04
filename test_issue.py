@@ -1153,6 +1153,20 @@ class Contracts(unittest.TestCase):
         self.assertEqual(output.getvalue(), "Codex\n" + ISSUE.HIDDEN_LINE + "\n")
         self.assertEqual(ISSUE.cli_diagnostic(r'warning: {"x":"hidden\u200c"}'), ISSUE.HIDDEN_LINE)
 
+    def test_codex_final_uses_delivery_identity_and_matching_completion(self):
+        final=dict(type="agentMessage",id="final",text="原文",phase="final_answer")
+        notice={**final,"id":"notice","delivery":"async","questions":[{}]}
+        self.assertEqual(ISSUE.codex_final([notice,final,final],[final]),("final","原文"))
+        self.assertEqual(ISSUE.codex_final([notice,{**final,"phase":None}]),("final","原文"))
+        for rows in ([notice],[{**final,"phase":"commentary"}],
+                     [final,{**final,"id":"different"}],[final,{**final,"text":"相違"}]):
+            with self.subTest(rows=len(rows)),self.assertRaises(ISSUE.Refused):
+                ISSUE.codex_final(rows)
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.codex_final([final],[{**final,"text":"終端の相違"}])
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.codex_final([final],[notice])
+
     def test_elapsed_time_rounds_before_splitting_minutes_and_hours(self):
         for seconds, result in ((0, "0.0秒"), (59.99, "1分0.0秒"), (517.8, "8分37.8秒"),
                                 (3599.99, "1時間0分0.0秒"), (4724.7, "1時間18分44.7秒")):
@@ -1468,10 +1482,12 @@ def complete():
  if control.get("crash"):sys.exit(7)
  text=control.get("final","更新反映済み\nISSUE_REPORT: "+json.dumps({"schema_version":1,"result":"PASS"}))
  if codex:
+  if control.get("async_notice"):
+   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="async-call",phase="final_answer",delivery="async",text="途中の確認"))))
   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="answer",phase="final_answer",text=text))))
   if control.get("ambiguous"):
    emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="other",phase="final_answer",text="候補"))))
-  emit(dict(method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed"))))
+  emit(dict(method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed",items=[dict(type="agentMessage",id="answer",phase="final_answer",text=text)]))))
  else:
   if control.get("multiple_results") and len(users)>1:
    emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result="途中",
@@ -1549,6 +1565,7 @@ class Updates(Fixture):
         text = output.read().decode()
         self.assertEqual(proc.returncode, 0, text)
         self.assertIn("GitHub報告  投稿済み", text)
+        self.assertNotIn("（追加通知受付）", text)
         self.assertEqual(len(self.posts()), 1)
         return text
 
@@ -1650,6 +1667,25 @@ class Updates(Fixture):
             else:
                 self.finish_updates(proc,output)
                 (self.base/"calls.jsonl").unlink()
+
+    def test_codex_async_notice_and_matching_completion_keep_original(self):
+        self.control(async_notice=True,final="原文\r\nISSUE_REPORT: "+json.dumps(dict(schema_version=1,result="PARTIAL")))
+        proc,output=self.start_updates("codex")
+        self.control(body="現在の作業への追加",async_notice=True)
+        self.invoke("1","--notify")
+        self.finish_updates(proc,output)
+        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(
+            ("原文\r\nISSUE_REPORT: "+json.dumps(dict(schema_version=1,result="PARTIAL"))).encode()))
+
+    def test_codex_missing_result_schema_keeps_safe_final_original(self):
+        final="安全な報告原文\r\nISSUE_REPORT: {"
+        self.control(async_notice=True,final=final)
+        proc,output=self.start_updates("codex")
+        self.assertEqual(proc.wait(timeout=8),3)
+        self.assertEqual(len(self.posts()),1)
+        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+        output.seek(0)
+        self.assertIn("作業結果    判定不能",output.read().decode())
 
     def test_claude_multiple_results_only_publish_last(self):
         self.control(multiple_results=True)

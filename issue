@@ -62,7 +62,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.39"
+VERSION = "0.1.40"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1122,6 +1122,40 @@ def execute_cli(options, item, target, args, prompt, final_path):
             raise Refused("当回の最終応答がありません")
 
 
+def codex_final(rows, completed_rows=()):
+    """当回turnの通常配送の最終項目を、同じitem IDの記録と照合して返す。"""
+    if not isinstance(rows, (list, tuple)) or not isinstance(completed_rows, (list, tuple)):
+        raise Refused("Codex完了項目の形式が不正です")
+    items = {}
+    for row in (*rows, *completed_rows):
+        if not isinstance(row, dict):
+            raise Refused("Codex応答項目の形式が不正です")
+        if row.get("type") != "agentMessage":
+            continue
+        identifier, text = row.get("id"), row.get("text")
+        if not isinstance(identifier, str) or not identifier or not isinstance(text, str):
+            raise Refused("Codex応答項目のIDまたは本文が不正です")
+        if row.get("phase") not in (None, "commentary", "partial_answer", "final_answer"):
+            raise Refused("Codex応答のphaseを確認できません")
+        identity = (text, row.get("phase"), row.get("delivery"))
+        if identifier in items and items[identifier] != identity:
+            raise Refused("同じCodex応答項目の記録が一致しません")
+        items[identifier] = identity
+    regular = [(identifier, text, phase) for identifier, (text, phase, delivery) in items.items()
+               if delivery is None]
+    if any(delivery not in (None, "async") for _, _, delivery in items.values()):
+        raise Refused("Codex応答の配送種別を確認できません")
+    finals = [(identifier, text) for identifier, text, phase in regular if phase == "final_answer"]
+    if not finals:
+        finals = [(identifier, text) for identifier, text, phase in regular if phase is None]
+    if len(finals) != 1 or not finals[0][1].strip():
+        raise Refused("Codex最終応答を一意に特定できません")
+    completed = [row for row in completed_rows if row.get("type") == "agentMessage"]
+    if completed and not any(row["id"] == finals[0][0] for row in completed):
+        raise Refused("Codex最終応答と完了サマリーが一致しません")
+    return finals[0]
+
+
 def update_address(target, number):
     """同じ利用者・作業ルート・Issueだけが共有するLinux抽象ソケット名を返す。"""
     if not sys.platform.startswith("linux") or not hasattr(socket, "SO_PEERCRED"):
@@ -1214,7 +1248,7 @@ def execute_updates(options, item, target, executable, source):
     sid = None
     early_sid = None
     turn_id = None
-    candidates = {}
+    candidates = []
     pending_message = None
     final = None
     closing = False
@@ -1288,7 +1322,7 @@ def execute_updates(options, item, target, executable, source):
             pending[identifier] = dict(initial=True, ack=False)
             send(dict(type="user", uuid=identifier, parent_tool_use_id=None,
                                        message=dict(role="user", content=prompt)))
-        emit("起動", LABELS[options.cli] + " " + options.mode + "（追加通知受付）")
+        emit("起動", LABELS[options.cli] + " " + options.mode)
         while True:
             events = selector.select(timeout=0.2)
             # 完了を先に観測した場合、その後に到着した通知は受理しない。
@@ -1430,15 +1464,15 @@ def execute_updates(options, item, target, executable, source):
                             turn_id = params["turn"]["id"]
                         if sid is not None and params.get("threadId", sid) != sid:
                             raise Refused("Codexの通知先セッションが一致しません")
-                        if method in ("item/completed", "turn/completed"):
-                            if params.get("turnId", turn_id) != turn_id:
+                        if method == "item/completed":
+                            if params.get("turnId") != turn_id:
                                 raise Refused("Codexの通知先ターンが一致しません")
                         if method == "item/started" and params.get("item", {}).get("type") == "commandExecution":
                             emit("実行コマンド", params["item"].get("command"), "33")
                         if method == "item/completed":
                             row = params["item"]
                             if row.get("type") == "agentMessage":
-                                candidates[row["id"]] = row
+                                candidates.append(row)
                             elif row.get("type") == "commandExecution":
                                 code = row.get("exitCode")
                                 emit("コマンド終了 " + (str(code) if type(code) is int else UNKNOWN),
@@ -1456,13 +1490,7 @@ def execute_updates(options, item, target, executable, source):
                                 raise Refused("Codex完了と未確定の要求が競合しました")
                             if any(not value["ack"] for value in pending.values()):
                                 raise Refused("追加指示の受領を確認できません")
-                            rows = list(candidates.values())
-                            finals = [row for row in rows if row.get("phase") == "final_answer"]
-                            if not finals and len(rows) == 1:
-                                finals = rows
-                            if len(finals) != 1 or not isinstance(finals[0].get("text"), str):
-                                raise Refused("Codex最終応答を一意に特定できません")
-                            final = finals[0]["text"]
+                            _, final = codex_final(candidates, turn.get("items", []))
                             pending.clear()
                             proc.stdin.close()
                         elif method == "error" or "id" in event:
