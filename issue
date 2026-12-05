@@ -35,6 +35,8 @@
     コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
     Runnerの表示は🔗・種別絵文字・[owner/repo#番号]・英語で識別する。CLI出力は罫線内で原文の言語を保つ。
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
+    利用枠通知が届くと残量とリセット予定を表示し、残量20%・10%・0%で警告する。
+    子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
 """
@@ -49,6 +51,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -63,7 +66,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.44"
+VERSION = "0.1.45"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -610,6 +613,83 @@ def show_cli_diagnostic(label, *parts, full=False, icon="❌", issue="unresolved
     return label + ": " + (diagnostic_text([detail]) if full else detail)
 
 
+def display_rate_limits(item, cli, info, *, issue):
+    """CLIが報告した利用枠を表示し、同じ期間の閾値警告を重複させない。"""
+    if not isinstance(info, dict):
+        return
+    state = item.setdefault("rate_limits", {})
+    windows = []
+    if cli == "codex":
+        bucket = info.get("limitId") or "codex"
+        if not public_metadata(bucket):
+            return
+        for key in ("primary", "secondary"):
+            window = info.get(key)
+            if isinstance(window, dict):
+                minutes = window.get("windowDurationMins")
+                label = {300: "5h", 10080: "7d"}.get(minutes) if type(minutes) is int else None
+                windows.append((bucket, key, label, window.get("usedPercent"), window.get("resetsAt")))
+    else:
+        unified = info.get("unifiedWindows")
+        if isinstance(unified, dict):
+            for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+                window = unified.get(key)
+                if isinstance(window, dict):
+                    windows.append(("claude", label, label, window.get("utilization"), window.get("resetsAt")))
+        key = info.get("rateLimitType")
+        label = {"five_hour": "5h", "seven_day": "7d", "seven_day_opus": "7d Opus",
+                 "seven_day_sonnet": "7d Sonnet", "seven_day_overage_included": "7d included"}.get(key) if isinstance(key, str) else None
+        if label and not any(row[2] == label for row in windows):
+            windows.append(("claude", label, label, info.get("utilization"), info.get("resetsAt")))
+    for bucket, key, label, used, reset in windows:
+        if type(used) not in (int, float) or (type(used) is float and not math.isfinite(used)) or used < 0:
+            used = None
+        elif cli == "claude":
+            used *= 100
+        remaining = max(0, 100 - used) if used is not None else None
+        previous = state.get((bucket, key))
+        label = label or (previous[2] if previous else key)
+        reset = reset if type(reset) in (int, float) and (type(reset) is int or math.isfinite(reset)) and reset > 0 else None
+        if reset is None and previous:
+            reset = previous[0]
+        band = sum(remaining <= threshold for threshold in (20, 10, 0)) if remaining is not None else -1
+        if previous and previous[0] == reset and previous[2] == label and band <= previous[1]:
+            continue
+        if remaining is None and reset is None:
+            continue
+        reset_text = "reset time unavailable"
+        if reset is not None:
+            try:
+                stamp = datetime.fromtimestamp(reset).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            except (OverflowError, OSError, ValueError):
+                continue
+            seconds = reset - time.time()
+            reset_text = ("resets " + stamp + " (in " + elapsed_time(seconds) + ")" if seconds > 0 else
+                          "last reported reset " + stamp + " (current availability unconfirmed)")
+        state[(bucket, key)] = (reset, band, label)
+        amount = f"{remaining:g}% remaining" if remaining is not None else "remaining unavailable"
+        name = LABELS[cli] + (" (" + bucket + ")" if cli == "codex" and bucket != "codex" else "")
+        runner_line(f"Usage: {name} / {label} / {amount} / {reset_text}", "⚠️" if band > 0 else "ℹ️", issue=issue)
+
+
+def claude_subagent_event(item, event, *, issue):
+    """親ツールに属する子の途中メッセージを、親の受領・終端と分離する。"""
+    parent = event.get("parent_tool_use_id")
+    if parent is None:
+        return False
+    if not isinstance(parent, str) or not parent.strip() or event.get("type") not in ("assistant", "user", "tool_progress"):
+        raise Refused("Invalid Claude Code subagent message")
+    message = event.get("message")
+    blocks = message.get("content") if isinstance(message, dict) else None
+    tools = isinstance(blocks, list) and any(isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result")
+                                           for block in blocks)
+    if tools or event.get("error"):
+        diagnostic = claude_event(event, issue=issue)
+        if diagnostic:
+            item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
+    return True
+
+
 def cli_diagnostic(value, *, failed=False):
     """標準エラー全体を検査し、診断行または異常終了時の単一行から理由を抽出する。"""
     if diagnostic_text([value]) == HIDDEN_LINE:
@@ -715,8 +795,11 @@ def claude_event(event, *, issue="unresolved"):
     subtype = event.get("subtype")
     if kind == "result" and (event.get("is_error") is True or isinstance(subtype, str) and subtype.startswith("error")):
         errors = event.get("errors")
+        error_flag = (str(event["is_error"]).lower() if type(event.get("is_error")) is bool else
+                      "missing" if "is_error" not in event else "invalid")
+        status = f"subtype={subtype if isinstance(subtype, str) else 'invalid'}, is_error={error_flag}"
         return show_cli_diagnostic("Finished: Claude Code turn | ❌ Failed", *(errors if isinstance(errors, list) else [errors]),
-                                   event.get("error"), event.get("startup_failure_reason"), subtype, issue=issue)
+                                   event.get("error"), event.get("startup_failure_reason"), status, issue=issue)
     if kind == "result" and subtype == "success" and event.get("is_error") is False and isinstance(event.get("result"), str):
         emit("Finished: Claude Code turn | ✅ Completed", icon="🏁", issue=issue)
     if kind == "system" and event.get("subtype") == "api_retry":
@@ -900,6 +983,9 @@ def parse_args(argv):
                            "Runner messages use 🔗 + a type icon + [OWNER/REPO#NUMBER] + English; native CLI text stays in its original language.\n"
                            "Unsafe output is hidden. Safe reports are posted once and read back in full.\n"
                            "If validation stops, check the reason and session, then read the native CLI's saved conversation.\n"
+                           "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
+                           "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"
+                           "Subagent messages do not acknowledge Runner input or supply the parent run's final report.\n"
                            "If posting is uncertain, check the Issue before resending.")
     parser.add_argument("issue", metavar="ISSUE", help="number, OWNER/REPO#NUMBER or GitHub Issue URL")
     operation = parser.add_mutually_exclusive_group()
@@ -976,6 +1062,8 @@ def claude_command(executable, options):
 def handle_event(item, event, options):
     """当回の開始ID、終了イベント、最終応答の所属をメモリ上で照合する。"""
     issue = item.get("issue_ref", "unresolved")
+    if options.cli == "claude" and claude_subagent_event(item, event, issue=issue):
+        return
     sid = event_id(options.cli, event)
     if sid:
         if (item.get("session_id") is not None or (options.resume is not None and options.resume != sid)
@@ -997,6 +1085,8 @@ def handle_event(item, event, options):
             raise Refused("Current event and start session ID mismatch")
         if expected is None:
             item["early_session_id"] = reported
+    if options.cli == "claude" and kind == "rate_limit_event":
+        display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
     terminal = kind in ("turn.completed", "turn.failed") if options.cli == "codex" else kind == "result"
     if terminal:
         item["terminal_count"] += 1
@@ -1351,7 +1441,10 @@ def codex_protocol_detail(event, rpc, expected_thread, expected_turn):
     turn = params.get("turn")
     turn = turn if isinstance(turn, dict) else {}
     method = event.get("method")
-    method = method if method in ("error", "turn/completed") else "response" if "method" not in event else "request"
+    methods = ("error", "warning", "turn/started", "turn/completed", "thread/started", "thread/status/changed",
+               "item/started", "item/completed", "mcpServer/startupStatus/updated", "mcpServer/oauthLogin/completed",
+               "account/rateLimits/updated")
+    method = method if method in methods else "response" if "method" not in event else "request"
     identifier = event.get("id")
     identifier = str(identifier) if type(identifier) is int and abs(identifier) < 2**63 else "missing" if "id" not in event else "invalid"
     retry = params.get("willRetry")
@@ -1383,6 +1476,42 @@ def codex_error_diagnostic(item, label, error, *, issue, icon="❌"):
     item.setdefault("event_diagnostics", deque(maxlen=4)).append(detail)
 
 
+def codex_parent_notification(event, expected_thread, children):
+    """標準CLIの親子情報で通知を分類し、親だけを受領・報告の照合へ渡す。"""
+    method, params = event.get("method"), event["params"]
+    if method == "thread/started":
+        thread = params.get("thread")
+        if not isinstance(thread, dict):
+            raise Refused("Invalid Codex thread notification")
+        identifier = session_id(thread.get("id"))
+        source = thread.get("source")
+        agent = source.get("subAgent") if isinstance(source, dict) else None
+        spawn = agent.get("thread_spawn") if isinstance(agent, dict) else None
+        parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+        if expected_thread is not None and isinstance(parent, str) and parent in {expected_thread, *children} and identifier != expected_thread:
+            children.add(identifier)
+            return False
+        # 親IDはthread/start・resumeの応答で確定し、通知からは選ばない。
+        if expected_thread is None or identifier == expected_thread or identifier in children:
+            return False
+    else:
+        identifier = params.get("threadId")
+        if isinstance(identifier, str) and (identifier in children or expected_thread is not None and identifier == expected_thread):
+            row = params.get("item")
+            if (method in ("item/started", "item/completed") and isinstance(row, dict)
+                    and row.get("type") == "collabAgentToolCall"):
+                if row.get("senderThreadId") != identifier or not isinstance(row.get("receiverThreadIds"), list):
+                    raise Refused("Invalid Codex subagent relationship")
+                children.update(session_id(value) for value in row["receiverThreadIds"] if value != expected_thread)
+            return identifier == expected_thread
+        scoped = ("warning", "mcpServer/oauthLogin/completed", "mcpServer/startupStatus/updated")
+        if identifier is None and (method in scoped or "threadId" not in params
+                                   and method not in ("turn/started", "turn/completed", "item/started", "item/completed", "error")):
+            return False
+    raise Refused("Codex update session mismatch ("
+                  + codex_protocol_detail(event, {}, expected_thread, None) + ")")
+
+
 def execute_updates(options, item, target, executable, source):
     """当回だけのIPCとCLI入力を多重化し、受付を閉じてから最終応答を確定する。"""
     issue = f"{target.repo}#{options.number}"
@@ -1407,6 +1536,7 @@ def execute_updates(options, item, target, executable, source):
     early_sid = None
     turn_id = None
     candidates = []
+    child_threads = set()
     pending_message = None
     final = None
     closing = False
@@ -1630,13 +1760,14 @@ def execute_updates(options, item, target, executable, source):
                         if method in ("item/started", "item/completed") and not isinstance(params.get("item"), dict):
                             raise Refused("Invalid Codex item notification ("
                                           + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
-                        if method == "thread/started" and sid is None:
-                            sid = session_id(params["thread"]["id"])
-                            item["session_id"] = sid
+                        if method == "account/rateLimits/updated":
+                            display_rate_limits(item, options.cli, params.get("rateLimits"), issue=issue)
+                        if not codex_parent_notification(event, sid, child_threads):
+                            if method == "warning" and params.get("threadId") is None:
+                                codex_error_diagnostic(item, "Codex warning", params.get("message"), issue=issue, icon="⚠️")
+                            continue
                         if method == "turn/started" and turn_id is None:
                             turn_id = params["turn"]["id"]
-                        if sid is not None and params.get("threadId", sid) != sid:
-                            raise Refused("Codex update session mismatch")
                         if method == "turn/started":
                             emit("Started: Codex turn", icon="🚀", issue=issue)
                         if method == "item/completed":
@@ -1693,6 +1824,8 @@ def execute_updates(options, item, target, executable, source):
                                 raise Refused("Codex error notification ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                     else:
+                        if claude_subagent_event(item, event, issue=issue):
+                            continue
                         if event.get("type") == "system" and event.get("subtype") == "init":
                             reported = session_id(event["session_id"])
                             if sid not in (None, reported):
@@ -1712,6 +1845,8 @@ def execute_updates(options, item, target, executable, source):
                             elif reported != sid:
                                 raise Refused("Claude Code event and start session ID mismatch")
                         kind = event.get("type")
+                        if kind == "rate_limit_event":
+                            display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
                         message = event.get("message")
                         blocks = message.get("content", []) if isinstance(message, dict) else []
                         tool_use = any(isinstance(block, dict) and block.get("type") == "tool_use"

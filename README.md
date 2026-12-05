@@ -171,6 +171,14 @@ CodexのLinux sandboxは共有daemonディレクトリ `/tmp/codex-daemon-<UID>`
 
 検証対象はCodex 0.174.0とClaude Code 2.1.332です。現行ソースの通知・結果分類、複数result、異常系、一回投稿・完全読戻しは合成検証済みです。現行ソースでの実モデル受入は未実施です。導入版や標準CLIの権限条件が変わる場合は、その差に関係する範囲を確認してください。
 
+### 5.2 サブエージェントを使う作業
+
+対象プロジェクトの指示や標準CLIの設定に従い、親CLIがサブエージェントを利用できます。Runnerに専用の起動指定は不要です。子の起動・権限・会話・作業管理は標準CLIが担当します。追加指示は当回の親CLIへ配送し、最終報告も親の応答だけを使います。
+
+Codexの通知対応経路では、親IDを起動・再開のRPC応答で確定します。`thread/started`の`source.subAgent.thread_spawn.parent_thread_id`、または親・確認済みの子による`collabAgentToolCall`の送信先IDで子の所属を確認し、子や孫の通知を親の受領・完了・最終応答には使いません。親子関係が不明な別スレッドの通知や、親のターン照合が成立しない応答は未投稿で停止します。`threadId=null`が仕様上許されるMCPの状態通知・警告は、親のセッション不一致とは扱いません。
+
+Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージとtool_progressを子の途中経過として扱います。子の入力・replay・回答・進捗通知は親の受領や完了には使いません。子のツール要求・結果・エラーは共通の安全検査を通して表示します。子の本文を転送する設定はRunnerから追加せず、届いた子の通常テキストは報告候補や進捗本文に採用しません。親のセッション・resultの入力参照は別に照合します。子の回答しか得られなかった場合も、親の報告を推測で補いません。
+
 ## 6. コマンドリファレンス
 
 使用法の正本は `issue --help` です。
@@ -210,7 +218,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.1.44の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.1.45の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -322,6 +330,8 @@ ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の�
 
 CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
 
+Claudeの失敗resultでは、エラー理由に加えて `subtype=success, is_error=true` のようにイベントの種別とエラーフラグを表示します。`success` はsubtypeの値であり、`is_error=true` ならCLIの失敗として扱います。作業結果のPASSを意味しません。利用上限などの原因はAPIエラーや利用制限の診断で確認してください。
+
 診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。Codexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は報告本文として扱います。
 
 Claudeの追加通知対応経路では、`isReplay` だけをRunner入力の受領証拠とは扱いません。Runnerが送った入力UUIDと一致する場合だけ受領を更新します。未知UUIDでも、同じセッション・親ツールなし・userメッセージの形式が成立し、CLIが `isSynthetic: true` と明示した合成replayは、入力の受領として数えず処理を続けます。これによりCLI内部の合成通知を誤って受領照合エラーにしません。合成通知を受けても未確認入力を受領済みにはせず、最終resultに未知の入力UUIDが含まれた場合も拒否します。初回応答で参照項目自体がなく、originが未指定またはhumanの場合だけ、一意な受領済み初回入力との対応を使います。参照項目が明示されている場合は、その参照を初回入力へ置き換えません。複数入力の `user_message_uuids` と単一入力の `user_message_uuid` が両方ある場合は、単一参照が一覧に含まれることも確認します。それ以外の未知UUID・不正形式・セッション不一致は未投稿で停止します。
@@ -339,9 +349,24 @@ Claudeが当回の失敗resultを返した場合は、通常経路と同じ診�
 
 Codexの追加通知対応経路では、JSON-RPCの応答IDと通知を区別します。自分が送った要求の整数IDだけを受領証拠とし、未知ID・boolean ID・未対応のサーバー要求を拒否します。Claudeのreplay用UUID分類をCodexへ流用しません。
 
-Codexが当回のthread・turnについて `error` 通知を出しても、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。別ターンの通知、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
+Codexが当回のthread・turnについて `error` 通知を出しても、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。親スレッド内のターン不一致、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
 
 仕様は [Codex App Server](https://learn.chatgpt.com/docs/app-server) と [Claude Agent SDKのメッセージ仕様](https://code.claude.com/docs/en/agent-sdk/typescript#message-types) を参照してください。SDKをRunnerの依存関係として追加するものではありません。
+
+### 7.5 利用枠の残量とリセット予定
+
+標準CLIから利用枠通知が届くと、報告された残量とリセット予定を表示します。Codexは通知対応経路の`account/rateLimits/updated`、Claudeは両経路の`rate_limit_event`を使います。Codexの使用率と枠の長さ、Claudeの`utilization`・`resetsAt`・取得できた`unifiedWindows`を読み、5時間枠は`5h`、週間枠は`7d`として表示します。枠の長さが確認できないCodex通知は`primary`・`secondary`で区別します。モデル別など別の枠が報告されれば、その区別も表示します。
+
+```text
+🔗 ⚠️ [owner/repo#123] Usage: Codex / 5h / 10% remaining / resets 2026-12-05 20:30:00 JST (in 30m 0.0s)
+🔗 ℹ️ [owner/repo#123] Usage: Claude Code / 7d / 70% remaining / resets 2026-12-08 12:00:00 JST (in 64h 0m 0.0s)
+```
+
+`Usage`行は枠ごとの初回と残量20%・10%・0%の閾値に達したときに表示し、同じリセット期間の同じ警告は繰り返しません。CLI自身の利用制限エラー・警告は別に表示します。リセット予定は端末のタイムゾーンで表示します。リセットまでの時間は、今後作業できる残り時間ではありません。予定時刻を過ぎても、利用可能になったとは推測しません。
+
+値がない場合は`remaining unavailable`・`reset time unavailable`と表示するか、両方なければ表示しません。使用率が常に得られることや、5時間枠・週間枠の両方が毎回通知されることは保証しません。CLIから更新がない間、別端末の利用による残量変化も取得しません。Codexの`--no-accept-updates`と`--last`では利用枠表示を保証しません。
+
+Runnerによる定期取得、追加のモデル要求、外部API連携、認証情報の読取り、常駐監視や永続保存は行いません。表示の有無は作業判定・終了コード・投稿可否を変更せず、利用枠の表示をGitHub報告へ追記しません。確認したい時点の利用枠は、標準CLIの対話画面でCodexの`/status`、Claudeの`/usage`も利用できます。
 
 ## 8. 開発・保守
 

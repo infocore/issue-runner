@@ -790,13 +790,30 @@ class Integration(Fixture):
                     self.assertNotIn(detail, summary)
 
     def test_claude_failure_without_final_shows_reason_and_never_posts(self):
-        self.control(terminal={"subtype": "error_during_execution", "is_error": True, "result": None,
-                               "errors": ["configuration file is invalid"]})
-        out = self.invoke("1", "--cli", "claude", expected=3)
-        progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
-        self.assertIn("configuration file is invalid", progress)
-        self.assertIn("configuration file is invalid", summary)
-        self.assertEqual(self.posts(), [])
+        for subtype in ("error_during_execution", "success"):
+            with self.subTest(subtype=subtype):
+                self.control(terminal={"subtype": subtype, "is_error": True, "result": None,
+                                       "errors": ["configuration file is invalid"]})
+                out = self.invoke("1", "--cli", "claude", expected=3)
+                progress, summary, _ = out.split(ISSUE.SUMMARY_RULE)
+                for part in (progress, summary):
+                    self.assertIn("configuration file is invalid", part)
+                    self.assertIn(f"subtype={subtype}, is_error=true", part)
+                    self.assertNotIn("❌ Failed: success", part)
+                self.assertEqual(self.posts(), [])
+
+    def test_claude_native_path_keeps_child_messages_out_of_parent_report(self):
+        events=[dict(type="tool_progress",session_id=OTHER,parent_tool_use_id="toolu_child",tool_use_id="toolu_bash",tool_name="Bash",elapsed_time_seconds=30),
+                dict(type="user",session_id=OTHER,parent_tool_use_id="toolu_child",isReplay=True,
+                     message=dict(role="user",content="child private prompt")),
+                dict(type="assistant",session_id=OTHER,parent_tool_use_id="toolu_child",
+                     message=dict(role="assistant",content=[dict(type="text",text="child private report")])),
+                dict(type="rate_limit_event",session_id=SID,rate_limit_info=dict(status="allowed",rateLimitType="seven_day",utilization=.9,resetsAt=2000000000))]
+        self.control(events=events)
+        text=self.invoke("1","--cli","claude")
+        self.assertNotIn("child private",text+(self.base/"posted.txt").read_text())
+        self.assertIn("7d / 10% remaining",text)
+        self.assertEqual(len(self.posts()),1)
 
     def test_cli_stderr_reports_safe_reasons_without_dumping_logs(self):
         for cli in ("codex", "claude"):
@@ -1146,6 +1163,83 @@ class Integration(Fixture):
 
 
 class Contracts(unittest.TestCase):
+    def test_codex_subagent_relationships_and_nested_notifications_keep_parent_identity(self):
+        children=set()
+        third="33333333-3333-4333-8333-333333333333"
+        def started(identifier,parent):
+            return dict(method="thread/started",params=dict(thread=dict(id=identifier,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=parent,depth=1))))))
+        self.assertFalse(ISSUE.codex_parent_notification(started(OTHER,SID),None,children))
+        self.assertEqual(children,set())
+        self.assertFalse(ISSUE.codex_parent_notification(started(OTHER,SID),SID,children))
+        self.assertFalse(ISSUE.codex_parent_notification(started(third,OTHER),SID,children))
+        self.assertEqual(children,{OTHER,third})
+        for method in ("turn/started","item/completed","turn/completed","error"):
+            self.assertFalse(ISSUE.codex_parent_notification(dict(method=method,params=dict(threadId=third)),SID,children))
+        collab=dict(method="item/completed",params=dict(threadId=SID,item=dict(type="collabAgentToolCall",senderThreadId=SID,receiverThreadIds=[OTHER])))
+        self.assertTrue(ISSUE.codex_parent_notification(collab,SID,set()))
+        for identifier in (None,False,{},"unrelated"):
+            with self.subTest(identifier_type=type(identifier).__name__),self.assertRaises(ISSUE.Refused):
+                ISSUE.codex_parent_notification(dict(method="turn/completed",params=dict(threadId=identifier)),SID,children)
+
+    def test_rate_limit_values_are_optional_safe_and_reset_warning_state_by_window(self):
+        item={}
+        with redirect_stdout(io.StringIO()) as output, mock.patch.object(ISSUE.time,"time",return_value=1900000000):
+            ISSUE.display_rate_limits(item,"claude",dict(rateLimitType="five_hour",resetsAt=2000000000),issue="fixture/one#1")
+            ISSUE.display_rate_limits(item,"claude",dict(rateLimitType="five_hour",utilization=.8,resetsAt=2000000000),issue="fixture/one#1")
+            ISSUE.display_rate_limits(item,"claude",dict(rateLimitType="five_hour",utilization=.85),issue="fixture/one#1")
+            ISSUE.display_rate_limits(item,"claude",dict(rateLimitType="five_hour",utilization=.8,resetsAt=2000000100),issue="fixture/one#1")
+            ISSUE.display_rate_limits(item,"claude",dict(rateLimitType="seven_day",utilization=.9,resetsAt=1000000000),issue="fixture/one#1")
+        text=output.getvalue()
+        self.assertEqual(text.count("5h / 20% remaining"),2)
+        self.assertEqual(text.count("remaining unavailable"),1)
+        self.assertNotIn("15% remaining",text)
+        self.assertIn("current availability unconfirmed",text)
+        stamp=ISSUE.datetime.fromtimestamp(2000000000).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        self.assertIn(stamp,text)
+        for unsafe in (dict(limitId=SECRET_VALUES[0],primary=dict(usedPercent=80,resetsAt=2000000000)),
+                       dict(primary=dict(usedPercent=float('nan'),resetsAt=float('inf'))),
+                       dict(primary=dict(usedPercent=True,resetsAt=False)),
+                       dict(primary=dict(usedPercent=1,resetsAt=10**300))):
+            with self.subTest(fields=tuple(unsafe)),redirect_stdout(io.StringIO()) as hidden:
+                ISSUE.display_rate_limits({},"codex",unsafe,issue="fixture/one#1")
+                self.assertEqual(hidden.getvalue(),"")
+        sparse={}
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.display_rate_limits(sparse,"codex",dict(primary=dict(usedPercent=40,windowDurationMins=300,resetsAt=2000000000)),issue="fixture/one#1")
+            ISSUE.display_rate_limits(sparse,"codex",dict(primary=dict(usedPercent=80)),issue="fixture/one#1")
+        self.assertIn("5h / 20% remaining",output.getvalue())
+        self.assertNotIn("primary /",output.getvalue())
+        self.assertNotIn("reset time unavailable",output.getvalue())
+
+    def test_claude_child_terminal_never_supplies_parent_final(self):
+        item={}
+        event=dict(type="result",session_id=SID,parent_tool_use_id="toolu_child",subtype="success",is_error=False,result="child report")
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.handle_event(item,event,SimpleNamespace(cli="claude",resume=None))
+        self.assertEqual(item,{})
+
+    def test_claude_child_progress_never_changes_parent_receipt_or_completion(self):
+        item=dict(session_id=SID,terminal_count=0,response_valid=True)
+        event=dict(type="tool_progress",session_id=OTHER,parent_tool_use_id="toolu_child",
+                   tool_use_id="toolu_bash",tool_name="Bash",elapsed_time_seconds=30)
+        ISSUE.handle_event(item,event,SimpleNamespace(cli="claude",resume=None))
+        self.assertEqual(item,dict(session_id=SID,terminal_count=0,response_valid=True))
+
+    def test_claude_failed_result_labels_subtype_and_error_flag_safely(self):
+        for subtype, is_error in (("success", True), ("error_during_execution", False)):
+            with self.subTest(subtype=subtype), redirect_stdout(io.StringIO()) as output:
+                detail = ISSUE.claude_event(dict(type="result", subtype=subtype, is_error=is_error), issue="fixture/one#1")
+                status = f"subtype={subtype}, is_error={str(is_error).lower()}"
+                self.assertIn(status, detail)
+                self.assertIn(status, output.getvalue())
+                self.assertNotIn("❌ Failed: success", detail)
+                self.assertNotIn("✅ Completed", output.getvalue())
+        for subtype in (SECRET_VALUES[0], "private\u200cvalue"):
+            with self.subTest(unsafe=True), redirect_stdout(io.StringIO()) as output:
+                detail = ISSUE.claude_event(dict(type="result", subtype=subtype, is_error=True), issue="fixture/one#1")
+                self.assertIn(ISSUE.HIDDEN_LINE, detail)
+                self.assertNotIn(subtype, output.getvalue())
+
     def test_claude_result_origin_cannot_supply_initial_input_identity(self):
         pending = {SID: dict(initial=True, ack=True)}
         event = dict(type="result", subtype="success", is_error=False, session_id=SID)
@@ -1669,7 +1763,8 @@ def complete():
   if control.get("null_result_reference"):result["user_message_uuids"]=None
   if control.get("malformed_result_reference"):result["user_message_uuids"]=True
   if control.get("error_result"):
-   result.update(subtype="error_during_execution",is_error=True,errors=["fixture provider error"],user_message_uuids=[])
+   result.update(subtype=control.get("error_result_subtype","error_during_execution"),is_error=True,
+                 errors=["fixture provider error"],user_message_uuids=[])
   if control.get("singular_mismatch"):result["user_message_uuid"]="22222222-2222-4222-8222-222222222222"
   emit(result)
 deadline=None
@@ -1709,6 +1804,20 @@ while True:
    emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=None)))
   if method=="turn/start" and control.get("request_as_completion"):
    emit(dict(id=999,method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed",items=[]))))
+  if method=="turn/start" and control.get("codex_subagents"):
+   child="22222222-2222-4222-8222-222222222222"
+   emit(dict(method="thread/started",params=dict(thread=dict(id=child,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=sid,depth=1)))))))
+   emit(dict(method="turn/started",params=dict(threadId=child,turn=dict(id="child-turn"))))
+   emit(dict(method="item/completed",params=dict(threadId=child,turnId="child-turn",item=dict(type="agentMessage",id="child-answer",phase="final_answer",text="child private report"))))
+   emit(dict(method="turn/completed",params=dict(threadId=child,turn=dict(id="child-turn",status="completed",items=[]))))
+   emit(dict(method="mcpServer/startupStatus/updated",params=dict(threadId=None,name="fixture",status="ready")))
+   emit(dict(method="warning",params=dict(threadId=None,message="fixture app warning")))
+  if method=="turn/start":
+   for extra in control.get("codex_events",[]):emit(extra)
+   if control.get("child_only"):sys.exit(0)
+  if method=="turn/start" and control.get("quota_events"):
+   for percent in (40,80,80,90,100):
+    emit(dict(method="account/rateLimits/updated",params=dict(rateLimits=dict(limitId="codex",primary=dict(usedPercent=percent,windowDurationMins=300,resetsAt=2000000000),secondary=dict(usedPercent=30,windowDurationMins=10080,resetsAt=2000100000)))))
   if method=="turn/start" and any(control.get(k) for k in ("codex_retry","codex_fatal","codex_wrong_turn_retry")):
    emit(dict(method="error",params=dict(threadId=sid,turnId="other-turn" if control.get("codex_wrong_turn_retry") else "turn-one",
                                        willRetry=not control.get("codex_fatal"),
@@ -1723,6 +1832,14 @@ while True:
    emit(dict(type="user",isReplay=True,isSynthetic=control["extra_replay"]=="synthetic",
              uuid="22222222-2222-4222-8222-222222222222",session_id=sid,parent_tool_use_id=None,
              message=dict(role="user",content="private replay fixture\u200c")))
+  if control.get("claude_subagents"):
+   for event in control["claude_subagents"]:
+    emit({**event,"session_id":"22222222-2222-4222-8222-222222222222","parent_tool_use_id":"toolu_fixture_child","uuid":row["uuid"]})
+   if control.get("child_only"):sys.exit(0)
+  if control.get("quota_events"):
+   for utilization in (.4,.8,.8,.9,1):
+    emit(dict(type="rate_limit_event",session_id=sid,rate_limit_info=dict(status="allowed",rateLimitType="five_hour",utilization=utilization,resetsAt=2000000000,
+              unifiedWindows=dict(five_hour=dict(utilization=utilization,resetsAt=2000000000),seven_day=dict(utilization=.3,resetsAt=2000100000)))))
   if control.get("foreign_result"):
    emit(dict(type="result",subtype="success",is_error=False,session_id=sid,num_turns=0,
              origin=dict(kind="task-notification"),result="Foreign task report\nISSUE_REPORT: "+json.dumps({"schema_version":1,"result":"PASS"})))
@@ -1785,6 +1902,61 @@ class Updates(Fixture):
                 self.assertIn("日本語の追加", json.dumps(json.loads(content),ensure_ascii=False))
                 (self.base/"updates.txt").unlink()
                 (self.base/"calls.jsonl").unlink()
+
+    def test_subagent_events_do_not_close_parent_or_replace_its_report(self):
+        child = [dict(type="tool_progress",tool_use_id="toolu_bash",tool_name="Bash",elapsed_time_seconds=30),
+                 dict(type="user",isReplay=True,message=dict(role="user",content="child private prompt")),
+                 dict(type="assistant",message=dict(role="assistant",content=[dict(type="text",text="child private report")])),
+                 dict(type="user",message=dict(role="user",content=[dict(type="tool_result",content="child tool output",is_error=False)]))]
+        final = "親の原文\r\nISSUE_REPORT: " + json.dumps(dict(schema_version=1,result="PARTIAL"))
+        for cli in ("codex","claude"):
+            with self.subTest(cli=cli):
+                self.control(codex_subagents=True,claude_subagents=child,final=final)
+                proc,output = self.start_updates(cli)
+                self.control(body="子の作業中も親へ追加指示")
+                self.invoke("1","--notify")
+                text = self.finish_updates(proc,output)
+                self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+                self.assertNotIn("child private",text)
+                self.assertNotIn("child private",(self.base/"posted.txt").read_text())
+                self.assertIn("Work result: PARTIAL",text)
+                (self.base/"calls.jsonl").unlink()
+
+    def test_quota_events_show_each_threshold_once_and_keep_single_report(self):
+        for cli in ("codex","claude"):
+            with self.subTest(cli=cli):
+                self.control(quota_events=True)
+                proc,output = self.start_updates(cli)
+                text = self.finish_updates(proc,output)
+                for remaining in (60,20,10,0):
+                    self.assertEqual(text.count(f"5h / {remaining}% remaining"),1)
+                self.assertEqual(text.count("7d / 70% remaining"),1)
+                self.assertIn("resets ",text)
+                self.assertNotIn("Usage:",(self.base/"posted.txt").read_text())
+                (self.base/"calls.jsonl").unlink()
+
+    def test_child_only_reports_and_child_receipts_never_complete_parent(self):
+        child = [dict(type="user",isReplay=True,message=dict(role="user",content="child prompt")),
+                 dict(type="assistant",message=dict(role="assistant",content=[dict(type="text",text="child answer")]))]
+        for cli, missing_ack in (("codex",False),("claude",False),("claude",True)):
+            with self.subTest(cli=cli,missing_ack=missing_ack):
+                self.control(codex_subagents=True,claude_subagents=child,child_only=not missing_ack,lost_ack=missing_ack)
+                proc,output = self.start_updates(cli)
+                self.assertEqual(proc.wait(timeout=8),3)
+                self.assertFalse(self.posts())
+
+    def test_codex_unrelated_thread_and_parentless_completion_never_post(self):
+        for event in (dict(method="turn/completed",params=dict(threadId=OTHER,turn=dict(id="child-turn",status="completed",items=[]))),
+                      dict(method="turn/completed",params=dict(threadId=None,turn=dict(id="turn-one",status="completed",items=[])))):
+            with self.subTest(method=event["method"],parentless=event["params"]["threadId"] is None):
+                self.control(codex_events=[event])
+                proc,output = self.start_updates("codex")
+                self.assertEqual(proc.wait(timeout=8),3)
+                output.seek(0)
+                text=output.read().decode()
+                self.assertIn("Codex update session mismatch",text)
+                self.assertIn("method=turn/completed",text)
+                self.assertFalse(self.posts())
 
     def test_updates_complete_without_notifications(self):
         for cli in ("codex", "claude"):
@@ -1898,17 +2070,21 @@ class Updates(Fixture):
         self.assertTrue((self.base/"posted.txt").read_text().endswith(json.dumps(REPORT)))
 
     def test_claude_failed_result_preserves_native_error_before_reference_rejection(self):
-        self.control(error_result=True)
-        proc, output = self.start_updates("claude")
-        self.assertEqual(proc.wait(timeout=8),3)
-        output.seek(0)
-        text = output.read().decode()
-        progress, summary, _ = text.split(ISSUE.SUMMARY_RULE)
-        self.assertIn("fixture provider error", progress)
-        self.assertIn("fixture provider error", summary)
-        self.assertIn("Claude Code reported execution failure", summary)
-        self.assertNotIn("receipt UUID mismatch", summary)
-        self.assertFalse(self.posts())
+        for subtype in ("error_during_execution", "success"):
+            with self.subTest(subtype=subtype):
+                self.control(error_result=True,error_result_subtype=subtype)
+                proc, output = self.start_updates("claude")
+                self.assertEqual(proc.wait(timeout=8),3)
+                output.seek(0)
+                text = output.read().decode()
+                progress, summary, _ = text.split(ISSUE.SUMMARY_RULE)
+                for part in (progress, summary):
+                    self.assertIn("fixture provider error", part)
+                    self.assertIn(f"subtype={subtype}, is_error=true", part)
+                    self.assertNotIn("❌ Failed: success", part)
+                self.assertIn("Claude Code reported execution failure", summary)
+                self.assertNotIn("receipt UUID mismatch", summary)
+                self.assertFalse(self.posts())
 
     def test_missing_claude_mapping_never_posts(self):
         self.control(missing_mapping=True)
