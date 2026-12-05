@@ -288,6 +288,15 @@ class Fixture(unittest.TestCase):
         self.assertFalse(native_body)
 
 class Integration(Fixture):
+    def test_unconfirmed_resume_keeps_requested_id_separate_and_shows_runner_version(self):
+        self.control(cli_fail=True)
+        output=self.invoke("1","--cli","codex","--resume",OTHER,expected=3)
+        self.assertIn("Session: Codex / ID unconfirmed",output)
+        self.assertIn("Requested resume: Codex / "+OTHER+" (actual session unconfirmed)",output)
+        self.assertIn("Runner version: "+ISSUE.VERSION,output)
+        self.assertNotIn("Session: Codex / "+OTHER,output)
+        self.assertFalse(self.posts())
+
     def test_both_clis_all_modes_and_native_resume_without_runner_history(self):
         for cli in ("codex", "claude"):
             for mode in ("review", "implement"):
@@ -1163,23 +1172,48 @@ class Integration(Fixture):
 
 
 class Contracts(unittest.TestCase):
-    def test_codex_subagent_relationships_and_nested_notifications_keep_parent_identity(self):
-        children=set()
+    def test_codex_auxiliary_notifications_never_select_parent_or_child(self):
+        for method in ("warning","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
+            for expected in (None,SID):
+                for observed in (None,SID,OTHER):
+                    with self.subTest(method=method,unbound=expected is None,target=observed):
+                        event=dict(method=method,params=dict(threadId=observed))
+                        self.assertFalse(ISSUE.codex_parent_notification(event,expected))
+            self.assertFalse(ISSUE.codex_parent_notification(dict(method=method,params=dict(threadId={})),SID))
+
+    def test_codex_metadata_notifications_do_not_control_execution_identity(self):
+        for method in ("configWarning","skills/changed","account/updated","account/rateLimits/updated",
+                       "thread/status/changed","thread/tokenUsage/updated","hook/started","hook/completed",
+                       "turn/plan/updated","model/rerouted","thread/realtime/started","future/metadata"):
+            for expected in (None,SID):
+                with self.subTest(method=method,bound=expected is not None):
+                    event=dict(method=method,params=dict(threadId=OTHER,turnId="other-turn"))
+                    self.assertFalse(ISSUE.codex_parent_notification(event,expected,rpc={}))
+
+    def test_codex_session_mismatch_diagnostic_uses_actual_pending_rpc_and_turn(self):
+        event=dict(method="turn/completed",params=dict(threadId=None,turn=dict(id="turn-one",status="completed")))
+        with self.assertRaises(ISSUE.Refused) as caught:
+            ISSUE.codex_parent_notification(event,SID,rpc={1:"thread"},expected_turn="turn-one")
+        self.assertIn("pending_rpc=1",str(caught.exception))
+        self.assertIn("turn_match=True",str(caught.exception))
+        self.assertIn("thread_match=False",str(caught.exception))
+
+    def test_codex_thread_selection_does_not_depend_on_child_relationship_order(self):
         third="33333333-3333-4333-8333-333333333333"
         def started(identifier,parent):
             return dict(method="thread/started",params=dict(thread=dict(id=identifier,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=parent,depth=1))))))
-        self.assertFalse(ISSUE.codex_parent_notification(started(OTHER,SID),None,children))
-        self.assertEqual(children,set())
-        self.assertFalse(ISSUE.codex_parent_notification(started(OTHER,SID),SID,children))
-        self.assertFalse(ISSUE.codex_parent_notification(started(third,OTHER),SID,children))
-        self.assertEqual(children,{OTHER,third})
+        self.assertFalse(ISSUE.codex_parent_notification(started(OTHER,SID),None))
+        self.assertFalse(ISSUE.codex_parent_notification(started(OTHER,SID),SID))
+        self.assertFalse(ISSUE.codex_parent_notification(started(third,OTHER),SID))
         for method in ("turn/started","item/completed","turn/completed","error"):
-            self.assertFalse(ISSUE.codex_parent_notification(dict(method=method,params=dict(threadId=third)),SID,children))
+            self.assertFalse(ISSUE.codex_parent_notification(dict(method=method,params=dict(threadId=third)),SID))
+            self.assertFalse(ISSUE.codex_parent_notification(dict(method=method,params=dict(threadId=OTHER)),None))
+            self.assertTrue(ISSUE.codex_parent_notification(dict(method=method,params=dict(threadId=SID)),SID))
         collab=dict(method="item/completed",params=dict(threadId=SID,item=dict(type="collabAgentToolCall",senderThreadId=SID,receiverThreadIds=[OTHER])))
-        self.assertTrue(ISSUE.codex_parent_notification(collab,SID,set()))
-        for identifier in (None,False,{},"unrelated"):
+        self.assertTrue(ISSUE.codex_parent_notification(collab,SID))
+        for identifier in (None,False,{},""):
             with self.subTest(identifier_type=type(identifier).__name__),self.assertRaises(ISSUE.Refused):
-                ISSUE.codex_parent_notification(dict(method="turn/completed",params=dict(threadId=identifier)),SID,children)
+                ISSUE.codex_parent_notification(dict(method="turn/completed",params=dict(threadId=identifier)),SID)
 
     def test_rate_limit_values_are_optional_safe_and_reset_warning_state_by_window(self):
         item={}
@@ -1796,6 +1830,8 @@ while True:
   if method=="initialize" and control.get("codex_reject"):
    emit(dict(id=row["id"],error=dict(code=-32600,message="fixture RPC denied")))
    continue
+  if control.get("startup_notice") == method:
+   emit(dict(method="mcpServer/startupStatus/updated",params=dict(threadId=sid,name="fixture",status="starting")))
   response_id=True if control.get("boolean_response_id") else 999999 if control.get("wrong_response_id") else row["id"]
   emit(dict(id=response_id,result=None if control.get("bad_result") else result))
   if method=="turn/start" and control.get("bad_params"):
@@ -1806,9 +1842,12 @@ while True:
    emit(dict(id=999,method="turn/completed",params=dict(threadId=sid,turn=dict(id="turn-one",status="completed",items=[]))))
   if method=="turn/start" and control.get("codex_subagents"):
    child="22222222-2222-4222-8222-222222222222"
-   emit(dict(method="thread/started",params=dict(thread=dict(id=child,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=sid,depth=1)))))))
+   if not control.get("late_child_identity"):
+    emit(dict(method="thread/started",params=dict(thread=dict(id=child,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=sid,depth=1)))))))
    emit(dict(method="turn/started",params=dict(threadId=child,turn=dict(id="child-turn"))))
-   emit(dict(method="item/completed",params=dict(threadId=child,turnId="child-turn",item=dict(type="agentMessage",id="child-answer",phase="final_answer",text="child private report"))))
+   if control.get("late_child_identity"):
+    emit(dict(method="thread/started",params=dict(thread=dict(id=child,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=sid,depth=1)))))))
+   emit(dict(method="item/completed",params=dict(threadId=child,turnId="child-turn",item=dict(type="agentMessage",id="answer",phase="final_answer",text="child private report"))))
    emit(dict(method="turn/completed",params=dict(threadId=child,turn=dict(id="child-turn",status="completed",items=[]))))
    emit(dict(method="mcpServer/startupStatus/updated",params=dict(threadId=None,name="fixture",status="ready")))
    emit(dict(method="warning",params=dict(threadId=None,message="fixture app warning")))
@@ -1856,13 +1895,13 @@ sys.stdin.read()
 class Updates(Fixture):
     """通知機能の試験だけを、既存の合成環境で実行する。"""
 
-    def start_updates(self, cli):
+    def start_updates(self, cli, *args):
         (self.base/"active").unlink(missing_ok=True)
         for name in ("codex", "claude"):
             (self.bin / name).write_text(f"#!{sys.executable}\n" + UPDATE_MOCK)
         output = tempfile.TemporaryFile()
         self.addCleanup(output.close)
-        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1", "--cli", cli], cwd=self.root, env=self.env,
+        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1", "--cli", cli, *args], cwd=self.root, env=self.env,
                                 stdout=output, stderr=subprocess.STDOUT)
         def cleanup():
             if proc.poll() is None:
@@ -1922,6 +1961,12 @@ class Updates(Fixture):
                 self.assertIn("Work result: PARTIAL",text)
                 (self.base/"calls.jsonl").unlink()
 
+    def test_codex_child_start_can_precede_relationship_notifications(self):
+        self.control(codex_subagents=True,late_child_identity=True)
+        proc,output=self.start_updates("codex")
+        text=self.finish_updates(proc,output)
+        self.assertNotIn("child private report",text+(self.base/"posted.txt").read_text())
+
     def test_quota_events_show_each_threshold_once_and_keep_single_report(self):
         for cli in ("codex","claude"):
             with self.subTest(cli=cli):
@@ -1945,17 +1990,32 @@ class Updates(Fixture):
                 self.assertEqual(proc.wait(timeout=8),3)
                 self.assertFalse(self.posts())
 
-    def test_codex_unrelated_thread_and_parentless_completion_never_post(self):
-        for event in (dict(method="turn/completed",params=dict(threadId=OTHER,turn=dict(id="child-turn",status="completed",items=[]))),
-                      dict(method="turn/completed",params=dict(threadId=None,turn=dict(id="turn-one",status="completed",items=[])))):
-            with self.subTest(method=event["method"],parentless=event["params"]["threadId"] is None):
+    def test_codex_foreign_completion_cannot_replace_parent_report(self):
+        event=dict(method="turn/completed",params=dict(threadId=OTHER,turn=dict(id="child-turn",status="completed",items=[])))
+        self.control(codex_events=[event])
+        proc,output=self.start_updates("codex")
+        self.finish_updates(proc,output)
+        self.assertTrue((self.base/"posted.txt").read_text().endswith(json.dumps(REPORT)))
+
+    def test_codex_parentless_completion_never_posts(self):
+        event=dict(method="turn/completed",params=dict(threadId=None,turn=dict(id="turn-one",status="completed",items=[])))
+        self.control(codex_events=[event])
+        proc,output=self.start_updates("codex")
+        self.assertEqual(proc.wait(timeout=8),3)
+        output.seek(0)
+        text=output.read().decode()
+        self.assertIn("Invalid Codex notification thread ID",text)
+        self.assertIn("method=turn/completed",text)
+        self.assertFalse(self.posts())
+
+    def test_codex_parent_turn_start_and_started_item_cannot_cross_turns(self):
+        events=(dict(method="turn/started",params=dict(threadId=SID,turn=dict(id="other-turn"))),
+                dict(method="item/started",params=dict(threadId=SID,turnId="other-turn",item=dict(type="commandExecution",command="private"))))
+        for event in events:
+            with self.subTest(method=event["method"]):
                 self.control(codex_events=[event])
-                proc,output = self.start_updates("codex")
+                proc,output=self.start_updates("codex")
                 self.assertEqual(proc.wait(timeout=8),3)
-                output.seek(0)
-                text=output.read().decode()
-                self.assertIn("Codex update session mismatch",text)
-                self.assertIn("method=turn/completed",text)
                 self.assertFalse(self.posts())
 
     def test_updates_complete_without_notifications(self):
@@ -1964,6 +2024,16 @@ class Updates(Fixture):
             proc, output = self.start_updates(cli)
             self.finish_updates(proc, output)
             (self.base/"calls.jsonl").unlink()
+
+    def test_codex_mcp_startup_before_thread_response_keeps_current_run(self):
+        for method in ("initialize","thread/start","thread/resume"):
+            with self.subTest(before_response=method):
+                self.control(startup_notice=method)
+                args=("--resume",SID) if method=="thread/resume" else ()
+                proc,output = self.start_updates("codex",*args)
+                self.finish_updates(proc,output)
+                self.assertEqual(sum(row["args"][-1:]==["repos/fixture/one/issues/comments/300"] for row in self.calls()),1)
+                (self.base/"calls.jsonl").unlink()
 
     def test_codex_retry_notification_keeps_native_turn_running(self):
         self.control(codex_retry=True)

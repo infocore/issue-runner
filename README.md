@@ -169,13 +169,20 @@ CodexのLinux sandboxは共有daemonディレクトリ `/tmp/codex-daemon-<UID>`
 
 ツールを必要とする依頼は、標準CLIの許可範囲で実行可能であることが前提です。ClaudeのdontAskモードでは許可規則に合致しないBashが拒否されます。Runnerが許可を追加することはありません。
 
-検証対象はCodex 0.174.0とClaude Code 2.1.332です。現行ソースの通知・結果分類、複数result、異常系、一回投稿・完全読戻しは合成検証済みです。現行ソースでの実モデル受入は未実施です。導入版や標準CLIの権限条件が変わる場合は、その差に関係する範囲を確認してください。
+通知・結果分類、複数result、異常系、一回投稿・完全読戻しは合成検証済みです。現候補の隔離実モデル確認範囲は次のとおりです。各成功例では、親の正常完了・最終応答原文の一致・合成ghへの一回投稿・完全読戻しを確認しています。
+
+| 標準CLI・モデル | 実機確認済み | 未受入 |
+| --- | --- | --- |
+| Codex 0.174.0・gpt-6.2-sol・low | 親単独の新規起動・明示resume、子Agentの実行・その親の明示resume。親ID確定前やRPC待ちのない時点のthreadId付きMCP通知も処理 | この表に記載した確認範囲ではなし |
+| Claude Code 2.1.332・haiku・low | 親単独の新規起動・明示resume、子Agentの実行・その親の明示resume、追加通知のCLI受領と報告への反映 | この表に記載した確認範囲ではなし |
+
+再開には、標準CLIが会話を保存でき、再開時にその保存先を参照できる環境が必要です。会話保存先が書込み不可の環境では、新規実行が成功しても保存・再開の成立を保証しません。実GitHubへの試験投稿は行っていません。導入版や標準CLIの権限条件が変わる場合は、その差に関係する範囲を確認してください。
 
 ### 5.2 サブエージェントを使う作業
 
 対象プロジェクトの指示や標準CLIの設定に従い、親CLIがサブエージェントを利用できます。Runnerに専用の起動指定は不要です。子の起動・権限・会話・作業管理は標準CLIが担当します。追加指示は当回の親CLIへ配送し、最終報告も親の応答だけを使います。
 
-Codexの通知対応経路では、親IDを起動・再開のRPC応答で確定します。`thread/started`の`source.subAgent.thread_spawn.parent_thread_id`、または親・確認済みの子による`collabAgentToolCall`の送信先IDで子の所属を確認し、子や孫の通知を親の受領・完了・最終応答には使いません。親子関係が不明な別スレッドの通知や、親のターン照合が成立しない応答は未投稿で停止します。`threadId=null`が仕様上許されるMCPの状態通知・警告は、親のセッション不一致とは扱いません。
+Codexの通知対応経路では、親IDを起動・再開のRPC応答で確定し、RPCの応答は要求IDで照合します。`turn/started`・`turn/completed`・`item/started`・`item/completed`・`error`は、必須のthreadIdが当回の親IDと一致する場合だけ処理し、親の当回turnとの一致も確認します。別threadの通知は、子・孫の開始情報や親子情報が届く順序によらず、親の受領・完了・最終応答に使わず読み飛ばします。Runnerは子ID集合や子の実行状態を管理しません。`thread/started`、MCP・設定・アカウント・状態・進捗などの通知は、親ID確定の前後やRPC待ち件数にかかわらず補助情報として分離します。補助情報から親IDを推測することもありません。threadId欠落・不正形式、親のturn不一致、不正なRPC応答IDは拒否し、親の正常完了や最終応答を確認できない場合も未投稿で停止します。
 
 Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージとtool_progressを子の途中経過として扱います。子の入力・replay・回答・進捗通知は親の受領や完了には使いません。子のツール要求・結果・エラーは共通の安全検査を通して表示します。子の本文を転送する設定はRunnerから追加せず、届いた子の通常テキストは報告候補や進捗本文に採用しません。親のセッション・resultの入力参照は別に照合します。子の回答しか得られなかった場合も、親の報告を推測で補いません。
 
@@ -218,7 +225,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.1.45の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.1.46の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -297,6 +304,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
+🔗 ℹ️ [owner/repo#123] Runner version: 0.1.46
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -311,6 +319,10 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 不可視文字が混入したときは、`Reason`で保存済み回答のどこを調べるかが分かります。たとえば`U+200C, category Cf, count 1, first in report text at line 33, character 424 (1-based code points)`は、投稿用ヘッダを除いた最終回答の位置です。行・行内位置は1始まりで、LFで次の行に進みます。タブ、結合文字、絵文字も各コードポイントで数えるため、端末の表示幅やUTF-8バイト数とは異なります。
 
 原文に禁止文字があれば、その件数と最初の位置を示します。原文が通ってもJSONエスケープの復号で禁止文字が現れれば、復号文字列全体での検出件数と、最初に検出した文字列内の位置を示します。構造化報告の文字列は、キーを含めた出現順の番号で識別します。該当行やキー名、拒否本文は表示しません。UTF-8として解釈できないバイト列にはUnicode位置を付けません。
+
+停止時は`Runner version`で実行した版を確認します。正本と導入実体は別なので、`command -v issue`・`issue --version`・`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"`も照合してください。セッション未確定のresumeでは`Requested resume`に要求先を表示しますが、当回の実セッションを確認できたという意味ではありません。
+
+過去の判定不能・投稿結果不明の実行は、そのまま再実行・再送しません。標準CLIの保存済み会話で対象Issueの指示、実行時刻、当回turnの開始・正常完了または中断、最終応答原文を照合します。resumeした会話の過去turnと当回を区別し、実行済みの変更や副作用も確認してください。セッションID不明や当回turn未確定なら、最新の会話を推測で選びません。元の端末の終了表示、標準CLIでの会話確認、同じ作業ルートでの実行残留確認を先に行います。保存済み会話の確認だけを目的に作業指示を送る必要はありません。投稿結果不明なら対象Issueの既存コメントも確認し、読戻しを含む送信結果が分かるまで再送しません。
 
 `CLI execution`が終了コード0、`Work result`がPARTIALでも、`Report validation`が安全検査で拒否ならGitHub報告は未送信です。原本は当回の作業ディレクトリで標準CLIの保存済み会話を開いて確認してください。対象を確定できた場合は`Original`に `codex resume <UUID>` または `claude --resume <UUID>` が出ます。会話を読むだけなら追加指示の入力や `issue` の再実行は不要です。
 

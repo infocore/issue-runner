@@ -66,7 +66,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.45"
+VERSION = "0.1.46"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1476,40 +1476,21 @@ def codex_error_diagnostic(item, label, error, *, issue, icon="❌"):
     item.setdefault("event_diagnostics", deque(maxlen=4)).append(detail)
 
 
-def codex_parent_notification(event, expected_thread, children):
-    """標準CLIの親子情報で通知を分類し、親だけを受領・報告の照合へ渡す。"""
+def codex_parent_notification(event, expected_thread, *, rpc=None, expected_turn=None):
+    """RPCで確定した当回threadだけを、受領・報告の照合へ渡す。"""
     method, params = event.get("method"), event["params"]
-    if method == "thread/started":
-        thread = params.get("thread")
-        if not isinstance(thread, dict):
-            raise Refused("Invalid Codex thread notification")
-        identifier = session_id(thread.get("id"))
-        source = thread.get("source")
-        agent = source.get("subAgent") if isinstance(source, dict) else None
-        spawn = agent.get("thread_spawn") if isinstance(agent, dict) else None
-        parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
-        if expected_thread is not None and isinstance(parent, str) and parent in {expected_thread, *children} and identifier != expected_thread:
-            children.add(identifier)
-            return False
-        # 親IDはthread/start・resumeの応答で確定し、通知からは選ばない。
-        if expected_thread is None or identifier == expected_thread or identifier in children:
-            return False
-    else:
-        identifier = params.get("threadId")
-        if isinstance(identifier, str) and (identifier in children or expected_thread is not None and identifier == expected_thread):
-            row = params.get("item")
-            if (method in ("item/started", "item/completed") and isinstance(row, dict)
-                    and row.get("type") == "collabAgentToolCall"):
-                if row.get("senderThreadId") != identifier or not isinstance(row.get("receiverThreadIds"), list):
-                    raise Refused("Invalid Codex subagent relationship")
-                children.update(session_id(value) for value in row["receiverThreadIds"] if value != expected_thread)
-            return identifier == expected_thread
-        scoped = ("warning", "mcpServer/oauthLogin/completed", "mcpServer/startupStatus/updated")
-        if identifier is None and (method in scoped or "threadId" not in params
-                                   and method not in ("turn/started", "turn/completed", "item/started", "item/completed", "error")):
-            return False
-    raise Refused("Codex update session mismatch ("
-                  + codex_protocol_detail(event, {}, expected_thread, None) + ")")
+    if not isinstance(method, str):
+        raise Refused("Invalid Codex notification method")
+    # 応答の所属・受領・完了に使わない通知は、識別子の有無で実行を停止しない。
+    consumed = ("turn/started", "turn/completed", "item/started", "item/completed", "error")
+    if method not in consumed:
+        return False
+    identifier = params.get("threadId")
+    if not isinstance(identifier, str) or not identifier:
+        raise Refused("Invalid Codex notification thread ID ("
+                      + codex_protocol_detail(event, rpc if rpc is not None else {}, expected_thread, expected_turn) + ")")
+    # 別threadの通知は、子の登録・完了の順序にかかわらず当回の証拠に使わない。
+    return expected_thread is not None and identifier == expected_thread
 
 
 def execute_updates(options, item, target, executable, source):
@@ -1536,7 +1517,6 @@ def execute_updates(options, item, target, executable, source):
     early_sid = None
     turn_id = None
     candidates = []
-    child_threads = set()
     pending_message = None
     final = None
     closing = False
@@ -1757,20 +1737,24 @@ def execute_updates(options, item, target, executable, source):
                         if not isinstance(params, dict):
                             raise Refused("Invalid Codex notification params ("
                                           + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
-                        if method in ("item/started", "item/completed") and not isinstance(params.get("item"), dict):
-                            raise Refused("Invalid Codex item notification ("
-                                          + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                         if method == "account/rateLimits/updated":
                             display_rate_limits(item, options.cli, params.get("rateLimits"), issue=issue)
-                        if not codex_parent_notification(event, sid, child_threads):
+                        if not codex_parent_notification(event, sid, rpc=rpc, expected_turn=turn_id):
                             if method == "warning" and params.get("threadId") is None:
                                 codex_error_diagnostic(item, "Codex warning", params.get("message"), issue=issue, icon="⚠️")
                             continue
-                        if method == "turn/started" and turn_id is None:
-                            turn_id = params["turn"]["id"]
+                        if method in ("item/started", "item/completed") and not isinstance(params.get("item"), dict):
+                            raise Refused("Invalid Codex item notification ("
+                                          + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                         if method == "turn/started":
+                            turn = params.get("turn")
+                            observed = turn.get("id") if isinstance(turn, dict) else None
+                            if not isinstance(observed, str) or not observed or turn_id not in (None, observed):
+                                raise Refused("Codex start turn mismatch ("
+                                              + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
+                            turn_id = observed
                             emit("Started: Codex turn", icon="🚀", issue=issue)
-                        if method == "item/completed":
+                        if method in ("item/started", "item/completed"):
                             if params.get("turnId") != turn_id:
                                 raise Refused("Codex update turn mismatch")
                         if method == "item/started" and params.get("item", {}).get("type") == "commandExecution":
@@ -2039,11 +2023,14 @@ def terminal_finish(options, item, outcome):
     runner_line("GitHub report: " + posted,
                 {"SUCCESS": "✅", "NOT_POSTED": "ℹ️", "REJECTED": "❌", UNKNOWN: "⚠️"}[posting], issue=issue)
     if outcome != 0:
+        runner_line("Runner version: " + VERSION, issue=issue)
         report_stopped = stage in ("Publication safety check", "Final response read", "Current response validation") or item.get("report_error")
         if launched and (item["execution_result"] != "PASS" or report_stopped):
             runner_line(f"CLI execution: {cli} / {cli_status(item)}", issue=issue)
         if item.get("termination_requested"):
             runner_line("CLI cleanup: Runner requested child termination after stopping this run", "⚠️", issue=issue)
+        if launched and not item.get("session_id") and options and options.resume:
+            runner_line(f"Requested resume: {cli} / {options.resume} (actual session unconfirmed)", issue=issue)
         if report_stopped:
             check = ("rejected by safety check" if stage == "Publication safety check" else
                      "invalid work result" if item.get("report_error") else "incomplete")
