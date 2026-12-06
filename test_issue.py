@@ -1274,6 +1274,33 @@ class Contracts(unittest.TestCase):
                 self.assertIn(ISSUE.HIDDEN_LINE, detail)
                 self.assertNotIn(subtype, output.getvalue())
 
+    def test_claude_important_notices_use_safe_diagnostics(self):
+        notices=[
+            (dict(type="system",subtype="informational",level="warning",content="fixture warning"),"fixture warning"),
+            (dict(type="system",subtype="session_writes_lost",error_code="ENOSPC",lost=["transcript"]),"ENOSPC"),
+            (dict(type="system",subtype="worker_shutting_down",reason="host_exit"),"host_exit"),
+            (dict(type="system",subtype="permission_denied",tool_name="Bash",message="fixture denied",decision_reason="fixture rule"),"fixture denied")]
+        for event,marker in notices:
+            with self.subTest(subtype=event["subtype"]),redirect_stdout(io.StringIO()) as output:
+                detail=ISSUE.claude_event(event,issue="fixture/one#1")
+                self.assertIn(marker,output.getvalue())
+                self.assertIn(marker,detail)
+                self.assertNotIn("Finished: Runner",output.getvalue())
+        for private in (SECRET_VALUES[0],"private\u200c"):
+            for event in (dict(type="system",subtype="informational",level="warning",content=private),
+                          dict(type="system",subtype="permission_denied",tool_name="Bash",message=private)):
+                with self.subTest(subtype=event["subtype"],unsafe=True),redirect_stdout(io.StringIO()) as output:
+                    detail=ISSUE.claude_event(event,issue="fixture/one#1")
+                    self.assertIn(ISSUE.HIDDEN_LINE,detail)
+                    self.assertNotIn(private,output.getvalue())
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.claude_event(dict(type="system",subtype="permission_denied",message="password=\"part",decision_reason="remainder\""),issue="fixture/one#1")
+        self.assertIn(ISSUE.HIDDEN_LINE,output.getvalue())
+        self.assertNotIn("remainder",output.getvalue())
+        with redirect_stdout(io.StringIO()) as output:
+            ISSUE.claude_event(dict(type="system",subtype="informational",level="info",content="quiet progress"),issue="fixture/one#1")
+        self.assertEqual(output.getvalue(),"")
+
     def test_claude_result_origin_cannot_supply_initial_input_identity(self):
         pending = {SID: dict(initial=True, ack=True)}
         event = dict(type="result", subtype="success", is_error=False, session_id=SID)
@@ -1325,6 +1352,43 @@ class Contracts(unittest.TestCase):
                 ISSUE.claude_replay_receipt({**synthetic, **replacement}, pending, SID)
         with self.assertRaises(ISSUE.Refused):
             ISSUE.claude_replay_receipt(synthetic, pending, None)
+
+    def test_claude_native_replay_origin_never_supplies_runner_receipt(self):
+        for kind in ISSUE.CLAUDE_NON_HUMAN_ORIGINS:
+            for ack in (False, True):
+                for identifier in (SID, OTHER):
+                    for flags in ({}, dict(isSynthetic=False), dict(isSynthetic=True)):
+                        with self.subTest(kind=kind,ack=ack,own=identifier==SID,flags=flags):
+                            pending={SID:dict(initial=True,ack=ack)}
+                            event=dict(type="user",isReplay=True,uuid=identifier,session_id=SID,
+                                       parent_tool_use_id=None,origin=dict(kind=kind),
+                                       message=dict(role="user",content=SECRET_VALUES[0]+"\u200c"),**flags)
+                            with redirect_stdout(io.StringIO()) as output:
+                                try:
+                                    receipt=ISSUE.claude_replay_receipt(event,pending,SID)
+                                except ISSUE.Refused:
+                                    self.fail("Native replay was rejected as a Runner receipt")
+                            self.assertIsNone(receipt)
+                            self.assertEqual(pending,{SID:dict(initial=True,ack=ack)})
+                            self.assertEqual(output.getvalue(),"")
+
+    def test_claude_native_replay_requires_valid_same_session_metadata(self):
+        pending={SID:dict(initial=True,ack=False)}
+        event=dict(type="user",isReplay=True,uuid=OTHER,session_id=SID,parent_tool_use_id=None,
+                   origin=dict(kind="task-notification"),message=dict(role="user",content="private\u200c"))
+        self.assertIsNone(ISSUE.claude_replay_receipt({**event,"message":dict(role="user",content=[])},pending,SID))
+        for fields in (dict(type="assistant"),dict(isReplay=False),dict(isReplay="true"),
+                       dict(isSynthetic=None),dict(isSynthetic="true"),dict(session_id=OTHER),
+                       dict(parent_tool_use_id="toolu_child"),dict(message={}),
+                       dict(message=dict(role="assistant",content="private")),
+                       dict(message=dict(role="user",content=None)),dict(uuid=None),dict(uuid="invalid"),
+                       dict(origin=dict(kind="human")),dict(origin=dict(kind="plugin")),
+                       dict(origin=dict(kind="unknown")),dict(origin=dict(kind=[])),dict(origin=None)):
+            with self.subTest(fields=tuple(fields)),self.assertRaises(ISSUE.Refused):
+                ISSUE.claude_replay_receipt({**event,**fields},pending,SID)
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.claude_replay_receipt(event,pending,None)
+        self.assertEqual(pending,{SID:dict(initial=True,ack=False)})
 
     def test_claude_protocol_diagnostic_never_quotes_payload_or_invalid_metadata(self):
         pending = {SID: dict(ack=True), OTHER: dict(ack=False)}
@@ -1863,14 +1927,23 @@ while True:
                                        error=dict(message="fixture reconnecting",additionalDetails="native retry"))))
  else:
   if not users:emit(dict(type="command_lifecycle",session_id=sid))
+  if not users:
+   for extra in control.get("claude_before_init",[]):emit(extra)
   init_sid="22222222-2222-4222-8222-222222222222" if users and control.get("wrong_init") else sid
   emit(dict(type="system",subtype="init",session_id=init_sid))
   users.append(row["uuid"])
   if not control.get("lost_ack"):emit(dict(type="user",isReplay=True,uuid=row["uuid"],session_id=sid))
   if control.get("extra_replay"):
-   emit(dict(type="user",isReplay=True,isSynthetic=control["extra_replay"]=="synthetic",
+   extra=dict(type="user",isReplay=True,isSynthetic=control["extra_replay"]=="synthetic",
              uuid="22222222-2222-4222-8222-222222222222",session_id=sid,parent_tool_use_id=None,
-             message=dict(role="user",content="private replay fixture\u200c")))
+             message=dict(role="user",content="private replay fixture\u200c"))
+   if control["extra_replay"]=="native":
+    extra.pop("isSynthetic")
+    extra["origin"]=dict(kind="task-notification")
+   emit(extra)
+   if control.get("replay_only"):sys.exit(0)
+  for extra in control.get("claude_events",[]):emit(extra)
+  if control.get("only_notices"):sys.exit(0)
   if control.get("claude_subagents"):
    for event in control["claude_subagents"]:
     emit({**event,"session_id":"22222222-2222-4222-8222-222222222222","parent_tool_use_id":"toolu_fixture_child","uuid":row["uuid"]})
@@ -1887,6 +1960,7 @@ while True:
    with (root/"updates.txt").open("a") as f:print(json.dumps(row),file=f)
   deadline=time.monotonic()+1.8
  (root/"active").write_text("ready")
+for extra in control.get("after_final",[]):emit(extra)
 # 終端後はstdinのEOFを待つ。追加のモデル要求はない。
 sys.stdin.read()
 """
@@ -1924,6 +1998,80 @@ class Updates(Fixture):
         self.assertNotIn("（追加通知受付）", text)
         self.assertEqual(len(self.posts()), 1)
         return text
+
+    def test_codex_late_conflicting_final_is_refused_at_eof(self):
+        for identifier in ("answer","other-answer"):
+            with self.subTest(identifier=identifier):
+                late=dict(method="item/completed",params=dict(threadId=SID,turnId="turn-one",
+                          item=dict(type="agentMessage",id=identifier,phase="final_answer",text="late conflicting final")))
+                self.control(after_final=[late])
+                proc,output=self.start_updates("codex")
+                self.assertEqual(proc.wait(timeout=8),3)
+                self.assertFalse(self.posts())
+
+    def test_codex_late_duplicates_and_auxiliary_notices_keep_original(self):
+        final="最終応答原文\r\nISSUE_REPORT: "+json.dumps(dict(schema_version=1,result="PARTIAL"))
+        rows=[dict(method="item/completed",params=dict(threadId=SID,turnId="turn-one",item=dict(type="agentMessage",id="answer",phase="final_answer",text=final))),
+              dict(method="item/completed",params=dict(threadId=SID,turnId="turn-one",item=dict(type="agentMessage",id="async",delivery="async",phase="final_answer",text="private async report"))),
+              dict(method="item/completed",params=dict(threadId=OTHER,turnId="other-turn",item=dict(type="agentMessage",id="answer",phase="final_answer",text="private child report"))),
+              dict(method="mcpServer/startupStatus/updated",params=dict(threadId=SID,name="fixture",status="ready"))]
+        self.control(final=final,after_final=rows)
+        proc,output=self.start_updates("codex")
+        text=self.finish_updates(proc,output)
+        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+        self.assertNotIn("private async report",text)
+        self.assertNotIn("private child report",text)
+
+    def test_codex_scoped_warnings_and_tool_failures_keep_outcome_separate(self):
+        rows=[dict(method="warning",params=dict(threadId=SID,message="fixture scoped warning")),
+              dict(method="warning",params=dict(threadId=OTHER,message="private foreign warning")),
+              dict(method="configWarning",params=dict(summary="fixture configuration warning",details="fixture configuration details")),
+              dict(method="mcpServer/startupStatus/updated",params=dict(threadId=SID,name="fixture",status="failed",error="fixture MCP startup failure")),
+              dict(method="item/completed",params=dict(threadId=SID,turnId="turn-one",item=dict(type="mcpToolCall",id="mcp",status="failed",error=dict(message="fixture MCP tool failure"))))]
+        self.control(codex_events=rows)
+        proc,output=self.start_updates("codex")
+        text=self.finish_updates(proc,output)
+        for marker in ("fixture scoped warning","fixture configuration warning","fixture configuration details","fixture MCP startup failure","fixture MCP tool failure"):
+            self.assertIn(marker,text)
+        self.assertNotIn("private foreign warning",text)
+        self.assertIn("Work result: PASS",text)
+        self.assertNotIn("fixture MCP tool failure",(self.base/"posted.txt").read_text())
+
+    def test_claude_important_notices_never_complete_parent_or_change_report(self):
+        rows=[dict(type="system",subtype="informational",level="warning",content="fixture warning",session_id=SID),
+              dict(type="system",subtype="session_writes_lost",error_code="ENOSPC",lost=["transcript"],session_id=SID),
+              dict(type="system",subtype="worker_shutting_down",reason="host_exit",session_id=SID),
+              dict(type="system",subtype="permission_denied",tool_name="Bash",message="fixture denied",session_id=SID)]
+        final="当回の原文\r\nISSUE_REPORT: "+json.dumps(dict(schema_version=1,result="PARTIAL"))
+        self.control(final=final,claude_before_init=rows,claude_events=rows,after_final=rows)
+        proc,output=self.start_updates("claude")
+        text=self.finish_updates(proc,output)
+        for marker in ("fixture warning","ENOSPC","host_exit","fixture denied"):
+            self.assertIn(marker,text)
+        self.assertIn("Work result: PARTIAL",text)
+        self.assertNotIn("CLI received the update",text)
+        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+        self.assertNotIn("fixture warning",(self.base/"posted.txt").read_text())
+
+    def test_claude_notices_cannot_replace_receipt_or_final(self):
+        notice=dict(type="system",subtype="informational",level="warning",content="fixture warning",session_id=SID)
+        for setting in ("lost_ack","only_notices"):
+            with self.subTest(setting=setting):
+                self.control(claude_events=[notice],**{setting:True})
+                proc,output=self.start_updates("claude")
+                self.assertEqual(proc.wait(timeout=8),3)
+                self.assertFalse(self.posts())
+
+    def test_claude_foreign_failed_result_is_labeled_as_internal(self):
+        failed=dict(type="result",session_id=SID,uuid=OTHER,origin=dict(kind="task-notification"),
+                    subtype="error_during_execution",is_error=True,errors=["fixture internal failure"],user_message_uuids=[])
+        self.control(claude_events=[failed])
+        proc,output=self.start_updates("claude")
+        text=self.finish_updates(proc,output)
+        self.assertIn("Finished: Claude Code internal turn | ❌ Failed",text)
+        self.assertNotIn("Finished: Claude Code turn | ❌ Failed",text)
+        self.assertIn("fixture internal failure",text)
+        self.assertIn("Work result: PASS",text)
 
     def test_update_both_clis_and_duplicate(self):
         for cli in ("codex", "claude"):
@@ -2101,6 +2249,36 @@ class Updates(Fixture):
         self.assertIn("Work result: PARTIAL", text)
         self.assertNotIn("private replay fixture", text)
         self.assertNotIn("CLI received the update", text)
+
+    def test_claude_native_replay_preserves_parent_report_and_update_receipt(self):
+        final="内部通知後の原文\r\nISSUE_REPORT: "+json.dumps(dict(schema_version=1,result="PARTIAL"))
+        self.control(extra_replay="native",foreign_result=True,final=final)
+        proc,output=self.start_updates("claude")
+        self.control(body="内部通知後も親へ追加指示")
+        self.invoke("1","--notify")
+        text=self.finish_updates(proc,output)
+        posted=(self.base/"posted.txt").read_bytes()
+        self.assertTrue(posted.endswith(final.encode()))
+        self.assertIn("Work result: PARTIAL",text)
+        self.assertEqual(text.count("CLI received the update (work completion unconfirmed)"),1)
+        self.assertEqual(sum(row["args"][-1:]==["repos/fixture/one/issues/comments/300"] for row in self.calls()),1)
+        for private in ("private replay fixture","Foreign task report","\u200c"):
+            self.assertNotIn(private,text+posted.decode())
+
+    def test_claude_native_replay_cannot_replace_receipt_final_or_result_input(self):
+        for setting in ("lost_ack","synthetic_result","replay_only"):
+            with self.subTest(setting=setting):
+                self.control(extra_replay="native",**{setting:True})
+                proc,output=self.start_updates("claude")
+                self.assertEqual(proc.wait(timeout=8),3)
+                output.seek(0)
+                text=output.read().decode()
+                self.assertIn("Cannot correlate updates and final response" if setting=="replay_only"
+                              else "completion response and receipt UUID mismatch",text)
+                self.assertNotIn("Unknown Claude Code receipt UUID",text)
+                self.assertNotIn("private replay fixture",text)
+                self.assertNotIn("CLI received the update",text)
+                self.assertFalse(self.posts())
 
     def test_claude_unknown_replay_shows_safe_diagnostic_and_cleanup_cause(self):
         self.control(extra_replay="ordinary")

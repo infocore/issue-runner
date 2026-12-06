@@ -161,7 +161,7 @@ Codexの `--color` を指定する場合は `--no-accept-updates` を併用し�
 
 この機能はLinuxのAbstract UNIX Domain SocketとSO_PEERCREDを使います。両側でOS利用者を確認し、接続ごとの実行UUIDも照合します。子CLIには受付ソケットを継承させず、プロセス終了時にOSが回収します。Ctrl-C・SIGHUPは当回の子を停止します。強制終了やSSH切断時は標準CLIの保存済み会話から回収し、受領未確認の指示を推測で再送しないでください。
 
-CodexはApp Server stdio、Claudeはstream-json入力で追加指示を受け取ります。Codexは当回turnのitem/completedとturn/completedの項目をID・本文・phase・deliveryで照合します。deliveryがasyncの通知は最終報告から除外し、通常配送の一意のfinal_answerを採用します。phaseがない場合は通常配送の候補が一つのときだけ扱い、既知のcommentaryやpartial_answerは最終報告にしません。同じIDの一致する記録は一項目として扱い、同じIDの不一致や異なる通常最終項目は拒否します。本文の類似性や長さ・出現順では選びません。Claudeはメッセージごとのinit再通知を同じセッションIDと照合して継続し、異なるIDは拒否します。replay UUIDとresultの入力UUID対応を要求します。初回だけで追加がない場合は一意の初回入力とresultを照合します。全受理入力の完了を確定し、入力EOF・子終了を回収してから最終原文を検査・一回投稿・完全読戻しへ渡します。
+CodexはApp Server stdio、Claudeはstream-json入力で追加指示を受け取ります。Codexは当回turnのitem/completedとturn/completedの項目をID・本文・phase・deliveryで照合します。deliveryがasyncの通知は最終報告から除外し、通常配送の一意のfinal_answerを採用します。phaseがない場合は通常配送の候補が一つのときだけ扱い、既知のcommentaryやpartial_answerは最終報告にしません。同じIDの一致する記録は一項目として扱い、同じIDの不一致や異なる通常最終項目は拒否します。完了イベント後に届いた候補もEOF時に再照合し、矛盾があれば投稿しません。本文の類似性や長さ・出現順では選びません。Claudeはメッセージごとのinit再通知を同じセッションIDと照合して継続し、異なるIDは拒否します。replay UUIDとresultの入力UUID対応を要求します。初回だけで追加がない場合は一意の初回入力とresultを照合します。全受理入力の完了を確定し、入力EOF・子終了を回収してから最終原文を検査・一回投稿・完全読戻しへ渡します。
 
 通知対応には、選択した標準CLIがその端末から認証済みで実行できる環境が必要です。Claudeの `claude auth status` のログイン済み表示は、サービス側が現在の認証を受理する保証にはなりません。標準のtext入力でもHTTP 401になる場合は、利用者の通常端末で認証状態を確認してください。
 
@@ -169,12 +169,12 @@ CodexのLinux sandboxは共有daemonディレクトリ `/tmp/codex-daemon-<UID>`
 
 ツールを必要とする依頼は、標準CLIの許可範囲で実行可能であることが前提です。ClaudeのdontAskモードでは許可規則に合致しないBashが拒否されます。Runnerが許可を追加することはありません。
 
-通知・結果分類、複数result、異常系、一回投稿・完全読戻しは合成検証済みです。現候補の隔離実モデル確認範囲は次のとおりです。各成功例では、親の正常完了・最終応答原文の一致・合成ghへの一回投稿・完全読戻しを確認しています。
+通知・結果分類、複数result、異常系、一回投稿・完全読戻しは合成検証済みです。隔離実モデルで確認した標準CLI経路は次のとおりです。各成功例では、親の正常完了・最終応答原文の一致・合成ghへの一回投稿・完全読戻しを確認しています。Claudeのtask-notification由来replayは、isSyntheticがtrueでない場合もoriginで分離して継続できることを実機で確認しています。
 
-| 標準CLI・モデル | 実機確認済み | 未受入 |
+| 標準CLI・モデル | 実機確認済み | 合成試験で確認した境界 |
 | --- | --- | --- |
-| Codex 0.174.0・gpt-6.2-sol・low | 親単独の新規起動・明示resume、子Agentの実行・その親の明示resume。親ID確定前やRPC待ちのない時点のthreadId付きMCP通知も処理 | この表に記載した確認範囲ではなし |
-| Claude Code 2.1.332・haiku・low | 親単独の新規起動・明示resume、子Agentの実行・その親の明示resume、追加通知のCLI受領と報告への反映 | この表に記載した確認範囲ではなし |
+| Codex 0.174.0・gpt-6.2-sol・low | 新規起動・明示resume、長いツール実行中の追加通知と反映、子Agentの実行・その親の明示resume。親ID確定前やRPC待ちのない時点のthreadId付きMCP通知も処理 | 完了後の矛盾した最終応答の拒否、補助通知・別threadの分離、警告・ツール失敗の安全な表示 |
+| Claude Code 2.1.337・haiku・low | 新規起動・明示resume、バックグラウンド子Agentの完了、ツール実行中の追加通知と反映、task-notification由来replayを受けた後の報告・再開 | その他のorigin種別、保存失敗・権限拒否等の診断、未知UUID・不正な応答参照の拒否 |
 
 再開には、標準CLIが会話を保存でき、再開時にその保存先を参照できる環境が必要です。会話保存先が書込み不可の環境では、新規実行が成功しても保存・再開の成立を保証しません。実GitHubへの試験投稿は行っていません。導入版や標準CLIの権限条件が変わる場合は、その差に関係する範囲を確認してください。
 
@@ -225,7 +225,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.1.46の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.1.47の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -304,7 +304,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.1.46
+🔗 ℹ️ [owner/repo#123] Runner version: 0.1.47
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -338,15 +338,23 @@ ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の�
 | Codexのコマンド・ツール・ファイル変更の失敗 | コマンドの終了コードと出力、ツールが返したエラー、ファイル変更の対象と失敗理由 |
 | Claude CodeのAPI・ツールのエラー | エラーの分類と説明、失敗したツールのテキスト。API再試行では理由と取得できたHTTP状態、利用制限の警告・拒否では状態と制限種別 |
 | Claude Codeの実行失敗 | 最終イベントのエラー一覧・起動失敗理由・終了種別。最終回答が届かなかった場合も、取得できた理由を端末で確認できます |
+| Codexの警告・MCP起動失敗（通知対応経路） | 全体または当回の親threadに属する警告、設定警告、MCP起動失敗。MCP等のツール失敗理由も表示 |
+| Claude Codeの重要な状態通知 | informationalの警告・継続停止案内、保存失敗、権限拒否、worker終了通知 |
 | 標準エラー出力（両CLI） | `error:`、`warning:`、`warn:`、`fatal:`、`caused by:` の診断行、日時付きの `ERROR`・`WARN`、JSONのエラーメッセージ。CLI異常時は単独の説明行も対象です |
 
 CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
 
 Claudeの失敗resultでは、エラー理由に加えて `subtype=success, is_error=true` のようにイベントの種別とエラーフラグを表示します。`success` はsubtypeの値であり、`is_error=true` ならCLIの失敗として扱います。作業結果のPASSを意味しません。利用上限などの原因はAPIエラーや利用制限の診断で確認してください。
 
+別由来のClaude失敗resultは `Finished: Claude Code internal turn | ❌ Failed` と表示し、当回入力に対応する失敗と区別します。警告・ツール失敗・内部turn失敗の表示だけでは、作業判定・Runner終了値・投稿可否を変更しません。CLIの当回完了と報告検査は独立して確認します。
+
+`Claude Code session storage warning` は標準CLIの設定や保存会話が不完全な可能性を示します。保存済み原本が必ず残っているとは判断しないでください。`Claude Code worker shutdown notice` は再開時に過去の通知が含まれる可能性があり、現在のプロセス終了を意味するとは限りません。Runnerはその通知だけで停止せず、当回の終端とプロセス終了を別に確認します。
+
 診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。Codexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は報告本文として扱います。
 
-Claudeの追加通知対応経路では、`isReplay` だけをRunner入力の受領証拠とは扱いません。Runnerが送った入力UUIDと一致する場合だけ受領を更新します。未知UUIDでも、同じセッション・親ツールなし・userメッセージの形式が成立し、CLIが `isSynthetic: true` と明示した合成replayは、入力の受領として数えず処理を続けます。これによりCLI内部の合成通知を誤って受領照合エラーにしません。合成通知を受けても未確認入力を受領済みにはせず、最終resultに未知の入力UUIDが含まれた場合も拒否します。初回応答で参照項目自体がなく、originが未指定またはhumanの場合だけ、一意な受領済み初回入力との対応を使います。参照項目が明示されている場合は、その参照を初回入力へ置き換えません。複数入力の `user_message_uuids` と単一入力の `user_message_uuid` が両方ある場合は、単一参照が一覧に含まれることも確認します。それ以外の未知UUID・不正形式・セッション不一致は未投稿で停止します。
+Claudeの追加通知対応経路では、`isReplay` だけをRunner入力の受領証拠とは扱いません。同じセッション・親ツールなし・userメッセージの形式が成立し、CLIが `isSynthetic: true` と明示した合成replay、またはoriginのkindがtask-notification・peer・channel・coordinator・auto-continuation・unclassifiedの内部通知は、入力の受領として数えず処理を続けます。originで内部通知と確認できればisSyntheticの欠落やfalseは拒否理由にしませんが、明示された値の型が不正なら拒否します。内部由来の通知はUUIDがRunner入力と一致しても受領証拠にせず、受領・完了状態を変更せず、本文も表示・報告に採用しません。それ以外はRunnerが送った入力UUIDと一致する場合だけ受領を更新します。未知の通常replay・不正形式・セッション不一致は未投稿で停止します。
+
+内部通知を受けても未確認入力を受領済みにはせず、最終resultに未知の入力UUIDが含まれた場合も拒否します。初回応答で参照項目自体がなく、originが未指定またはhumanの場合だけ、一意な受領済み初回入力との対応を使います。参照項目が明示されている場合は、その参照を初回入力へ置き換えません。複数入力の `user_message_uuids` と単一入力の `user_message_uuid` が両方ある場合は、単一参照が一覧に含まれることも確認します。
 
 Claudeのresultは入力参照とoriginで帰属を分けます。task-notification・peer・channel・coordinator・auto-continuation・unclassifiedなど別由来の結果が入力参照を持たない場合は、当回報告に採用せず、入力の受領・完了状態や通知受付を変更せずに待ちます。別由来の失敗resultで入力一覧が空の場合も同じです。当回の結果が来ないままEOFになれば未投稿で停止します。別由来のoriginでも当回入力への明示的な参照がある場合は、その参照を照合します。通常の当回結果では空・null・不正な型の参照を拒否します。
 

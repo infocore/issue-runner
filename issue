@@ -25,7 +25,7 @@
     issue 'owner/repo#123' --cli claude --resume 11111111-1111-4111-8111-111111111111
 
     既定は通知受付有効・Codex・review・新規会話。モデルと推論レベルの省略時は標準CLIの設定を使う。
-    --no-accept-updatesは従来経路。--lastは通知受付なしで標準CLIを再開する。
+    --no-accept-updatesは通知受付なしで実行する。--lastは通知受付なしで標準CLIを再開する。
     --lastが選ぶ直近会話は同じIssueに限られない。利用者が再開先を確認する。
     reviewはCodexではread-only、Claudeではplan。implementはそれぞれworkspace-write、
     dontAskを指定する。実効権限はCLIとOSに従い、ClaudeのplanはOSの書込禁止を保証しない。
@@ -66,7 +66,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.46"
+VERSION = "0.1.47"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -787,18 +787,33 @@ def codex_event(event, *, issue="unresolved"):
         emit("Codex event", typ, issue=issue)
 
 
-def claude_event(event, *, issue="unresolved"):
+def claude_event(event, *, issue="unresolved", internal=False):
     """Claudeの途中経過と標準ツールの要求・結果を表示する。"""
     kind = event.get("type")
     if kind == "system" and event.get("subtype") == "init":
         emit("Started: Claude Code session", icon="🚀", issue=issue)
     subtype = event.get("subtype")
+    if kind == "system":
+        if subtype == "informational" and (event.get("level") == "warning" or event.get("prevent_continuation") is True):
+            return show_cli_diagnostic("Claude Code warning", event.get("content"), icon="⚠️", issue=issue)
+        if subtype == "session_writes_lost":
+            code = event.get("error_code")
+            code = code if code in ("ENOSPC", "EDQUOT") else "Storage error"
+            return show_cli_diagnostic("Claude Code session storage warning", code,
+                                       "Saved configuration or conversation may be incomplete", icon="⚠️", issue=issue)
+        if subtype == "worker_shutting_down":
+            return show_cli_diagnostic("Claude Code worker shutdown notice", event.get("reason"),
+                                       "Process exit is checked separately", icon="⚠️", issue=issue)
+        if subtype == "permission_denied":
+            return show_cli_diagnostic("Claude Code permission denied", event.get("tool_name"),
+                                       event.get("message"), event.get("decision_reason"), icon="⚠️", issue=issue)
     if kind == "result" and (event.get("is_error") is True or isinstance(subtype, str) and subtype.startswith("error")):
         errors = event.get("errors")
         error_flag = (str(event["is_error"]).lower() if type(event.get("is_error")) is bool else
                       "missing" if "is_error" not in event else "invalid")
         status = f"subtype={subtype if isinstance(subtype, str) else 'invalid'}, is_error={error_flag}"
-        return show_cli_diagnostic("Finished: Claude Code turn | ❌ Failed", *(errors if isinstance(errors, list) else [errors]),
+        label = "Finished: Claude Code " + ("internal turn" if internal else "turn") + " | ❌ Failed"
+        return show_cli_diagnostic(label, *(errors if isinstance(errors, list) else [errors]),
                                    event.get("error"), event.get("startup_failure_reason"), status, issue=issue)
     if kind == "result" and subtype == "success" and event.get("is_error") is False and isinstance(event.get("result"), str):
         emit("Finished: Claude Code turn | ✅ Completed", icon="🏁", issue=issue)
@@ -1392,13 +1407,18 @@ def claude_protocol_detail(event, pending, expected_session):
 
 
 def claude_replay_receipt(event, pending, expected_session):
-    """自分の入力の受領通知と、CLIが明示した合成メッセージを区別する。"""
+    """自分の入力の受領通知と、CLIが明示した内部由来の通知を区別する。"""
     identifier = event.get("uuid")
-    if event.get("isReplay") is True and isinstance(identifier, str) and UUID.fullmatch(identifier):
-        if identifier in pending:
+    if event.get("type") == "user" and event.get("isReplay") is True and isinstance(identifier, str) and UUID.fullmatch(identifier):
+        origin = event.get("origin")
+        kind = origin.get("kind") if isinstance(origin, dict) else None
+        native_origin = isinstance(kind, str) and kind in CLAUDE_NON_HUMAN_ORIGINS
+        if identifier in pending and not native_origin:
             return identifier
         message = event.get("message")
-        if (event.get("isReplay") is True and event.get("isSynthetic") is True
+        internal = (event.get("isSynthetic") is True or native_origin
+                    and ("isSynthetic" not in event or type(event["isSynthetic"]) is bool))
+        if (internal
                 and expected_session is not None and isinstance(event.get("session_id"), str)
                 and event["session_id"].lower() == expected_session
                 and "parent_tool_use_id" in event and event["parent_tool_use_id"] is None
@@ -1517,6 +1537,7 @@ def execute_updates(options, item, target, executable, source):
     early_sid = None
     turn_id = None
     candidates = []
+    completed_rows = None
     pending_message = None
     final = None
     closing = False
@@ -1679,6 +1700,8 @@ def execute_updates(options, item, target, executable, source):
                 if not chunk:
                     if stream_buffer:
                         raise Refused("CLI event stream interrupted")
+                    if options.cli == "codex" and completed_rows is not None:
+                        _, final = codex_final(candidates, completed_rows)
                     if final is None or pending:
                         raise Refused("Cannot correlate updates and final response")
                     proc.stdin.close()
@@ -1740,8 +1763,16 @@ def execute_updates(options, item, target, executable, source):
                         if method == "account/rateLimits/updated":
                             display_rate_limits(item, options.cli, params.get("rateLimits"), issue=issue)
                         if not codex_parent_notification(event, sid, rpc=rpc, expected_turn=turn_id):
-                            if method == "warning" and params.get("threadId") is None:
-                                codex_error_diagnostic(item, "Codex warning", params.get("message"), issue=issue, icon="⚠️")
+                            scoped = params.get("threadId") is None or sid is not None and params.get("threadId") == sid
+                            if scoped:
+                                if method == "warning":
+                                    codex_error_diagnostic(item, "Codex warning", params.get("message"), issue=issue, icon="⚠️")
+                                elif method == "configWarning":
+                                    codex_error_diagnostic(item, "Codex configuration warning",
+                                                           dict(message=params.get("summary"), additionalDetails=params.get("details")),
+                                                           issue=issue, icon="⚠️")
+                                elif method == "mcpServer/startupStatus/updated" and params.get("status") == "failed":
+                                    codex_error_diagnostic(item, "Codex MCP startup warning", params.get("error"), issue=issue, icon="⚠️")
                             continue
                         if method in ("item/started", "item/completed") and not isinstance(params.get("item"), dict):
                             raise Refused("Invalid Codex item notification ("
@@ -1775,6 +1806,10 @@ def execute_updates(options, item, target, executable, source):
                                 changes = row.get("changes", [])
                                 emit_event("Codex", [("File changed", change.get("path"), "35")
                                                     for change in changes if isinstance(change, dict)], issue=issue)
+                            elif (row.get("type") in ("mcpToolCall", "dynamicToolCall", "collabAgentToolCall")
+                                  and (row.get("status") == "failed" or row.get("error") or row.get("success") is False)):
+                                label = "Finished: Codex " + ("MCP tool" if row["type"] == "mcpToolCall" else "tool") + " | ❌ Failed"
+                                codex_error_diagnostic(item, label, row.get("error"), issue=issue)
                         elif method == "turn/completed":
                             if closing:
                                 raise Refused("Duplicate Codex completion event")
@@ -1792,7 +1827,8 @@ def execute_updates(options, item, target, executable, source):
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             if any(not value["ack"] for value in pending.values()):
                                 raise Refused("CLI receipt of updates unconfirmed")
-                            _, final = codex_final(candidates, turn.get("items", []))
+                            completed_rows = turn.get("items", [])
+                            _, final = codex_final(candidates, completed_rows)
                             emit("Finished: Codex turn | ✅ Completed", icon="🏁", issue=issue)
                             pending.clear()
                             proc.stdin.close()
@@ -1861,10 +1897,10 @@ def execute_updates(options, item, target, executable, source):
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                         elif event.get("type") == "result":
                             failed = event.get("subtype") != "success" or event.get("is_error") is not False
-                            diagnostic = claude_event(event, issue=issue) if failed else None
+                            ids = claude_result_inputs(event, pending, initial, sid)
+                            diagnostic = claude_event(event, issue=issue, internal=ids is None) if failed else None
                             if diagnostic:
                                 item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
-                            ids = claude_result_inputs(event, pending, initial, sid)
                             if ids is None:
                                 continue
                             shut_reception()
