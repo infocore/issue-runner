@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unicodedata
 from types import SimpleNamespace
 from unittest import mock
 import zlib
@@ -362,7 +363,7 @@ class Integration(Fixture):
             prompt = (self.base / "stdin.txt").read_bytes()
             self.assertEqual(prompt, body.encode() + ISSUE.REPORT_CONTRACT)
             self.assertEqual(prompt.count("【Issue Runnerへの最終報告】".encode()), 1)
-            for required in ("U+200C", "Cc・Cf・Cs・Zl・Zp", "LFまたはCRLF", "秘密値",
+            for required in ("U+200C", "UTF-8", "LFまたはCRLF", "秘密値",
                              "作業判定を変えない", "ISSUE_REPORT: ", *ISSUE.RESULTS):
                 self.assertIn(required.encode(), ISSUE.REPORT_CONTRACT)
             calls = self.calls()[before:]
@@ -1011,7 +1012,6 @@ class Integration(Fixture):
                 (f'API_TOKEN_SHA256="{sha}"\n', sha, "Secret detected"),
                 (f"Authorization: Bearer {OTHER}\n", OTHER, "Secret detected"),
                 ("-----BEGIN PRIVATE KEY-----\n合成内容\n", "合成内容", "Secret detected"),
-                ("表示不可\x1b\n", "表示不可", "control character"),
             ):
                 with self.subTest(cli=cli, reason=reason):
                     self.control(prose=prose)
@@ -1028,29 +1028,52 @@ class Integration(Fixture):
                     self.assertNotIn(hidden, out)
         self.assertEqual(self.posts(), [])
 
-    def test_report_controls_are_private_and_recoverable_from_each_session(self):
+    def test_report_controls_post_original_and_warn_without_terminal_body(self):
         prefix = "\r\n" * 32 + "日" * 418 + "💡e\u0301\ts"
-        for cli, resume in (("codex", "codex resume"), ("claude", "claude --resume")):
+        for cli in ("codex", "claude"):
             for prose, extra, expected in (
                 (prefix + "\u200c非公開断片\n", {}, "report text at line 33, character 424"),
                 ("非公開断片\n", {"非公開項目": ["日\n💡\u200c"]}, "decoded JSON string at line 2, character 2"),
+                ("\n"*81+"日"*366+"\u200b非公開断片\u200b\n", {}, "report text at line 82, character 367"),
             ):
                 with self.subTest(cli=cli, decoded=bool(extra)):
                     self.control(prose=prose, escape_events=cli == "claude",
                                  raw_report=json.dumps({**REPORT, "result": "PARTIAL", **extra}))
                     before = len(self.calls())
-                    out = self.invoke("1", "--cli", cli, expected=3)
-                    self.assertEqual([row["tool"] for row in self.calls()[before:]], ["gh", cli])
-                    self.assertIn("U+200C, category Cf, count 1", out)
+                    out = self.invoke("1", "--cli", cli)
+                    self.assertEqual([row["tool"] for row in self.calls()[before:]], ["gh", cli,"gh","gh","gh"])
+                    self.assertIn("Report text warning:",out)
+                    self.assertIn("U+200B, category Cf, count 2" if "\u200b" in prose else "U+200C, category Cf, count 1", out)
                     self.assertIn(expected, out)
                     if extra:
                         self.assertIn("structured report string #5", out)
-                    self.assertIn(resume + " " + SID, out)
-                    self.assertIn("Process exit 0", out)
                     self.assertIn("PARTIAL", out)
-                    self.assertIn("GitHub report: not sent", out)
+                    self.assertIn("GitHub report: posted and verified", out)
+                    expected_final=prose+"ISSUE_REPORT: "+json.dumps({**REPORT,"result":"PARTIAL",**extra})
+                    self.assertTrue((self.base/"posted.txt").read_bytes().endswith(expected_final.encode()))
                     for private in ("非公開断片", "非公開項目", "\u200c", "ISSUE_REPORT:"):
                         self.assertNotIn(private, out)
+
+    def test_control_report_post_failure_never_echoes_original_or_retries(self):
+        final="非公開の報告\u200b\x1b[31m\x00\nISSUE_REPORT: "+json.dumps(REPORT)
+        for cli in ("codex","claude"):
+            for post in ("reject","lost","wrong_body"):
+                with self.subTest(cli=cli,post=post):
+                    self.control(bad_report=True,prose=final,post=post)
+                    (self.base/"posted.txt").unlink(missing_ok=True)
+                    before=len(self.calls())
+                    out=self.invoke("1","--cli",cli,expected=3)
+                    calls=self.calls()[before:]
+                    self.assertEqual(sum(c["args"][:2]==["issue","comment"] for c in calls),1)
+                    if post=="reject":
+                        self.assertFalse((self.base/"posted.txt").exists())
+                    else:
+                        self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+                    self.assertIn("Report body: hidden on terminal",out)
+                    self.assertIn("Original: open "+("codex resume" if cli=="codex" else "claude --resume"),out)
+                    self.assertNotIn("Report body (full, safety checked",out)
+                    self.assertNotIn("非公開の報告",out)
+                    for char in ("\u200b","\x1b","\x00"):self.assertNotIn(char,out)
 
     def test_invalid_transport_diagnostics_do_not_expose_or_retry(self):
         for cli in ("codex", "claude"):
@@ -1491,9 +1514,13 @@ class Contracts(unittest.TestCase):
         for char in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u202e", "\u2069",
                      "\x00", "\x1b", "\x7f", "\r", "\u2028", "\u2029", "\udfff"):
             text = "非公開の項目💡e\u0301" + char + "末尾\n" + SECRET_VALUES[5] + "\x1b"
-            with self.subTest(codepoint=ord(char)), self.assertRaises(ISSUE.ReportError) as err:
-                ISSUE.publication_bytes(text)
-            detail = str(err.exception)
+            with self.subTest(codepoint=ord(char)):
+                detail=ISSUE.control_detail(text)
+                if unicodedata.category(char)!="Cs":
+                    safe="報告"+char+"末尾"
+                    self.assertEqual(ISSUE.publication_bytes(safe),safe.encode())
+                with self.assertRaises(ISSUE.ReportError) as err:ISSUE.publication_bytes(text)
+                self.assertEqual(err.exception.code,"encoding" if unicodedata.category(char)=="Cs" else "secret")
             self.assertIn(f"U+{ord(char):04X}", detail)
             self.assertIn("count 2, first in report text at line 1, character 10", detail)
             self.assertFalse(ISSUE.has_control(detail))
@@ -1501,9 +1528,9 @@ class Contracts(unittest.TestCase):
             self.assertNotIn(SECRET_VALUES[5], detail)
         for safe in ("日本語\t💡e\u0301\r\n次の行\n\ue000", r'{"s":"a\r\nb\tc"}', r'{"s":"\\u200c"}'):
             self.assertEqual(ISSUE.publication_bytes(safe), safe.encode())
-        with self.assertRaises(ISSUE.ReportError) as err:
-            ISSUE.publication_bytes(r'ISSUE_REPORT: {"x":["\u200b","\u200d"]}')
-        self.assertIn("count 2, first in decoded JSON string at line 1, character 1", str(err.exception))
+        literal=r'ISSUE_REPORT: {"x":["\u200b","\u200d","\ud800"]}'
+        self.assertEqual(ISSUE.publication_bytes(literal),literal.encode())
+        self.assertIn("count 3, first in decoded JSON string at line 1, character 1",ISSUE.control_detail(literal))
         pieces = ["非公開の前半", "分断\u200cされた値", "非公開の後半"]
         with redirect_stdout(io.StringIO()) as output:
             ISSUE.emit_event("Codex", [("Task item", part, "36") for part in pieces])
@@ -1599,6 +1626,18 @@ class Contracts(unittest.TestCase):
                 self.assertNotIn(hidden, ISSUE.terminal_text(value))
                 self.assertNotIn(hidden, ISSUE.cli_diagnostic("warning: " + value))
                 gh.assert_not_called()
+
+    def test_publication_inspection_rejects_credentials_split_by_controls(self):
+        for char in ("\u200b","\u200c","\x00","\x7f","\u202e"):
+            token=SECRET_VALUES[5][:3]+char+SECRET_VALUES[5][3:]
+            values=(token,json.dumps({"note":token}),json.dumps({"to"+char+"ken":"fixture"}))
+            for value in values:
+                with self.subTest(codepoint=ord(char)),self.assertRaises(ISSUE.ReportError) as err:
+                    ISSUE.publication_bytes(value)
+                self.assertEqual(err.exception.code,"secret")
+        for value in (json.dumps({"note":"日本語\u200b", "token":None}),
+                      json.dumps({"note":'説明 {"token":"$EXAMPLE"}\u200b',"token":None})):
+            self.assertEqual(ISSUE.publication_bytes(value),value.encode())
 
     def test_json_null_requires_a_valid_container_and_preserves_key_context(self):
         for data in ('{"token":null}', r'[{"\u0074oken":null}]',
@@ -2386,16 +2425,16 @@ class Updates(Fixture):
                 self.assertEqual(ISSUE.wire_read(stream)["status"],"rejected")
         self.finish_updates(proc,output)
 
-    def test_unsafe_final_never_posts_in_update_mode(self):
+    def test_report_controls_post_unchanged_in_update_mode(self):
         for cli in ("codex","claude"):
-            self.control(final="秘密の前後\u200c\nISSUE_REPORT: "+json.dumps(REPORT))
+            final="報告の前後\u200b\u200c\u202e\x00\x1b[31m\x7f\r\u2028\u2029\nISSUE_REPORT: "+json.dumps(REPORT)
+            self.control(final=final)
             proc, output = self.start_updates(cli)
-            self.assertEqual(proc.wait(timeout=8),3)
-            output.seek(0)
-            text=output.read().decode()
-            self.assertIn("U+200C",text)
-            self.assertNotIn("秘密の前後",text)
-            self.assertFalse(self.posts())
+            text=self.finish_updates(proc,output)
+            self.assertIn("Report text warning:",text)
+            self.assertNotIn("報告の前後",text)
+            self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+            (self.base/"calls.jsonl").unlink()
 
     def test_claude_repeated_init_keeps_session_and_rejects_different_id(self):
         for wrong in (False,True):

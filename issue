@@ -66,7 +66,7 @@ import time
 import unicodedata
 import uuid
 
-VERSION = "0.1.47"
+VERSION = "0.1.48"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -113,7 +113,6 @@ REPORT_ERRORS = {
     "structure": "ISSUE_REPORT must be a JSON object",
     "version": "schema_version must be integer 1",
     "result": "Missing or invalid work result",
-    "control": "Forbidden control character detected",
     "secret": "Secret detected",
 }
 LABELS = {"codex": "Codex", "claude": "Claude Code"}
@@ -123,11 +122,12 @@ CLAUDE_NON_HUMAN_ORIGINS = frozenset(("task-notification", "auto-continuation", 
 REPORT_CONTRACT = ("""
 
 【Issue Runnerへの最終報告】
-通常の日本語・Markdownで報告する。改行はLFまたはCRLF、タブは可。単独CR、NUL、ESC、
-端末用ANSIエスケープ、および上記の改行・タブ以外のUnicodeカテゴリCc・Cf・Cs・Zl・Zpを含めない。
-識別子・ファイル名・コマンド・hash・URLにも不可視文字を挿入しない。U+200B、U+200C、
-U+200D、U+FEFF、双方向テキスト制御文字などは必要ならコードポイント名で説明する。
-生ログや外部出力は安全な説明にし、秘密値を引用しない。JSON文字列も復号後に同じ条件を満たすこと。
+UTF-8で送信可能な通常の日本語・Markdownで報告する。改行はLFまたはCRLF、タブは可。
+識別子・ファイル名・コマンド・hash・URLに不要な不可視文字や端末用ANSIエスケープを挿入しない。
+U+200B、U+200C、U+200D、U+FEFF、双方向テキスト制御文字などは必要ならコードポイント名で説明する。
+生ログや外部出力は安全な説明にし、秘密値を引用しない。
+本文に不可視文字・制御文字があってもRunnerは原文を変更せず、警告して投稿する。
+秘密情報とUTF-8として送信できない原文は送信しない。端末に安全に表示できない本文は伏せる。
 コードブロック外の最終行に一度だけ、次の形式でJSONオブジェクトを置く。
 ISSUE_REPORT: {"schema_version":1,"result":"PASS"}
 schema_versionは整数1、resultは文字列で""" + "・".join(RESULTS) + """のいずれか。追加項目は任意。
@@ -471,7 +471,7 @@ def has_control(value):
 
 
 def control_offsets(text):
-    """報告で許可するLF・CRLF・タブを除き、禁止文字のコードポイント位置を返す。"""
+    """LF・CRLF・タブを除き、端末表示を避ける文字のコードポイント位置を返す。"""
     for index, char in enumerate(text):
         if char in "\n\t" or (char == "\r" and text.startswith("\n", index + 1)):
             continue
@@ -489,7 +489,7 @@ def control_location(text, index, start, scope, count):
 
 
 def control_detail(body, report_start=0):
-    """原文、次にJSON文字列の復号値を検査し、原文断片を含まない診断を返す。"""
+    """原文とJSON文字列の復号値から、原文断片を含まない文字診断を返す。"""
     offsets = control_offsets(body)
     index = next(offsets, None)
     if index is not None:
@@ -906,12 +906,33 @@ def decoded_json_text(body):
 
 
 def publication_bytes(body, *, report_start=0):
-    """送信本文の秘密と制御文字を検査して原文のUTF-8を返す。"""
-    if detail := control_detail(body, report_start):
-        raise ReportError("control", detail)
+    """秘密を検査し、不可視文字・制御文字も含めて原文のUTF-8を返す。"""
+    try:
+        raw = body.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        start = report_start if exc.start >= report_start else 0
+        scope = "report text" if exc.start >= report_start else "publication header"
+        detail = control_location(body, exc.start, start, scope,
+                                  sum(unicodedata.category(c) == "Cs" for c in body))
+        raise ReportError("encoding", detail) from None
     if has_secret(body):
         raise ReportError("secret")
-    return body.encode("utf-8")
+    if control_detail(body, report_start):
+        def without_controls(value):
+            return "".join(c for c in value if c in "\n\t" or unicodedata.category(c) not in CONTROL_CATEGORIES)
+
+        def inspect_string(match):
+            try:
+                value = json.loads(match[0])
+            except ValueError:
+                return match[0]
+            clean = without_controls(value)
+            return json.dumps(clean, ensure_ascii=False) if clean != value else match[0]
+
+        inspected = without_controls(JSON_STRING.sub(inspect_string, body))
+        if has_secret(inspected):
+            raise ReportError("secret")
+    return raw
 
 
 def valid_comment_url(url, target, number):
@@ -996,7 +1017,7 @@ def parse_args(argv):
                            "Example: issue 'owner/repo#123' --cli claude --mode implement -- --name 'Implementation'\n"
                            "Outside Git, qualify the repository. --last uses the native path without updates; check the session.\n"
                            "Runner messages use 🔗 + a type icon + [OWNER/REPO#NUMBER] + English; native CLI text stays in its original language.\n"
-                           "Unsafe output is hidden. Safe reports are posted once and read back in full.\n"
+                           "Unsafe terminal output is hidden. Reports pass secret and UTF-8 checks, then are posted unchanged once and read back in full.\n"
                            "If validation stops, check the reason and session, then read the native CLI's saved conversation.\n"
                            "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
                            "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"
@@ -1983,6 +2004,9 @@ def post_report(options, item, target, body):
     item["stage"] = "Publication safety check"
     raw = publication_bytes(body, report_start=len(body) - len(item.get("final", body)))
     item["safe_publication"] = body
+    if detail := control_detail(body, len(body) - len(item.get("final", body))):
+        runner_line("Report text warning: " + detail + "; original text is sent unchanged", "⚠️",
+                    issue=f"{target.repo}#{options.number}")
     item["stage"] = "Destination recheck"
     read_issue(target, options.number, for_post=True)
     item["posting"] = UNKNOWN
@@ -2029,12 +2053,14 @@ def elapsed_time(seconds):
 
 
 def terminal_finish(options, item, outcome):
-    """要約を罫線で囲み、異常の理由と安全確認済みの報告本文を必要時だけ添える。"""
+    """要約と表示可能な報告本文を罫線で囲み、端末に危険な本文は伏せる。"""
     issue = item.get("issue_ref", "unresolved")
     posting = item["posting"]
     stage = item["stage"]
     cli = LABELS[options.cli] if options else ""
     launched = item["launch_started"]
+    terminal_body = item.get("safe_publication") if posting != "SUCCESS" else None
+    hidden_body = bool(terminal_body and control_detail(terminal_body))
     session = item.get("session_id") or ("ID unconfirmed" if launched else "not started")
     work = {"PASS": "PASS", "FAIL": "FAIL", "PARTIAL": "PARTIAL",
             UNKNOWN: "UNKNOWN (agent report)", "未受入": "NOT ACCEPTED"}.get(item.get("work_result"), "undetermined")
@@ -2091,7 +2117,7 @@ def terminal_finish(options, item, outcome):
             runner_line("Check: issue --help", issue=issue)
         else:
             runner_line("Check: working directory and native CLI environment", issue=issue)
-        if report_stopped and item.get("session_id") and item["response_valid"]:
+        if (report_stopped or hidden_body) and item.get("session_id") and item["response_valid"]:
             command = "codex resume" if options.cli == "codex" else "claude --resume"
             runner_line(f"Original: open {command} {session} in the working directory; read without sending new instructions", issue=issue)
         if posting != "SUCCESS" and not item.get("safe_publication"):
@@ -2101,10 +2127,12 @@ def terminal_finish(options, item, outcome):
 
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     runner_line(f"Time: {stamp} (elapsed {elapsed_time(item['seconds'])})", issue=issue)
-    if posting != "SUCCESS" and item.get("safe_publication"):
+    if hidden_body:
+        runner_line("Report body: hidden on terminal because it contains control or invisible characters", issue=issue)
+    elif terminal_body:
         runner_line("Report body (full, safety checked; " + posted + ")", issue=issue)
         print(SUMMARY_RULE)
-        body = item["safe_publication"]
+        body = terminal_body
         print(body, end="" if body.endswith("\n") else "\n")
     print(SUMMARY_RULE)
 
