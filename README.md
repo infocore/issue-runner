@@ -4,7 +4,7 @@
 
 Issue Runnerを使うと、GitHub Issueを作業指示と結果報告の共通窓口にできます。実行中にIssue本文を更新し、同じ作業ルートの別端末から `issue 123 --notify` を実行して追加指示を渡せます。たとえばChatGPTで仕様を整理してIssue本文に登録し、開発端末で `issue 123` を実行すると、Codex CLIがその指示を受け取ります。報告全文は同じIssueに戻り、利用者もGitHub連携AIも結果をレビューできます。SSH先のサーバで調査するときも、ブラウザと端末の間で長文の指示や回答を往復コピーする手間を省けます。
 
-設計・指示作成・評価を担当するAIと、対象ディレクトリで調査・実装・試験を担当するCLIを選べます。Runnerはこの受け渡しを行う薄いラッパーです。手動実行に加え、[サーバモード](#53-サーバモード)ではGitHubに明示された要求から実行・再開・追加通知を自動で呼び出せます。サーバはAIによる判断を行いません。認証・モデル・課金・権限・セッションと会話履歴は標準CLIが扱います。GitHub連携AIを使わず、利用者自身がIssueと要求を作成しても同じ手順で動きます。
+設計・指示作成・評価を担当するAIと、対象ディレクトリで調査・実装・試験を担当するCLIを選べます。Runnerはこの受け渡しを行う薄いラッパーです。手動実行に加え、[サーバモード](#53-サーバモード)ではGitHubに明示された要求から実行・再開・追加通知を自動で呼び出し、未起動の待機要求を変更・取消できます。サーバはAIによる判断を行いません。認証・モデル・課金・権限・セッションと会話履歴は標準CLIが扱います。GitHub連携AIを使わず、利用者自身がIssueと要求を作成しても同じ手順で動きます。
 
 | 利用場面 | 指示から報告まで |
 | --- | --- |
@@ -101,6 +101,8 @@ mkdir -p -- "$HOME/.local/bin" &&
 
 同じ版番号の正本を再配置するときは、`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"` の両行が一致すれば、配置した内容も確認できます。
 
+サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。v0.2.0のschema_version 1のstart／resume／notify・prepared・finished・resolvedは読み込めます。既存の`finished/notification:received`はRunner受付として保持し、ackへ変換しません。受付開始前の待機要求は自動再開せず、新UUIDで登録します。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
+
 ## 5. 基本的な使い方
 
 導入済みなら、対象リポジトリの作業ツリーに移動し、次を実行します。`123` は実際のOPEN Issue番号に置き換えてください。実行には標準CLIの利用料金が発生する場合があります。
@@ -153,7 +155,7 @@ CLI・モデル・セッションIDの再指定は不要です。通知側は取
 
 通知は `🔗 📥 [owner/repo#123] Update accepted (CLI receipt unconfirmed)` を返して終了します。終了コード0はRunner受付の成功を示します。取得開始順が逆転した通知の拒否も終了コード3です。初回本文と同じ場合も`Identical body already accepted (not delivered again)` で終了します。親Runnerは後でCLIの受領を確認できたときに `🔗 📨 [owner/repo#123] CLI received the update (work completion unconfirmed)` を表示します。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
 
-完了イベントを観測すると受付は自動で閉じます。`/finish` や端末入力は不要です。終了との競合では、Codexが受領を確定できない場合やClaudeの受領UUIDと応答対応が成立しない場合は未投稿で停止します。受付終了後の要求を別セッションに配送したり、完了済みCodexターンを再開したりすることはありません。Claudeは既に受理した入力が次のターンに回る場合があります。受領照合用の入力UUIDと状態は当回プロセスのメモリ内だけに置き、Runner独自の台帳へ保存しません。セッションID・入力メッセージUUID・通知受付の実行UUIDは別の識別子です。標準CLI自身が会話履歴に記録するUUIDは標準CLIが管理します。
+完了イベントを観測すると受付は自動で閉じます。`/finish` や端末入力は不要です。終了との競合では、Codexが受領を確定できない場合やClaudeの受領UUIDと応答対応が成立しない場合は未投稿で停止します。受付終了後の要求を別セッションに配送したり、完了済みCodexターンを再開したりすることはありません。Claudeは既に受理した入力が次のターンに回る場合があります。受領照合用の入力UUIDと状態は当回プロセスのメモリで扱い、Runner独自の台帳へ保存しません。サーバのGitHub通知要求では、受領結果の対応を確認できるよう入力UUIDをreceipt STATEにも記録します。セッションID・入力メッセージUUID・通知受付の実行UUIDは別の識別子です。標準CLI自身が会話履歴に記録するUUIDは標準CLIが管理します。
 
 `--accept-updates` は明示的な有効化です。`--no-accept-updates` を指定すると、通知受付を使わずCodexの `exec` またはClaudeの `--print` で実行します。両方の同時指定は拒否します。`--last` も通知受付を使わず再開し、起動時に通知受付が使えないことを表示します。明示的な `--accept-updates --last` は拒否します。通知対応の再開には `--resume UUID` を使ってください。
 
@@ -190,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.0のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.1のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -221,7 +223,9 @@ gh issue view 123 -R owner/repo --json body |
 | --- | --- |
 | `start` | 上記の形式で新規セッションを起動 |
 | `resume` | startの`action`を`resume`にし、`"session_id":"標準CLIのUUID"`を追加。`--last`相当は使わない |
-| `notify` | 共通項目に`target_request_id`を指定。`cli`・`mode`・`model`・`effort`・`session_id`は含めない |
+| `notify` | `body_sha256`・`target_request_id`を指定。`cli`・`mode`・`model`・`effort`・`session_id`・`exclusive_with`は含めない |
+| `update` | `target_request_id`・`body_sha256`・`exclusive_with`を指定。任意の`model`・`effort`で待機要求の可変項目を完全置換 |
+| `cancel` | `target_request_id`だけを追加。`body_sha256`や実行引数は含めない |
 
 `start`・`resume`では任意の`exclusive_with`に、同じrepo内で同時実行を禁止するIssue番号の配列を指定できます。値は1～99999999の整数です。省略・空配列は追加の排他指定なしで、同じIssueの排他は常に適用されます。`notify`には指定できません。片側が相手を列挙していれば双方を排他するため、両方の要求へ書く必要はありません。
 
@@ -231,7 +235,7 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-
 
 この#148の要求を先に、次に#18・#129の要求を登録すると、`--max-running 2`では#148の終端確認・終了記録の読戻し後に#18・#129を2並列で開始できます。#18・#129同士を排他する必要はありません。要求の受付順が開始順を決めるため、排他指定が後から来た要求を先行させることはありません。既に走行中の実行は中断せず、その終端を待ちます。
 
-排他はサーバ管理下の同一repo内に適用します。待機中の要求同士は排他を保持せず、指定は要求の受付時に固定します。要求コメントの編集や`notify`で実行中の排他条件を変更しません。作業結果やRunner終了コードに関係なく、実行の終端と終了記録が確定すれば排他を解除します。成功確認や成果評価が必要な場合は、利用者・ChatGPTが報告を確認してから後続要求を登録してください。
+排他はサーバ管理下の同一repo内に適用します。待機中の要求同士は排他を保持しません。未起動の待機要求は`update`で排他条件を置き換えられます。要求コメントの編集や`notify`で実行中の排他条件を変更しません。作業結果やRunner終了コードに関係なく、実行の終端と終了記録が確定すれば排他を解除します。成功確認や成果評価が必要な場合は、利用者・ChatGPTが報告を確認してから後続要求を登録してください。
 
 通知の例です。先にIssue本文を更新してSHAを計算し、新しい要求IDを使います。
 
@@ -241,21 +245,81 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-
 
 開始・再開の本文SHAは子Runnerが実際に取得した本文をCLIへ転送する前に照合します。不一致ならCLIは起動しません。通知は管理中の対象要求・生存する子Runner・OS資格情報・通知実行UUIDを照合し、取得本文SHAも配送前に確認します。別実行へ再接続しません。全実行枠が使用中でも通知を処理できます。Runner受付はCLI受領・作業反映・完了の保証ではありません。
 
-待機は受付順です。同じIssueや`exclusive_with`で競合する子が終端するまで起動せず、待機順を追い越す新規実行もしません。先頭が排他待ちの場合、後続の非競合要求も待機します。通知だけは実行枠・排他待ち・待機列の制約から分離します。別Issue間のソース・DB・成果物の競合、モデル選択、並列可否、個別操作の承認は利用者・ChatGPT等が判断してください。
+待機は受付順です。同じIssueや`exclusive_with`で競合する子が終端するまで起動せず、待機順を追い越す新規実行もしません。先頭が排他待ちの場合、後続の非競合要求も待機します。`notify`・`update`・`cancel`は実行枠・排他待ちから分離します。別Issue間のソース・DB・成果物の競合、モデル選択、並列可否、個別操作の承認は利用者・ChatGPT等が判断してください。
 
 要求のJSON重複キー・不正型・未知項目・対象不一致を拒否します。GitHubの実投稿者IDを`gh`認証ユーザーのIDと照合し、Closed・PR・除外Issueを実行しません。通常コメント、Runner報告、本文更新だけでは起動しません。同じGitHub認証主体を使うAgentの意図的な偽装は独立して排除できません。
 
-#### 5.3.2 記録・UNKNOWN・停止
+#### 5.3.2 待機要求の変更・取消
+
+現在のサーバが受け付けた、未起動の待機`start`／`resume`だけを操作できます。全枠使用中やFIFO先頭の排他待ち中も処理します。同じ監視周期で取得した管理要求は投稿順に処理し、その後で実行を開始します。未取得の将来コメントまでは待ちません。開始準備を確定した要求、実行中・終了済み・置換済み・取消済み・UNKNOWNの要求、サーバ起動前の要求は対象外です。
+
+更新では、新しいUUIDを`request_id`にし、現在有効な要求IDを`target_request_id`へ指定します。コメントは対象と同じIssueへ新しく追記します。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#123","action":"update","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","exclusive_with":[],"model":"利用可能なモデルID","effort":"high"}
+```
+
+`body_sha256`と`exclusive_with`は必須です。`exclusive_with:[]`は追加排他なしを意味し、同じIssueの排他は維持します。`model`・`effort`は任意ですが、**省略した項目は元の指定を引き継がず、標準CLIの既定設定へ戻します**。明示する値はstart／resumeと同じ検査を通し、`null`・空文字は使えません。部分マージはしません。repo・Issue・start／resume区分・CLI・mode・sessionは元要求から継承し、変更する項目として指定できません。
+
+成立すると元IDは置換済みになり、updateの新IDが実行要求IDになります。FIFO位置は元のままで、枠・相互排他・UNKNOWNを再評価します。起動直前の本文SHA照合も行います。後続のupdate／cancel、実行後のnotify、報告ヘッダには新IDを使います。旧IDを新IDへ自動転送しません。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#123","action":"update","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","exclusive_with":[],"model":"利用可能なモデルID","effort":"high","state":"updated"}
+```
+
+取消は、新しい管理UUIDと現在有効な対象IDだけを指定します。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","issue":"owner/repo#123","action":"cancel","target_request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","issue":"owner/repo#123","action":"cancel","target_request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","state":"cancelled"}
+```
+
+成立すると対象を待機列から除去し、対象IDと取消管理IDを再使用しません。再登録は新しいstart／resume要求でFIFO末尾へ入れます。実行中Agentの中断や排他解除には使いません。
+
+更新・取消は、一つの成立STATEを投稿して全文読戻しが完了した後にだけ待機列へ反映します。書込み結果不明時は対象を保留し、同じ管理UUIDについて対象Issueの全ページから、投稿者・投稿先・未編集・原文全体・一意性を照合します。記録が見つからなくても自動再投稿しません。未確定の後続管理要求も投稿順を維持し、その対象を起動しません。先頭実行が保留されればFIFOの後続も待ちますが、実行中の処理・通知・表示は継続します。
+
+対象外の操作は`state:"rejected"`に管理要求・対象ID・固定理由を記録します。`target_not_pending`は現在の未起動待機要求ではない、`target_issue_mismatch`はIssue不一致、`target_not_eligible`はClosed・PR・除外等です。不正JSON・未知項目・編集・投稿者不一致等は要求として受理せず、検査可能なコメントIDを通常ログへ表示します。拒否はサーバ全体を停止しません。
+
+サーバ停止・再起動で待機列を復元しません。置換・取消済みIDの終端は履歴から保持し、開始準備が残るUNKNOWNの排他も維持します。結果不明時はSTATEと実プロセスを照合し、解消できない場合はサーバと子を正常終端させてから、新しい受付境界で内容を確認した新UUIDを使います。既存要求やSTATEの編集・削除による復旧はしません。
+
+#### 5.3.3 通知の受付とCLI受領
+
+サーバの通知は、要求ID・対象実行要求ID・本文SHAを開始準備へ記録し、Runner受付とCLI受領を別々に確認します。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","issue":"owner/repo#123","state":"finished","notification":"received"}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","issue":"owner/repo#123","state":"receipt","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","notification":"ack","message_id":"11111111-1111-4111-8111-111111111111"}
+```
+
+`finished/notification:received`は通知コマンドのRunner受付結果で、CLI受領は未確認です。続く`receipt/notification:ack`だけが、当回のCodexのturn／steer応答、またはClaude Codeの受領イベントを照合済みであることを示します。`message_id`は標準CLIへ送った入力の内部UUIDです。子Runnerの匿名パイプから、管理する子実体・対象要求・通知要求・本文SHA・入力UUIDを照合して記録します。ログ文字列、Runner終了0、最終報告の存在からackを推測しません。
+
+| notification | 意味 |
+| --- | --- |
+| `received` | Runner受付。CLI受領を待つ中間結果 |
+| `ack` | 標準CLIの正規受領応答を確認。理解・適用・作業完了の保証ではない |
+| `rejected` | RunnerまたはCLIによる明示拒否。段階はfinished／receiptで区別 |
+| `not_delivered` | 対象が実行中でない、本文SHA不一致等で送信前に停止 |
+| `duplicate` | 同じ本文を既に受付済み。今回の本文は再配送していない |
+| `stale` | より新しい取得順の通知が先に受付済みのため拒否 |
+| `unknown` | 配送またはCLI受領の証拠が不足。自動再送しない |
+
+`received`または配送不明の`finished/unknown`の後には、`receipt`で`ack`・CLIの`rejected`・`unknown`のいずれか一回だけを確定します。受領待ちはメモリで追跡し、他Issueの監視・起動・終了処理・ログ排出を止めません。対象Runnerの終了と表示パイプの全回収後も証拠がなければ`unknown`とし、先に確認したackは、その後CLIが異常終了しても維持します。通知受領だけを理由にAgentの作業結果を変更しません。
+
+結果記録も一度投稿して全文を読み戻します。応答喪失・不一致では同じ要求ID・同じ段階の既存記録を全ページ照会し、無条件再投稿しません。サーバ強制終了やGitHub障害で最終STATEが残らなければ、GitHubからは受領未確認のままです。自動復旧・再配送はせず、対象のコンソールと標準CLI保存会話を照合してください。Agentの指示反映は最終報告・Doneを利用者またはChatGPTが確認します。
+
+結果は`gh issue view 123 -R owner/repo --comments`またはGitHub上で、通知要求IDに対応するprepared・finished・receiptを確認します。手動`issue 123 --notify`の操作と終了値は同じです。手動通知にも固定行の受付・受領を表示しますが、GitHubの通知要求がないため専用のreceipt STATEは作成しません。
+
+#### 5.3.4 記録・UNKNOWN・停止
 
 通常ログはコンソールだけへ出します。子Runnerの英語・アイコン・Issue表示を維持し、識別のない本文行にはIssueを補います。コンソール文字列から成功を判定しません。正常な定期監視ごとの表示はありません。
 
-対応するTTYでは、最下段に開始・終了イベントを固定します。VS Code端末（xterm.js系、`TERM_PROGRAM=vscode`・`TERM=xterm`または`xterm-256color`）、tmux、GNU Screenと、そのバックエンドを使うbyobuが対象です。tmux／screen内は`TMUX`・`STY`または`TERM_PROGRAM=tmux`と、`screen`・`tmux`系の`TERM`を組み合わせて検出します。byobuの設定変数だけでは有効にしません。64桁・4行未満、非TTY、リダイレクト、未知の端末では通常ログへ戻します。端末名だけがxtermである場合は対応を推測しません。
+対応するTTYでは、最下段に開始・終了・通知・待機変更・取消イベントを固定します。VS Code端末（xterm.js系、`TERM_PROGRAM=vscode`・`TERM=xterm`または`xterm-256color`）、tmux、GNU Screenと、そのバックエンドを使うbyobuが対象です。tmux／screen内は`TMUX`・`STY`または`TERM_PROGRAM=tmux`と、`screen`・`tmux`系の`TERM`を組み合わせて検出します。byobuの設定変数だけでは有効にしません。64桁・4行未満、非TTY、リダイレクト、未知の端末では通常ログへ戻します。端末名だけがxtermである場合は対応を推測しません。
 
 ```text
-01:00 #123 Started -> 01:01 #124 Started -> 01:20 #123 Ended PARTIAL
+01:00 #123 Started -> 01:05 #123 Notify ACCEPTED -> 01:05 #123 Notify ACK -> 01:20 #123 Ended PARTIAL
 ```
 
-固定行には時刻・Issue番号・開始／終了・終了時の判定の順で表示し、要求UUIDは表示しません。要求UUIDは内部照合・追加通知の宛先・GitHubの要求／状態記録と報告ヘッダに保持します。同じIssueの連続実行を厳密に区別する場合は、GitHubの要求IDを確認してください。開始は子Runnerが標準CLIプロセスを実際に起動した時点、終了は子Runnerの終了・出力回収時に表示します。時刻は既存の終了表示と同じローカルタイムゾーンです。子から匿名パイプで固定項目だけを受け、通常ログを解析しません。表示通知の欠落・不整合は固定行をUNKNOWNにするだけで、実行・投稿の判定を変更しません。
+固定行には時刻・Issue番号・イベント・判定の順で表示し、要求UUIDは表示しません。要求UUIDは内部照合・追加通知の宛先・GitHubの要求／状態記録と報告ヘッダに保持します。同じIssueの連続実行を厳密に区別する場合は、GitHubの要求IDを確認してください。開始は子Runnerが標準CLIプロセスを実際に起動した時点、終了は子Runnerの終了・出力回収時に表示します。時刻は既存の終了表示と同じローカルタイムゾーンです。子から匿名パイプで固定項目だけを受け、通常ログを解析しません。表示通知の欠落・不整合は固定行をUNKNOWNにするだけで、実行・投稿の判定を変更しません。CLI受領の記録は、同じパイプの識別情報を照合できた正規受領イベントだけを証拠とします。
 
 | 終了イベントの例 | 意味 |
 | --- | --- |
@@ -264,6 +328,10 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-
 | `Ended UNKNOWN:CLI_ERR` | 標準CLIの正常完了を確認できない |
 | `Ended UNKNOWN:INVALID_REPORT` | 投稿原文は保持し、構造化した作業判定は不成立 |
 | `Ended NOT_STARTED` | CLI起動前に停止 |
+| `Notify ACCEPTED` / `Notify ACK` | Runner受付／CLI受領。作業反映・完了は未確認 |
+| `Notify DUPLICATE` / `Notify STALE` / `Notify REJECTED` / `Notify NOT_DELIVERED` / `Notify UNKNOWN` | 通知の再配送なし／古い通知の拒否／明示拒否／未配送／結果不明 |
+| `Updated` / `Cancelled` | GitHubの成立STATEを完全読戻しし、待機要求を変更／取消 |
+| `Control REJECTED` / `Control UNKNOWN` | 管理要求の拒否／STATE書込み未確定で対象保留 |
 
 固定行はASCIIだけで構成し、古いイベントから単位ごと表示対象外にします。右端に折り返さない長さを使い、表示用メモリは最大64イベントです。通常ログの日本語・絵文字・ANSI装飾は通常領域でそのまま表示します。イベント発生時と端末サイズ変更時に固定行を更新し、API待機中もサーバの一出力経路で子ログを排出します。停止シグナルのハンドラからは表示せず、停止受付の通知も通常の出力処理で行います。
 
@@ -345,7 +413,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.0の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.1の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -426,7 +494,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.0
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.1
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -516,7 +584,7 @@ Runnerによる定期取得、追加のモデル要求、外部API連携、認�
 
 - 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。手動実行では追加コメントを取得しません。サーバは構造化コメントの許可済み引数だけを解析し、指示本文は同じ取得経路を使います。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
 - Runnerの端末表示は共通の `🔗`・種別絵文字・`[owner/repo#番号]`・英語で統一します。対象識別情報は当回の呼出経路で受け渡し、永続化しません。CLIの本文・エラー理由は検査後に細い罫線内で元の言語を保ちます。終了要約と安全検査済み報告全文は太い罫線で区切ります。
-- サーバの端末制御は`ServerConsole`へ集約します。標準CLIや手動モードへ固定行を追加しません。子の匿名表示パイプは固定項目と時刻だけを運び、CLIへ継承しません。表示の失敗・通知欠落は実行・報告の判定から分離します。
+- サーバの端末制御は`ServerConsole`へ集約します。標準CLIや手動モードへ固定行を追加しません。子の匿名イベントパイプは固定項目・時刻と通知照合用UUID・SHAだけを運び、CLIへ継承しません。表示の失敗は実行・報告の判定から分離し、欠落した受領を成功へ補いません。
 - 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、通知受付を使わないCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告にはUTF-8で送信可能な日本語・Markdownを使います。不可視文字や制御文字は警告対象で、本文の送信拒否条件にはしません。端末表示・引数・識別情報の文字検査は別に維持します。不要な不可視文字やANSIエスケープを挿入せず、説明には `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントの正規のJSONデコードで取得した原文を、削除・置換・正規化・改行変換・再生成せず投稿します。

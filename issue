@@ -43,9 +43,12 @@
     サーバは既定60秒・最小30秒の間隔で新しい構造化要求を取得する。Ctrl+Cで受付を止め、子の終端を待つ。
     サーバ運用中は新規の手動実行を行わない。UNKNOWNは実終端確認後のresolved記録で解除する。
     start／resumeのexclusive_withで同じrepo内のIssue間を排他する。作業の成功を待つ条件ではない。
-    対応TTYでは最下段に開始・終了イベントを固定し、非対応・非TTY・狭い端末では通常ログを使う。
+    未起動の待機要求はupdateで同じ順番の新IDへ置換し、cancelで取り消す。稼働中の要求は変更しない。
+    通知のreceivedはRunner受付、receiptのackはCLI受領であり、作業反映・完了を保証しない。
+    対応TTYでは最下段に開始・終了・通知・待機変更・取消を固定し、非対応・非TTY・狭い端末では通常ログを使う。
 """
 import argparse
+import copy
 import errno
 import hashlib
 import selectors
@@ -73,7 +76,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1036,13 +1039,21 @@ def parse_args(argv):
                            "Server: Linux, one OS user/repository, foreground; interval minimum 30 seconds, default 60 seconds.\n"
                            "Requests and state records must be posted by the authenticated gh user.\n"
                            "Submit single-line ISSUE_RUNNER_REQUEST: {...} comments after server acceptance starts.\n"
-                           "Actions: start, resume (explicit UUID), notify (managed target_request_id); body_sha256 required.\n"
+                           "Actions: start, resume (explicit UUID), notify, update, cancel; each request uses a new UUID.\n"
+                           "notify/update/cancel require target_request_id on the same Issue; cancel has no body_sha256.\n"
+                           "update replaces pending body_sha256, exclusive_with (required array), model and effort; omissions reset CLI defaults.\n"
+                           "update retains FIFO and immutable execution arguments under its new request ID; cancel removes only pending runs.\n"
+                           "Prepared, running, ended, replaced, cancelled and UNKNOWN requests cannot be updated or cancelled.\n"
+                           "Management changes require complete STATE readback; uncertain writes hold targets and are never reposted automatically.\n"
+                           "Notify received means Runner acceptance; receipt:ack means native CLI receipt, not work application or completion.\n"
+                           "Unconfirmed receipts become unknown after the managed Runner ends; check STATE and saved conversation, do not resend automatically.\n"
                            "start/resume may set exclusive_with: [ISSUE_NUMBERS]; either side's list prevents overlap.\n"
                            "FIFO order is retained; release follows confirmed termination, not work success. Notify does not change exclusions.\n"
+                           "Fetched update/cancel requests run before launches in each poll and do not consume execution slots.\n"
                            "State records use single-line ISSUE_RUNNER_STATE: {...} comments.\n"
                            "Stop manual runs before server startup; do not start manual runs while serving.\n"
                            "Ctrl+C stops acceptance and drains workers; another interrupt requests native cleanup.\n"
-                           "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show a fixed bottom event row.\n"
+                           "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show Started/Ended, Notify, Updated and Cancelled events.\n"
                            "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
                            "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
                            "Fixed events show local time, #ISSUE, Started/Ended and result; old events drop by whole entries.\n"
@@ -1420,9 +1431,14 @@ def wire_read(stream):
     return value
 
 
-def notify_update(options, target, *, expected_pid=None, expected_sha=None, result=None, fetch_body=None):
+def notify_update(options, target, *, expected_pid=None, expected_sha=None, result=None, fetch_body=None, request_id=None, target_request_id=None):
     """新しいCLIを起動せず、同じ作業ルートのRunnerに本文更新を一度通知する。"""
     issue = f"{target.repo}#{options.number}"
+    if result is not None:
+        result.update(status="not_delivered")
+    identity = {}
+    if request_id is not None or target_request_id is not None:
+        identity = dict(request_id=session_id(request_id), target_request_id=session_id(target_request_id))
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(5)
         try:
@@ -1441,8 +1457,10 @@ def notify_update(options, target, *, expected_pid=None, expected_sha=None, resu
             if expected_sha is not None and hashlib.sha256(body.encode()).hexdigest() != expected_sha:
                 raise Refused("Issue body SHA-256 mismatch; update was not delivered")
             try:
+                if result is not None:
+                    result.update(status="unknown")
                 wire_send(stream, dict(run=run_id, ticket=hello.get("ticket"), root=target.root, repo=target.repo,
-                                       number=options.number, body=body))
+                                       number=options.number, body=body, **identity))
                 reply = wire_read(stream)
             except (OSError, ValueError, Refused):
                 runner_line("Update receipt unconfirmed (no automatic retry)", "⚠️", issue=issue)
@@ -1652,7 +1670,8 @@ def execute_updates(options, item, target, executable, source):
         rpc[next_id] = purpose
         send(dict(id=next_id, method=method, params=params))
 
-    def response(connection, status):
+    def response(connection, status, receipt=None):
+        server_display_event(options, "notify_" + status, receipt=receipt)
         try:
             connection.sendall(json.dumps(dict(run=run_id, status=status)).encode() + b"\n")
         except OSError:
@@ -1758,6 +1777,16 @@ def execute_updates(options, item, target, executable, source):
                                 or sid is None):
                             response(connection, "rejected")
                             continue
+                        receipt = None
+                        if "request_id" in request or "target_request_id" in request:
+                            try:
+                                if session_id(request.get("target_request_id")) != getattr(options, "request_id", None):
+                                    raise ValueError()
+                                receipt = dict(request_id=session_id(request.get("request_id")),
+                                               target_request_id=session_id(request.get("target_request_id")))
+                            except ValueError:
+                                response(connection, "rejected")
+                                continue
                         ticket = tickets.pop(connection)
                         if request.get("ticket") != ticket or ticket < accepted_ticket:
                             response(connection, "stale")
@@ -1770,7 +1799,9 @@ def execute_updates(options, item, target, executable, source):
                             continue
                         seen.add(digest)
                         identifier = str(uuid.uuid4())
-                        pending[identifier] = dict(initial=False, ack=False)
+                        if receipt is not None:
+                            receipt.update(body_sha256=digest, message_id=identifier)
+                        pending[identifier] = dict(initial=False, ack=False, receipt=receipt)
                         text = ("現在の作業への追加・変更指示です。既完了の作業や副作用を無条件に繰り返さず、"
                                 "現在の対象・権限内で適用してください。以下は更新後のIssue本文原文です。\n\n"
                                 + request["body"] + REPORT_CONTRACT.decode())
@@ -1782,7 +1813,7 @@ def execute_updates(options, item, target, executable, source):
                             send(dict(type="user", uuid=identifier, session_id=sid,
                                                        parent_tool_use_id=None,
                                                        message=dict(role="user", content=text)))
-                        response(connection, "received")
+                        response(connection, "received", receipt)
                     except (OSError, ValueError, TypeError):
                         response(connection, "unknown")
                         raise Refused("Update delivery unconfirmed") from None
@@ -1816,6 +1847,8 @@ def execute_updates(options, item, target, executable, source):
                                 raise Refused("Unknown Codex response request ID ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             if "error" in event:
+                                if purpose in pending and not pending[purpose].get("initial"):
+                                    server_display_event(options, "notify_rejected", receipt=pending[purpose].get("receipt"))
                                 codex_error_diagnostic(item, "Codex request rejected", event["error"], issue=issue)
                                 raise Refused("Codex explicitly rejected the request ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
@@ -1843,6 +1876,8 @@ def execute_updates(options, item, target, executable, source):
                             else:
                                 if result.get("turnId") != turn_id:
                                     raise Refused("Update receipt turn mismatch")
+                                if not pending[purpose]["ack"]:
+                                    server_display_event(options, "notify_ack", receipt=pending[purpose].get("receipt"))
                                 pending[purpose]["ack"] = True
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                             continue
@@ -1983,6 +2018,8 @@ def execute_updates(options, item, target, executable, source):
                             identifier = claude_replay_receipt(event, pending, sid)
                             if identifier is None:
                                 continue
+                            if not pending[identifier]["initial"] and not pending[identifier]["ack"]:
+                                server_display_event(options, "notify_ack", receipt=pending[identifier].get("receipt"))
                             pending[identifier]["ack"] = True
                             if not pending[identifier]["initial"]:
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
@@ -2214,12 +2251,14 @@ REQUEST_PREFIX = "ISSUE_RUNNER_REQUEST:"
 STATE_PREFIX = "ISSUE_RUNNER_STATE:"
 
 
-def server_display_event(options, event, item=None, outcome=None):
-    """表示専用の固定値だけを匿名パイプへ渡し、失敗を実行結果へ反映しない。"""
+def server_display_event(options, event, item=None, outcome=None, *, receipt=None):
+    """固定イベントと受領照合用の識別子だけを匿名パイプへ渡す。"""
     descriptor = getattr(options, "server_event_fd", None)
     if descriptor is None:
         return
     row = dict(event=event, at=time.monotonic_ns(), time=datetime.now().astimezone().strftime("%H:%M"))
+    if receipt is not None:
+        row.update(receipt)
     if item is not None:
         work = item.get("work_result")
         posting = item.get("posting")
@@ -2379,29 +2418,63 @@ def exclusive_conflict(left, right):
 def server_request(text, repo, number):
     """許可された操作と固定型の引数だけを受け付け、シェル文字列を解釈しない。"""
     row = server_json(text, REQUEST_PREFIX)
-    common = {"schema_version", "request_id", "issue", "action", "body_sha256"}
+    common = {"schema_version", "request_id", "issue", "action"}
     action = row.get("action")
     if action in ("start", "resume"):
-        required = common | {"cli", "mode"} | ({"session_id"} if action == "resume" else set())
+        required = common | {"body_sha256", "cli", "mode"} | ({"session_id"} if action == "resume" else set())
         allowed = required | {"model", "effort", "exclusive_with"}
         exclusive_issues(row)
         if row.get("cli") not in LABELS or row.get("mode") not in ("review", "implement"):
             raise ValueError()
-        for key in ("model", "effort"):
-            if key in row and not valid_cli_value(row[key]):
-                raise ValueError()
         if action == "resume":
             row["session_id"] = session_id(row.get("session_id"))
-    elif action == "notify":
-        required = allowed = common | {"target_request_id"}
+    elif action in ("notify", "update", "cancel"):
+        required = common | {"target_request_id"}
+        if action != "cancel":
+            required |= {"body_sha256"}
+        if action == "update":
+            required |= {"exclusive_with"}
+            exclusive_issues(row)
+        allowed = required | ({"model", "effort"} if action == "update" else set())
         row["target_request_id"] = session_id(row.get("target_request_id"))
     else:
         raise ValueError()
+    for key in ("model", "effort"):
+        if key in row and not valid_cli_value(row[key]):
+            raise ValueError()
     if (not required <= row.keys() or row.keys() - allowed or row.get("issue") != f"{repo}#{number}"
-            or not isinstance(row.get("body_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"])):
+            or action != "cancel" and (not isinstance(row.get("body_sha256"), str)
+                                      or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"]))):
         raise ValueError()
     row["request_id"] = session_id(row.get("request_id"))
+    if row.get("target_request_id") == row["request_id"]:
+        raise ValueError()
     return row
+
+
+def matching_state(rows, expected, repo, author_id):
+    """同一段階の記録を全件照合し、未編集の原文一件だけを確定とする。"""
+    text = STATE_PREFIX + " " + json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
+    matches = {}
+    for comment in rows:
+        if comment["user"]["id"] != author_id or not comment["body"].startswith(STATE_PREFIX):
+            continue
+        row = server_json(comment["body"], STATE_PREFIX)
+        stages = ("updated", "cancelled", "rejected") if expected["state"] in ("updated", "cancelled", "rejected") else (expected["state"],)
+        if row.get("request_id") == expected["request_id"] and row.get("state") in stages:
+            matches[comment["id"]] = comment
+    if len(matches) != 1:
+        return False
+    comment = next(iter(matches.values()))
+    return (comment["body"] == text and comment["created_at"] == comment["updated_at"]
+            and comment_identity(comment, repo) == issue_ref(expected["issue"])[1])
+
+
+def replacement_request(original, update):
+    """実行の不変項目を継承し、可変項目は省略を含めて完全に置き換える。"""
+    request = {k: v for k, v in original.items() if k not in ("model", "effort", "exclusive_with", "body_sha256", "request_id")}
+    request.update({k: update[k] for k in ("request_id", "body_sha256", "exclusive_with", "model", "effort") if k in update})
+    return request
 
 
 def comment_identity(row, repo):
@@ -2498,9 +2571,10 @@ class ServerAPI:
         self.failures = 0
         return value, headers
 
-    def comments(self, since=None):
+    def comments(self, since=None, *, number=None):
         """全ページの取得が終わるまで、取得位置や要求索引を確定しない。"""
-        base = f"/repos/{self.target.repo}/issues/comments"
+        suffix = f"/issues/{number}/comments" if number is not None else "/issues/comments"
+        base = f"/repos/{self.target.repo}" + suffix
         query = dict(per_page=100, sort="created", direction="asc")
         if since:
             query["since"] = since
@@ -2519,7 +2593,9 @@ class ServerAPI:
                 if not isinstance(row, dict):
                     raise Refused("Invalid GitHub comment row")
                 if isinstance(row.get("body"), str) and row["body"].startswith((REQUEST_PREFIX, STATE_PREFIX)):
-                    comment_identity(row, self.target.repo)
+                    destination = comment_identity(row, self.target.repo)
+                    if number is not None and destination != number:
+                        raise Refused("GitHub comment destination mismatch")
                     rows.append(row)
             try:
                 date = parsedate_to_datetime(headers["date"])
@@ -2536,7 +2612,7 @@ class ServerAPI:
                 if parsed.scheme != "https" or parsed.netloc != "api.github.com" or parsed.fragment:
                     raise Refused("GitHub pagination destination mismatch")
                 if parsed.path != base:
-                    numeric = re.fullmatch(r"/repositories/([1-9][0-9]*)/issues/comments", parsed.path)
+                    numeric = re.fullmatch(r"/repositories/([1-9][0-9]*)" + re.escape(suffix), parsed.path)
                     if not numeric:
                         raise Refused("GitHub pagination destination mismatch")
                     if self.repository_id is None:
@@ -2577,6 +2653,10 @@ class ServerIndex:
         self.repo, self.author_id = repo, author_id
         self.seen = set()
         self.requests = set()
+        self.request_rows = {}
+        self.management = {}
+        self.notification_states = {}
+        self.receipts = {}
         self.prepared = {}
         self.ended = set()
 
@@ -2592,12 +2672,25 @@ class ServerIndex:
         rid = session_id(row.get("request_id"))
         repo, number = issue_ref(row.get("issue", ""))
         state = row.get("state")
+        if state in ("updated", "cancelled", "rejected"):
+            self.control_state(row)
+            return
         extra = ({"action", "body_sha256", "target_request_id", "exclusive_with"} if state == "prepared" else
-                 {"runner_exit", "notification"} if state == "finished" else set())
+                 {"runner_exit", "notification"} if state == "finished" else
+                 {"notification", "target_request_id", "body_sha256", "message_id"} if state == "receipt" else set())
         if (row.keys() - common - extra or not common <= row.keys() or repo != self.repo
                 or row["issue"] != f"{repo}#{number}" or type(row.get("schema_version")) is not int or row["schema_version"] != 1):
             raise ValueError()
         if state == "prepared":
+            if rid in self.ended and rid not in self.prepared:
+                raise ValueError()
+            if rid in self.request_rows:
+                known = self.request_rows[rid]
+                if (known["issue"] != row["issue"] or known["action"] != row.get("action")
+                        or known["body_sha256"] != row.get("body_sha256")
+                        or known.get("exclusive_with", []) != row.get("exclusive_with", [])
+                        or known.get("target_request_id") != row.get("target_request_id")):
+                    raise ValueError()
             if row.get("action") not in ("start", "resume", "notify") or not isinstance(row.get("body_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"]):
                 raise ValueError()
             if row["action"] == "notify":
@@ -2612,6 +2705,24 @@ class ServerIndex:
                 raise ValueError()
             self.prepared[rid] = row
             self.requests.add(rid)
+        elif state == "receipt":
+            prepared = self.prepared.get(rid, {})
+            initial = self.notification_states.get(rid, {})
+            if (prepared.get("action") != "notify" or initial.get("notification") not in ("received", "unknown")
+                    or row["issue"] != prepared["issue"]
+                    or row.get("target_request_id") != prepared["target_request_id"]
+                    or row.get("body_sha256") != prepared["body_sha256"]
+                    or row.get("notification") not in ("ack", "rejected", "unknown")):
+                raise ValueError()
+            if "message_id" in row:
+                message_id = session_id(row["message_id"])
+                if any(other_id != rid and other.get("message_id") == message_id for other_id, other in self.receipts.items()):
+                    raise ValueError()
+            elif row["notification"] == "ack":
+                raise ValueError()
+            if rid in self.receipts and self.receipts[rid] != row:
+                raise ValueError()
+            self.receipts[rid] = row
         elif state in ("finished", "resolved"):
             if rid not in self.prepared or row["issue"] != self.prepared[rid]["issue"]:
                 raise ValueError()
@@ -2619,13 +2730,58 @@ class ServerIndex:
                 if self.prepared[rid]["action"] == "notify":
                     if set(row) != common | {"notification"} or row["notification"] not in ("received", "ack", "duplicate", "rejected", "stale", "unknown", "not_delivered"):
                         raise ValueError()
+                    if rid in self.notification_states and self.notification_states[rid] != row:
+                        raise ValueError()
+                    self.notification_states[rid] = row
                 elif set(row) != common | {"runner_exit"} or type(row["runner_exit"]) is not int:
                     raise ValueError()
             self.ended.add(rid)
         else:
             raise ValueError()
 
+    def control_state(self, row):
+        """一つの確定記録で旧IDを終端にし、更新後IDだけを実行可能にする。"""
+        state, action = row.get("state"), row.get("action")
+        rid, target_id = session_id(row.get("request_id")), session_id(row.get("target_request_id"))
+        _, number = issue_ref(row.get("issue", ""))
+        command = {k: v for k, v in row.items() if k not in ("state", "reason")}
+        server_request(REQUEST_PREFIX + json.dumps(command), self.repo, number)
+        if (action not in ("update", "cancel") or state not in ("updated", "cancelled", "rejected")
+                or state != "rejected" and state != {"update": "updated", "cancel": "cancelled"}[action]
+                or state == "rejected" and row.get("reason") not in ("target_not_pending", "target_issue_mismatch", "target_not_eligible")):
+            raise ValueError()
+        if state != "rejected" and "reason" in row:
+            raise ValueError()
+        if rid in self.management:
+            if row != self.management[rid]:
+                raise ValueError()
+            return
+        if rid in self.prepared:
+            raise ValueError()
+        original = self.request_rows.get(rid)
+        if original is not None and original != command:
+            raise ValueError()
+        target = self.request_rows.get(target_id)
+        if state != "rejected":
+            if (target is None or target["action"] not in ("start", "resume") or target["issue"] != row["issue"]
+                    or target_id in self.prepared or target_id in self.ended or rid in self.prepared or rid in self.ended):
+                raise ValueError()
+            self.ended.add(target_id)
+            if state == "updated":
+                self.request_rows[rid] = replacement_request(target, command)
+        if state != "updated":
+            self.ended.add(rid)
+        self.management[rid] = row
+        self.requests.add(rid)
+
     def ingest(self, rows, cutoff):
+        """全取得分を一括確定し、不正な後続記録による先行要求の消失を防ぐ。"""
+        staged = copy.deepcopy(self)
+        pending = staged._ingest(rows, cutoff)
+        self.__dict__.update(staged.__dict__)
+        return pending
+
+    def _ingest(self, rows, cutoff):
         """既存要求を索引化し、受付開始後の未編集の新着要求だけを返す。"""
         pending = []
         for row in sorted(rows, key=lambda r: (r["created_at"], r["id"])):
@@ -2652,6 +2808,7 @@ class ServerIndex:
                     self.requests.add(rid)
                     if row["updated_at"] != row["created_at"]:
                         raise ValueError()
+                    self.request_rows[rid] = request
                     if row["created_at"] > cutoff:
                         pending.append(request)
                 except (ValueError, TypeError, RecursionError):
@@ -2665,6 +2822,8 @@ class IssueServer:
     def __init__(self, options, target, api, index):
         self.options, self.target, self.api, self.index = options, target, api, index
         self.waiting = deque()
+        self.pending_control = None
+        self.notifications = {}
         self.running = {}
         self.stopping = False
         self.stop_requests = 0
@@ -2715,16 +2874,188 @@ class IssueServer:
             raise Refused("Request rejected: target must be the matching OPEN Issue, not a PR")
         return True
 
+    def event(self, request, label):
+        """管理側で確定した固定ラベルだけをイベント行へ追加する。"""
+        if self.console:
+            self.console.event(issue_ref(request["issue"])[1], label,
+                               datetime.now().astimezone().strftime("%H:%M"), time.monotonic_ns())
+
+    def commit_control(self):
+        """完全読戻ししたSTATEと待機列の変更を、同じ冪等処理で確定する。"""
+        operation = self.pending_control
+        row, command = operation["row"], operation["command"]
+        self.index.state(row)
+        if not self.stopping and row["state"] != "rejected":
+            waiting = deque()
+            for request in self.waiting:
+                if request["request_id"] == command["target_request_id"]:
+                    if row["state"] == "updated":
+                        waiting.append(replacement_request(request, command))
+                else:
+                    waiting.append(request)
+            self.waiting = waiting
+        label = {"updated": "Updated", "cancelled": "Cancelled", "rejected": "Control REJECTED"}[row["state"]]
+        runner_line(label + ": request " + command["request_id"] + "; target " + command["target_request_id"]
+                    + ("; " + row["reason"] if row["state"] == "rejected" else ""),
+                    "⚠️" if row["state"] == "rejected" else "ℹ️", issue=command["issue"])
+        self.event(command, label)
+        self.pending_control = None
+
+    def reconcile_control(self, rows):
+        """不明な書込みは同じIDの未編集原文全体を照合し、再投稿しない。"""
+        if self.pending_control is None:
+            return
+        operation = self.pending_control
+        if matching_state(rows, operation["row"], self.target.repo, self.index.author_id):
+            self.commit_control()
+
+    def controls(self):
+        """取得済みの管理要求を投稿順に確定し、実行枠や排他待ちから分離する。"""
+        if self.pending_control:
+            if time.monotonic() >= max(self.api.retry_at, self.pending_control["check_at"]):
+                self.pending_control["check_at"] = time.monotonic() + self.options.poll_interval
+                try:
+                    rows, _ = self.api.comments(number=issue_ref(self.pending_control["command"]["issue"])[1])
+                    self.reconcile_control(rows)
+                except (Refused, OSError, ValueError, TypeError) as exc:
+                    runner_line("Control record remains UNKNOWN: " + error_text(exc) + "; no automatic repost", "⚠️", issue="runner")
+            if self.pending_control:
+                return
+        while not self.stopping and time.monotonic() >= self.api.retry_at:
+            position = next((i for i, request in enumerate(self.waiting) if request["action"] in ("update", "cancel")), None)
+            if position is None:
+                return
+            command = self.waiting[position]
+            target = next((request for request in list(self.waiting)[:position]
+                           if request["request_id"] == command["target_request_id"] and request["action"] in ("start", "resume")), None)
+            reason = None
+            if (target is None or target["request_id"] in self.index.prepared or target["request_id"] in self.index.ended):
+                reason = "target_not_pending"
+            elif target["issue"] != command["issue"]:
+                reason = "target_issue_mismatch"
+            else:
+                try:
+                    if not self.eligible(command):
+                        reason = "target_not_eligible"
+                except Refused:
+                    # 通信失敗時には要求を残し、対象も起動しない。
+                    if self.api.retry_at > time.monotonic():
+                        return
+                    reason = "target_not_eligible"
+            if self.stopping:
+                return
+            del self.waiting[position]
+            state = "rejected" if reason else "updated" if command["action"] == "update" else "cancelled"
+            row = {**command, "state": state}
+            if reason:
+                row["reason"] = reason
+            self.pending_control = dict(command=command, row=row, check_at=time.monotonic() + self.options.poll_interval)
+            try:
+                self.api.record(row)
+            except (Refused, OSError, ValueError, TypeError) as exc:
+                runner_line("Control record UNKNOWN: " + error_text(exc) + "; target held; no automatic repost", "⚠️", issue=command["issue"])
+                self.event(command, "Control UNKNOWN")
+                return
+            self.commit_control()
+
+    def notification_event(self, worker, row):
+        """当回の子と通知要求・本文SHA・CLI入力UUIDを照合し、受領だけを確定する。"""
+        rid = session_id(row["request_id"])
+        message_id = session_id(row["message_id"])
+        entry = self.notifications.get(rid)
+        if entry is None:
+            known = self.index.receipts.get(rid)
+            if (known and known["issue"] == worker["request"]["issue"]
+                    and known["target_request_id"] == row["target_request_id"] == worker["request"]["request_id"]
+                    and known["body_sha256"] == row["body_sha256"] and known.get("message_id") == message_id
+                    and row["event"] in ("notify_received", "notify_" + known["notification"])):
+                return False
+        if (entry is None or entry["request"]["target_request_id"] != worker["request"]["request_id"]
+                or entry["request"]["issue"] != worker["request"]["issue"]
+                or row["target_request_id"] != worker["request"]["request_id"]
+                or row["body_sha256"] != entry["request"]["body_sha256"]
+                or entry.get("message_id") not in (None, message_id)):
+            raise ValueError()
+        for other_id, other in self.notifications.items():
+            if other_id != rid and other.get("message_id") == message_id:
+                raise ValueError()
+        if any(other_id != rid and other.get("message_id") == message_id for other_id, other in self.index.receipts.items()):
+            raise ValueError()
+        stage = row["event"].removeprefix("notify_")
+        if stage not in ("received", "ack", "rejected"):
+            raise ValueError()
+        final = entry.get("final")
+        if final is not None and stage in ("ack", "rejected") and final != stage:
+            raise ValueError()
+        duplicate = stage in entry["observed"]
+        entry["observed"].add(stage)
+        entry["message_id"] = message_id
+        if stage in ("ack", "rejected"):
+            entry["final"] = stage
+        return not duplicate
+
+    def notification_records(self):
+        """受付と最終受領の二段階だけを処理し、停止時も既知の受領を残す。"""
+        for _ in range(2):
+            self._notification_records()
+
+    def _notification_records(self):
+        """CLI受領は非同期に回収し、結果不明の記録は照会だけで解決する。"""
+        for rid, entry in list(self.notifications.items()):
+            request = entry["request"]
+            if entry.get("row") is None:
+                if not entry.get("initial_confirmed") or entry.get("final") is None:
+                    continue
+                row = dict(schema_version=1, request_id=rid, issue=request["issue"], state="receipt",
+                           target_request_id=request["target_request_id"], body_sha256=request["body_sha256"],
+                           notification=entry["final"])
+                if entry.get("message_id"):
+                    row["message_id"] = entry["message_id"]
+                entry.update(row=row, attempted=False)
+            if time.monotonic() < max(self.api.retry_at, entry.get("check_at", 0)):
+                continue
+            row = entry["row"]
+            try:
+                if entry.get("attempted"):
+                    rows, _ = self.api.comments(number=issue_ref(request["issue"])[1])
+                    if not matching_state(rows, row, self.target.repo, self.index.author_id):
+                        entry["check_at"] = time.monotonic() + self.options.poll_interval
+                        continue
+                else:
+                    entry["attempted"] = True
+                    self.api.record(row)
+                self.index.state(row)
+            except (Refused, OSError, ValueError, TypeError) as exc:
+                entry["check_at"] = time.monotonic() + self.options.poll_interval
+                runner_line("Notification record UNKNOWN: " + error_text(exc) + "; no automatic repost", "⚠️", issue=request["issue"])
+                continue
+            entry.update(row=None, attempted=False, check_at=0)
+            if row["state"] == "finished" and row["notification"] in ("received", "unknown"):
+                entry["initial_confirmed"] = True
+            else:
+                del self.notifications[rid]
+
     def dispatch(self):
         """通知は実行枠と分離し、競合するIssueの実行は終端後まで待つ。"""
+        self.controls()
+        held = {request["target_request_id"] for request in self.waiting if request["action"] in ("update", "cancel")}
+        if self.pending_control:
+            held.add(self.pending_control["command"]["target_request_id"])
         deferred = deque()
+        waiting_execution = False
         while self.waiting and not self.stopping and time.monotonic() >= self.api.retry_at:
             request = self.waiting.popleft()
             rid = request["request_id"]
             repo, number = issue_ref(request["issue"])
+            if request["action"] in ("update", "cancel"):
+                deferred.append(request)
+                continue
+            if rid in self.index.ended and rid not in held:
+                continue
             if request["action"] != "notify":
                 busy = any(exclusive_conflict(request, w["request"]) for w in self.running.values())
-                if deferred or busy or len(self.running) >= self.options.max_running:
+                if waiting_execution or rid in held or busy or len(self.running) >= self.options.max_running:
+                    waiting_execution = True
                     deferred.append(request)
                     continue
                 if blocked := self.index.blocked(request):
@@ -2736,8 +3067,6 @@ class IssueServer:
                 fields = dict(action=request["action"], body_sha256=request["body_sha256"])
                 if request["action"] == "notify":
                     worker = self.running.get(request["target_request_id"])
-                    if worker is None or worker["request"]["issue"] != request["issue"] or worker["proc"].poll() is not None:
-                        raise Refused("Request rejected: notification target is not a running managed Runner")
                     fields["target_request_id"] = request["target_request_id"]
                 elif "exclusive_with" in request:
                     fields["exclusive_with"] = request["exclusive_with"]
@@ -2745,14 +3074,22 @@ class IssueServer:
                 if self.stopping:
                     continue
                 if request["action"] == "notify":
-                    result = {}
+                    entry = dict(request=request, observed=set(), final=None)
+                    self.notifications[rid] = entry
+                    result = {"status": "not_delivered"}
                     try:
+                        if worker is None or worker["request"]["issue"] != request["issue"] or worker["proc"].poll() is not None:
+                            raise Refused("Request rejected: notification target is not a running managed Runner")
                         notify_update(argparse.Namespace(number=number), self.target, expected_pid=worker["proc"].pid,
-                                      expected_sha=request["body_sha256"], result=result,
+                                      expected_sha=request["body_sha256"], result=result, request_id=rid,
+                                      target_request_id=request["target_request_id"],
                                       fetch_body=lambda target, number: self.api.call(lambda: read_issue(target, number)))
                     except (Refused, OSError, ValueError) as exc:
                         runner_line(error_text(exc), "⚠️", issue=request["issue"])
-                    self.record(request, "finished", notification=result.get("status", "unknown"))
+                    status = result.get("status", "unknown")
+                    entry["row"] = dict(schema_version=1, request_id=rid, issue=request["issue"], state="finished", notification=status)
+                    if status == "not_delivered":
+                        self.event(request, "Notify NOT_DELIVERED")
                     continue
                 args = [sys.executable, "-B", str(Path(__file__).resolve()), request["issue"],
                         "--cli", request["cli"], "--mode", request["mode"], "--request-id", rid,
@@ -2837,6 +3174,10 @@ class IssueServer:
             if code is None or not proc.stdout.closed or not worker["channel"].closed:
                 continue
             del self.running[rid]
+            for entry in self.notifications.values():
+                if entry["request"]["target_request_id"] == rid and entry.get("final") is None:
+                    entry["final"] = "unknown"
+                    self.event(entry["request"], "Notify UNKNOWN")
             if self.console:
                 row = worker["end"]
                 label = "UNKNOWN"
@@ -2857,16 +3198,17 @@ class IssueServer:
     def display_events(self, worker, chunk, *, eof=False):
         """表示通知は検査済み固定項目だけを採用し、実行や投稿の判定には使わない。"""
         data = worker["event_buffer"] + chunk
-        if len(data) > 4096:
-            worker["event_invalid"] = True
-            worker["event_buffer"] = b""
-            return
         lines = data.split(b"\n")
         worker["event_buffer"] = lines.pop()
+        if len(worker["event_buffer"]) > 4096:
+            worker["event_invalid"] = True
+            worker["event_buffer"] = b""
         if eof and worker["event_buffer"]:
             worker["event_invalid"] = True
         for raw in lines:
             try:
+                if len(raw) > 4096:
+                    raise ValueError()
                 row = json.loads(raw, object_pairs_hook=unique_json)
                 basic = {"event", "at", "time"}
                 if (not isinstance(row, dict) or type(row.get("at")) is not int or row["at"] < 1
@@ -2876,6 +3218,17 @@ class IssueServer:
                     if not worker["started"] and self.console:
                         self.console.event(issue_ref(worker["request"]["issue"])[1], "Started", row["time"], row["at"])
                     worker["started"] = True
+                elif row.get("event") in ("notify_received", "notify_ack", "notify_duplicate", "notify_rejected", "notify_stale", "notify_unknown"):
+                    identity = {"request_id", "target_request_id", "body_sha256", "message_id"}
+                    if set(row) == basic | identity:
+                        if not self.notification_event(worker, row):
+                            continue
+                    elif set(row) != basic:
+                        raise ValueError()
+                    labels = dict(notify_received="Notify ACCEPTED", notify_ack="Notify ACK", notify_duplicate="Notify DUPLICATE",
+                                  notify_rejected="Notify REJECTED", notify_stale="Notify STALE", notify_unknown="Notify UNKNOWN")
+                    if self.console:
+                        self.console.event(issue_ref(worker["request"]["issue"])[1], labels[row["event"]], row["time"], row["at"])
                 elif (row.get("event") == "ended" and set(row) == basic | {"work", "cli", "posting", "launched", "valid", "exit"}
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
                       and row["cli"] in ("PASS", "FAIL") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
@@ -2885,7 +3238,7 @@ class IssueServer:
                     worker["end"] = row
                 else:
                     raise ValueError()
-            except (ValueError, TypeError, RecursionError):
+            except (ValueError, TypeError, KeyError, RecursionError):
                 worker["event_invalid"] = True
 
 
@@ -2945,6 +3298,9 @@ def run_server(options):
             if not server.stopping:
                 server.dispatch()
             server.collect(0.2)
+            server.notification_records()
+        for entry in server.notifications.values():
+            runner_line("Notification receipt record unconfirmed; check STATE records and saved conversation; no automatic resend", "⚠️", issue=entry["request"]["issue"])
         server.show_stop()
         runner_line("Finished: server | ✅ Stopped; check UNKNOWN records before manual operation", "🏁", issue="runner")
         return 0

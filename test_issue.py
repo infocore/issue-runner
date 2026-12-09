@@ -1936,6 +1936,10 @@ while True:
   if control.get("startup_notice") == method:
    emit(dict(method="mcpServer/startupStatus/updated",params=dict(threadId=sid,name="fixture",status="starting")))
   response_id=True if control.get("boolean_response_id") else 999999 if control.get("wrong_response_id") else row["id"]
+  if method=="turn/steer" and control.get("lost_update_ack"):continue
+  if method=="turn/steer" and control.get("reject_update"):
+   emit(dict(id=response_id,error=dict(code=-32000,message="fixture steer refused")));continue
+  if method=="turn/steer" and control.get("wrong_update_turn"):result["turnId"]="other-turn"
   emit(dict(id=response_id,result=None if control.get("bad_result") else result))
   if method=="turn/start" and control.get("bad_params"):
    emit(dict(method="error",params=None))
@@ -1971,7 +1975,8 @@ while True:
   init_sid="22222222-2222-4222-8222-222222222222" if users and control.get("wrong_init") else sid
   emit(dict(type="system",subtype="init",session_id=init_sid))
   users.append(row["uuid"])
-  if not control.get("lost_ack"):emit(dict(type="user",isReplay=True,uuid=row["uuid"],session_id=sid))
+  if not control.get("lost_ack") and not (control.get("lost_update_ack") and len(users)>1):
+   emit(dict(type="user",isReplay=True,uuid=row["uuid"],session_id=sid))
   if control.get("extra_replay"):
    extra=dict(type="user",isReplay=True,isSynthetic=control["extra_replay"]=="synthetic",
              uuid="22222222-2222-4222-8222-222222222222",session_id=sid,parent_tool_use_id=None,
@@ -2960,8 +2965,13 @@ with (p/"server-lock").open("a") as lock:
    value={**value,"body":value["body"]+"wrong"}
  elif path.startswith("repos/fixture/one/issues/"):
   number=int(path.split("/")[4])
-  if post:
+  if not post and path.endswith("/comments"):
+   value=[r for r in data["comments"] if r["issue_url"].endswith("/"+str(number))]
+  elif post:
    value=comment(number,json.load(sys.stdin)["body"]);status=201
+   if data.get("lost_control") and value["body"].startswith("ISSUE_RUNNER_STATE:") and json.loads(value["body"].partition(":")[2]).get("state") in ("updated","cancelled","receipt"):
+    print("HTTP/2 503 Unavailable\r\nRetry-After: 60\r\n\r\n{}")
+    sys.exit(1)
    if data.get("lost_prepared") and value["body"].startswith("ISSUE_RUNNER_STATE:") and json.loads(value["body"].partition(":")[2]).get("state")=="prepared":
     print("HTTP/2 503 Unavailable\r\nRetry-After: 60\r\n\r\n{}")
     sys.exit(1)
@@ -3313,6 +3323,364 @@ class ServerDisplay(unittest.TestCase):
                 subprocess.run([*command,"-X","quit"],env=env,capture_output=True,timeout=5)
 
 
+def management_request(identifier, target, *, action="update", **fields):
+    row = dict(schema_version=1, request_id=server_request_row(identifier)["request_id"],
+               issue=target["issue"], action=action, target_request_id=target["request_id"])
+    if action == "update":
+        row.update(body_sha256=target["body_sha256"], exclusive_with=[])
+    row.update(fields)
+    return row
+
+
+class PendingControls(unittest.TestCase):
+    def server(self, requests):
+        index=ISSUE.ServerIndex(REPO,7)
+        waiting=index.ingest([server_comment(r,n) for n,r in enumerate(requests,1)],"2026-12-09T00:00:00Z")
+        api=mock.Mock(retry_at=0)
+        api.record.return_value=None
+        server=ISSUE.IssueServer(SimpleNamespace(poll_interval=30,exclude_issue=[]),ISSUE.Workspace(REPO,"/tmp",False),api,index)
+        server.waiting.extend(waiting);server.console=mock.Mock()
+        self.addCleanup(server.selector.close)
+        return server
+
+    def control(self, server):
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"eligible",return_value=True):
+            server.controls()
+
+    def test_control_fields_are_exact_and_defaults_remove_explicit_values(self):
+        original=server_request_row(action="resume",session_id=SID,cli="claude",model="old",effort="high",exclusive_with=[2])
+        update=management_request(2,original)
+        for row in (update,management_request(3,original,action="cancel")):
+            self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1),row)
+        replacement=ISSUE.replacement_request(original,update)
+        self.assertEqual(replacement["action"],"resume");self.assertEqual(replacement["session_id"],SID)
+        self.assertEqual(replacement["cli"],"claude");self.assertNotIn("model",replacement);self.assertNotIn("effort",replacement)
+        self.assertEqual(replacement["exclusive_with"],[]);self.assertNotIn("target_request_id",replacement)
+        bad=[{**update,"model":None},{**update,"effort":None},{**update,"exclusive_with":None},
+             {**update,"cli":"codex"},{**update,"session_id":SID},{**update,"mode":"implement"},
+             {**update,"issue":"other/repo#1"},{**update,"target_request_id":update["request_id"]},
+             {k:v for k,v in update.items() if k!="exclusive_with"},
+             {**management_request(3,original,action="cancel"),"body_sha256":"a"*64}]
+        for row in bad:
+            with self.subTest(row=row),self.assertRaises((ValueError,TypeError)):
+                ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1)
+
+    def test_same_poll_chained_update_cancel_preserves_fifo_and_retires_ids(self):
+        first=server_request_row();second=server_request_row(2,2)
+        update=management_request(3,first,model="fixture",effort="low",exclusive_with=[18])
+        newer=management_request(4,{**first,"request_id":update["request_id"]})
+        cancel=management_request(5,{**first,"request_id":newer["request_id"]},action="cancel")
+        server=self.server([first,second,update,newer,cancel]);self.control(server)
+        self.assertEqual(list(server.waiting),[second]);self.assertEqual(server.api.record.call_count,3)
+        self.assertTrue({first["request_id"],update["request_id"],newer["request_id"],cancel["request_id"]}<=server.index.ended)
+        self.assertEqual([c.args[1] for c in server.console.event.call_args_list],["Updated","Updated","Cancelled"])
+        for rid in (first["request_id"],update["request_id"],newer["request_id"],cancel["request_id"]):
+            row=dict(schema_version=1,request_id=rid,issue=first["issue"],state="prepared",action="start",body_sha256=first["body_sha256"])
+            with self.assertRaises(ValueError):server.index.state(row)
+
+    def test_update_keeps_slot_and_immutable_values(self):
+        first=server_request_row(action="resume",session_id=SID,cli="claude",model="old",effort="high")
+        second=server_request_row(2,2);update=management_request(3,first,body_sha256="b"*64,model="new",effort="low")
+        server=self.server([first,second,update]);self.control(server)
+        changed=server.waiting[0]
+        self.assertEqual(changed,ISSUE.replacement_request(first,update));self.assertEqual(server.waiting[1],second)
+        self.assertEqual(changed["session_id"],SID);self.assertEqual(changed["mode"],first["mode"])
+        server.index.state(dict(schema_version=1,request_id=changed["request_id"],issue=changed["issue"],state="prepared",action="resume",body_sha256=changed["body_sha256"],exclusive_with=[]))
+
+    def test_nonpending_old_cancelled_wrong_issue_and_future_targets_are_rejected(self):
+        first=server_request_row();cancel=management_request(2,first,action="cancel")
+        late=management_request(3,first);wrong=management_request(5,server_request_row(4,4),issue=f"{REPO}#1")
+        future=management_request(6,server_request_row(7,7))
+        server=self.server([first,cancel,late,server_request_row(4,4),wrong,future,server_request_row(7,7)])
+        self.control(server)
+        self.assertEqual([r["request_id"] for r in server.waiting],[server_request_row(4)["request_id"],server_request_row(7)["request_id"]])
+        rows=[c.args[0] for c in server.api.record.call_args_list]
+        self.assertEqual([r["state"] for r in rows],["cancelled","rejected","rejected","rejected"])
+        self.assertEqual([r.get("reason") for r in rows[1:]],["target_not_pending","target_issue_mismatch","target_not_pending"])
+
+    def test_prepared_finished_and_running_targets_never_change(self):
+        for ended in (False,True):
+            first=server_request_row();update=management_request(2,first)
+            server=self.server([first,update])
+            prepared=dict(schema_version=1,request_id=first["request_id"],issue=first["issue"],state="prepared",action="start",body_sha256=first["body_sha256"])
+            server.index.state(prepared)
+            if ended:server.index.state(dict(schema_version=1,request_id=first["request_id"],issue=first["issue"],state="finished",runner_exit=0))
+            self.control(server)
+            self.assertEqual(server.api.record.call_args.args[0]["reason"],"target_not_pending")
+            self.assertEqual(server.waiting[0],first)
+        server=self.server([update]);server.running[first["request_id"]]=dict(request=first)
+        self.control(server);self.assertEqual(server.api.record.call_args.args[0]["reason"],"target_not_pending")
+
+    def test_unknown_write_holds_all_control_targets_without_reposting(self):
+        first=server_request_row();second=server_request_row(2,2)
+        update=management_request(3,first);cancel=management_request(4,second,action="cancel")
+        server=self.server([first,second,update,cancel]);server.api.record.side_effect=ISSUE.Refused("lost receipt")
+        self.control(server)
+        self.assertEqual(list(server.waiting),[first,second,cancel]);self.assertIsNotNone(server.pending_control)
+        server.pending_control["check_at"]=0;server.api.comments.return_value=([],0)
+        self.control(server);self.assertEqual(server.api.record.call_count,1)
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"eligible",return_value=True),mock.patch.object(ISSUE.subprocess,"Popen") as start:
+            server.options.max_running=2;server.dispatch();start.assert_not_called()
+        self.assertEqual(list(server.waiting),[first,second,cancel])
+        row=server.pending_control["row"];record=server_comment(row,99,state=True)
+        for bad in ({**record,"body":record["body"]+" "}, {**record,"user":dict(id=8)},
+                    {**record,"updated_at":"2026-12-09T00:00:11Z"},
+                    {**record,"body":record["body"].replace('"updated"','"cancelled"')}):
+            with redirect_stdout(io.StringIO()):server.reconcile_control([bad])
+            self.assertIsNotNone(server.pending_control)
+        with redirect_stdout(io.StringIO()):server.reconcile_control([record,{**record,"id":100}])
+        self.assertIsNotNone(server.pending_control)
+        server.api.record.side_effect=None
+        with redirect_stdout(io.StringIO()):server.reconcile_control([record,record])
+        self.assertIsNone(server.pending_control);self.assertEqual(server.waiting[0]["request_id"],update["request_id"])
+        self.control(server);self.assertEqual(len(server.waiting),1);self.assertEqual(server.api.record.call_count,2)
+
+    def test_control_readback_observation_is_idempotent_and_conflicts_fail_closed(self):
+        first=server_request_row();update=management_request(2,first)
+        server=self.server([first,update]);server.api.record.side_effect=ISSUE.Refused("readback mismatch")
+        self.control(server);row=server.pending_control["row"];comment=server_comment(row,50,state=True)
+        with redirect_stdout(io.StringIO()):server.reconcile_control([comment])
+        self.assertEqual(server.index.ingest([comment],""),[])
+        self.assertEqual(server.waiting[0]["request_id"],update["request_id"])
+        with self.assertRaises(ValueError):server.index.state({**row,"body_sha256":"b"*64})
+        with redirect_stdout(io.StringIO()):server.reconcile_control([comment])
+        self.assertEqual(server.console.event.call_count,2)
+
+    def test_bootstrap_consumes_replaced_cancelled_ids_without_restoring_queue(self):
+        first=server_request_row();update=management_request(2,first);cancel=management_request(3,{**first,"request_id":update["request_id"]},action="cancel")
+        rows=[server_comment(first,1),server_comment(update,2),server_comment({**update,"state":"updated"},3,state=True),
+              server_comment(cancel,4),server_comment({**cancel,"state":"cancelled"},5,state=True)]
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.ingest(rows,"2026-12-10T00:00:00Z"),[])
+        self.assertTrue({first["request_id"],update["request_id"],cancel["request_id"]}<=index.ended)
+        with redirect_stdout(io.StringIO()):self.assertEqual(index.ingest([server_comment(first,10)],""),[])
+        self.assertIsNone(index.blocked(server_request_row(4)))
+
+    def test_index_scan_failure_does_not_consume_preceding_request(self):
+        first=server_request_row();index=ISSUE.ServerIndex(REPO,7)
+        invalid=server_comment(dict(schema_version=1,request_id=SID,issue=f"{REPO}#1",state="unknown"),2,state=True)
+        with self.assertRaises(ISSUE.Refused):index.ingest([server_comment(first,1),invalid],"")
+        self.assertEqual(index.seen,set());self.assertEqual(index.requests,set())
+        self.assertEqual(index.ingest([server_comment(first,1)],""),[first])
+
+    def test_stop_during_confirmed_control_never_restores_waiting(self):
+        first=server_request_row();update=management_request(2,first);server=self.server([first,update])
+        server.api.record.side_effect=lambda row:server.stop()
+        self.control(server)
+        self.assertEqual(list(server.waiting),[]);self.assertIn(first["request_id"],server.index.ended)
+        self.assertIsNone(server.pending_control)
+
+    def test_target_issue_paging_checks_rows_and_numeric_links(self):
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False));head=dict(date="Wed, 09 Dec 2026 00:00:00 GMT")
+        row=server_comment(server_request_row())
+        with mock.patch.object(api,"request",side_effect=[([row],{**head,"link":'<https://api.github.com/repositories/42/issues/1/comments?page=2>; rel="next"'}),
+                                                       (dict(id=42,full_name=REPO),{}),([],head)]) as get:
+            self.assertEqual(api.comments(number=1)[0],[row]);self.assertIn("/issues/1/comments?",get.call_args.args[0])
+        for page,headers in (([server_comment(server_request_row(number=2))],head),
+                             ([row],{**head,"link":'<https://api.github.com/repositories/42/issues/2/comments?page=2>; rel="next"'})):
+            with mock.patch.object(api,"request",return_value=(page,headers)),self.assertRaises(ISSUE.Refused):api.comments(number=1)
+
+    def test_notify_fixed_events_are_separate_receipt_levels_and_validated(self):
+        server=self.server([])
+        worker=dict(request=server_request_row(number=108),event_buffer=b"",started=True,end=None,event_invalid=False)
+        for n,event in enumerate(("notify_received","notify_ack","notify_duplicate","notify_rejected","notify_stale","notify_unknown"),1):
+            row=dict(event=event,time="12:01",at=n);raw=json.dumps(row).encode()+b"\n"
+            server.display_events(worker,raw[:5]);server.display_events(worker,raw[5:])
+        self.assertEqual([c.args[1] for c in server.console.event.call_args_list],
+                         ["Notify ACCEPTED","Notify ACK","Notify DUPLICATE","Notify REJECTED","Notify STALE","Notify UNKNOWN"])
+        self.assertTrue(all(c.args[0]==108 for c in server.console.event.call_args_list))
+        self.assertFalse(worker["event_invalid"])
+        server.display_events(worker,b'{"event":"notify_private","at":1,"time":"12:01"}\n')
+        self.assertTrue(worker["event_invalid"]);self.assertEqual(server.console.event.call_count,6)
+
+
+class NotificationReceipts(unittest.TestCase):
+    server = PendingControls.server
+    control = PendingControls.control
+    def receipt_server(self):
+        initial=server_request_row(1,108)
+        notice=server_request_row(2,108,action="notify",target_request_id=initial["request_id"])
+        del notice["cli"];del notice["mode"]
+        server=self.server([initial,notice]);server.waiting.clear()
+        prepared=dict(schema_version=1,request_id=notice["request_id"],issue=notice["issue"],state="prepared",
+                      action="notify",target_request_id=initial["request_id"],body_sha256=notice["body_sha256"])
+        server.index.state(prepared)
+        server.notifications[notice["request_id"]]=dict(request=notice,observed=set(),final=None,
+            row=dict(schema_version=1,request_id=notice["request_id"],issue=notice["issue"],state="finished",notification="received"))
+        worker=dict(request=initial,event_buffer=b"",started=True,end=None,event_invalid=False)
+        return server,notice,worker
+
+    def receipt(self, notice, event="ack", **fields):
+        return dict(event="notify_"+event,at=1,time="12:00",request_id=notice["request_id"],target_request_id=notice["target_request_id"],
+                    body_sha256=notice["body_sha256"],message_id=SID,**fields)
+
+    def record(self, server):
+        with redirect_stdout(io.StringIO()):server.notification_records()
+
+    def test_ack_is_native_evidence_and_one_final_state(self):
+        server,notice,worker=self.receipt_server()
+        self.record(server)
+        self.assertEqual(server.index.notification_states[notice["request_id"]]["notification"],"received")
+        self.assertEqual(server.index.receipts,{})
+        row=self.receipt(notice)
+        raw=json.dumps(row).encode()+b"\n"
+        server.display_events(worker,raw);server.display_events(worker,raw)
+        self.record(server);self.record(server)
+        self.assertEqual(server.api.record.call_count,2)
+        self.assertEqual(server.index.receipts[notice["request_id"]]["notification"],"ack")
+        self.assertEqual(server.index.receipts[notice["request_id"]]["message_id"],SID)
+        self.assertEqual(server.notifications,{})
+        self.assertEqual([c.args[1] for c in server.console.event.call_args_list],["Notify ACK"])
+        # 終端後の同一受領再配送は追加STATEにしない。
+        server.display_events(worker,raw);self.record(server);self.assertEqual(server.api.record.call_count,2)
+
+    def test_wrong_execution_request_sha_and_message_never_acknowledge(self):
+        for edit in (dict(request_id=OTHER),dict(target_request_id=OTHER),dict(body_sha256="b"*64),dict(message_id="private")):
+            server,notice,worker=self.receipt_server();row={**self.receipt(notice),**edit}
+            server.display_events(worker,json.dumps(row).encode()+b"\n");self.record(server)
+            self.assertEqual(server.index.receipts,{})
+            self.assertTrue(worker["event_invalid"])
+        server,notice,worker=self.receipt_server()
+        server.display_events(worker,json.dumps(self.receipt(notice,"received")).encode()+b"\n")
+        server.display_events(worker,json.dumps({**self.receipt(notice),"message_id":OTHER}).encode()+b"\n")
+        self.assertIsNone(server.notifications[notice["request_id"]]["final"])
+
+    def test_reordered_received_does_not_downgrade_ack_and_rejected_is_distinct(self):
+        for final in ("ack","rejected"):
+            server,notice,worker=self.receipt_server()
+            for event in (final,"received",final):server.display_events(worker,json.dumps(self.receipt(notice,event)).encode()+b"\n")
+            self.record(server);self.record(server)
+            self.assertEqual(server.index.receipts[notice["request_id"]]["notification"],final)
+            self.assertEqual(server.api.record.call_count,2)
+
+    def test_missing_ack_after_process_and_channel_end_becomes_unknown(self):
+        server,notice,worker=self.receipt_server();self.record(server)
+        proc=mock.Mock();proc.poll.return_value=0;proc.stdout.closed=True
+        worker.update(proc=proc,channel=SimpleNamespace(closed=True));server.running[notice["target_request_id"]]=worker
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"pump_output"),mock.patch.object(server,"record"):
+            server.collect(0)
+        self.record(server)
+        self.assertEqual(server.index.receipts[notice["request_id"]]["notification"],"unknown")
+        self.assertNotIn("message_id",server.index.receipts[notice["request_id"]])
+
+    def test_ack_is_retained_when_cli_fails_after_receipt(self):
+        server,notice,worker=self.receipt_server()
+        server.display_events(worker,json.dumps(self.receipt(notice)).encode()+b"\n")
+        proc=mock.Mock();proc.poll.return_value=143;proc.stdout.closed=True
+        worker.update(proc=proc,channel=SimpleNamespace(closed=True));server.running[notice["target_request_id"]]=worker
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"pump_output"),mock.patch.object(server,"record"):server.collect(0)
+        self.record(server);self.record(server)
+        self.assertEqual(server.index.receipts[notice["request_id"]]["notification"],"ack")
+
+    def test_lost_receipt_state_is_queried_never_reposted(self):
+        server,notice,worker=self.receipt_server();self.record(server)
+        server.display_events(worker,json.dumps(self.receipt(notice)).encode()+b"\n")
+        server.api.record.side_effect=ISSUE.Refused("lost response")
+        self.record(server);entry=server.notifications[notice["request_id"]];row=entry["row"]
+        self.assertEqual(server.index.receipts,{})
+        entry["check_at"]=0;server.api.comments.return_value=([],0);self.record(server)
+        self.assertEqual(server.api.record.call_count,2);self.assertEqual(server.index.receipts,{})
+        entry["check_at"]=0;server.api.comments.return_value=([server_comment(row,100,state=True)],0);self.record(server)
+        self.assertEqual(server.api.record.call_count,2);self.assertEqual(server.index.receipts[notice["request_id"]],row)
+
+    def test_old_received_records_do_not_become_ack_or_hold_exclusions(self):
+        server,notice,worker=self.receipt_server();self.record(server)
+        index=ISSUE.ServerIndex(REPO,7)
+        for row in (server.index.prepared[notice["request_id"]],server.index.notification_states[notice["request_id"]]):index.state(row)
+        self.assertEqual(index.receipts,{})
+        self.assertFalse(index.blocked(server_request_row(3,108)))
+        receipt={**self.receipt(notice),"state":"receipt","notification":"ack","issue":notice["issue"],"schema_version":1}
+        for key in ("event","at","time"):receipt.pop(key)
+        index.state(receipt);index.state(receipt)
+        for edit in (dict(notification="unknown"),dict(target_request_id=OTHER),dict(body_sha256="c"*64)):
+            with self.assertRaises(ValueError):index.state({**receipt,**edit})
+        with self.assertRaises(ValueError):index.state({**server.index.notification_states[notice["request_id"]],"notification":"ack"})
+
+    def test_prepared_uuid_cannot_be_retired_by_rejected_control(self):
+        first=server_request_row();server=self.server([first]);rid=first["request_id"]
+        server.index.state(dict(schema_version=1,request_id=rid,issue=first["issue"],state="prepared",action="start",body_sha256=first["body_sha256"]))
+        row=management_request(1,server_request_row(2),action="cancel")
+        with self.assertRaises(ValueError):server.index.state({**row,"state":"rejected","reason":"target_not_pending"})
+        self.assertNotIn(rid,server.index.ended)
+
+    def test_updated_prepared_must_match_confirmed_sha_and_exclusions(self):
+        first=server_request_row();update=management_request(2,first,body_sha256="b"*64,exclusive_with=[2])
+        server=self.server([first,update]);self.control(server)
+        row=dict(schema_version=1,request_id=update["request_id"],issue=first["issue"],state="prepared",action="start",body_sha256="b"*64,exclusive_with=[2])
+        for edit in (dict(body_sha256="c"*64),dict(exclusive_with=[])):
+            with self.assertRaises(ValueError):server.index.state({**row,**edit})
+        server.index.state(row)
+
+    def test_stop_while_validating_control_never_posts_or_indexes_cleared_queue(self):
+        first=server_request_row();update=management_request(2,first);server=self.server([first,update])
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"eligible",side_effect=lambda r:server.stop()):server.controls()
+        server.api.record.assert_not_called();self.assertEqual(list(server.waiting),[])
+
+    def test_multiple_notifications_bind_individual_input_uuids(self):
+        server,notice,worker=self.receipt_server()
+        second={**notice,"request_id":OTHER,"body_sha256":"b"*64}
+        prepared={**server.index.prepared[notice["request_id"]],"request_id":OTHER,"body_sha256":"b"*64}
+        server.index.state(prepared)
+        server.notifications[OTHER]=dict(request=second,observed=set(),final=None,
+            row=dict(schema_version=1,request_id=OTHER,issue=second["issue"],state="finished",notification="received"))
+        server.display_events(worker,json.dumps(self.receipt(notice,"received")).encode()+b"\n")
+        # 別通知に同じ入力UUIDを誤帰属させない。
+        server.display_events(worker,json.dumps(self.receipt(second)).encode()+b"\n")
+        self.assertIsNone(server.notifications[OTHER]["final"])
+        valid={**self.receipt(second),"message_id":OTHER}
+        server.display_events(worker,json.dumps(valid).encode()+b"\n")
+        self.record(server)
+        self.assertEqual(server.index.receipts[OTHER]["message_id"],OTHER)
+        self.assertNotIn(notice["request_id"],server.index.receipts)
+        server.display_events(worker,json.dumps(self.receipt(notice)).encode()+b"\n");self.record(server)
+        self.assertEqual(server.index.receipts[notice["request_id"]]["message_id"],SID)
+
+    def test_history_rejects_input_uuid_reuse_across_notifications(self):
+        server,notice,worker=self.receipt_server()
+        server.display_events(worker,json.dumps(self.receipt(notice)).encode()+b"\n");self.record(server)
+        second={**server.index.prepared[notice["request_id"]],"request_id":OTHER,"body_sha256":"b"*64}
+        server.index.state(second)
+        server.index.state(dict(schema_version=1,request_id=OTHER,issue=second["issue"],state="finished",notification="received"))
+        bad={**server.index.receipts[notice["request_id"]],"request_id":OTHER,"body_sha256":"b"*64}
+        with self.assertRaises(ValueError):server.index.state(bad)
+        self.assertNotIn(OTHER,server.index.receipts)
+
+    def test_management_conflicting_states_never_resolve_unknown(self):
+        first=server_request_row();update=management_request(2,first);server=self.server([first,update])
+        server.api.record.side_effect=ISSUE.Refused("lost")
+        self.control(server);row=server.pending_control["row"]
+        good=server_comment(row,100,state=True)
+        conflict=server_comment({**row,"state":"rejected","reason":"target_not_pending"},101,state=True)
+        with redirect_stdout(io.StringIO()):server.reconcile_control([good,conflict])
+        self.assertIsNotNone(server.pending_control);self.assertEqual(server.waiting[0],first)
+
+    def test_poll_observation_does_not_discard_target_before_full_reconciliation(self):
+        first=server_request_row();update=management_request(2,first);server=self.server([first,update])
+        server.api.record.side_effect=ISSUE.Refused("lost")
+        self.control(server);row=server.pending_control["row"];comment=server_comment(row,100,state=True)
+        server.index.ingest([comment],"")
+        self.assertIn(first["request_id"],server.index.ended)
+        server.options.max_running=1
+        with redirect_stdout(io.StringIO()),mock.patch.object(ISSUE.subprocess,"Popen") as launch:server.dispatch()
+        launch.assert_not_called();self.assertEqual(server.waiting[0],first)
+        with redirect_stdout(io.StringIO()):server.reconcile_control([comment])
+        self.assertEqual(server.waiting[0]["request_id"],update["request_id"])
+
+    def test_final_receipt_lost_readback_or_page_failure_never_reposts(self):
+        server,notice,worker=self.receipt_server();self.record(server)
+        server.display_events(worker,json.dumps(self.receipt(notice)).encode()+b"\n")
+        server.api.record.side_effect=ISSUE.Refused("readback mismatch");self.record(server)
+        entry=server.notifications[notice["request_id"]];row=entry["row"]
+        entry["check_at"]=0;server.api.comments.side_effect=ISSUE.Refused("partial page");self.record(server)
+        self.assertEqual(server.index.receipts,{})
+        server.api.comments.side_effect=None
+        duplicate=[server_comment(row,100,state=True),server_comment(row,101,state=True)]
+        entry["check_at"]=0;server.api.comments.return_value=(duplicate,0);self.record(server)
+        self.assertEqual(server.index.receipts,{})
+        self.assertEqual(server.api.record.call_count,2)
+
+
+
 class Servers(Fixture):
     def setUp(self):
         super().setUp()
@@ -3353,7 +3721,10 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         output=tempfile.TemporaryFile(); self.addCleanup(output.close)
         # 公開引数の30秒制約を変えず、隔離ハーネスだけで監視待機を短縮する。
         program=("import sys;sys.path.insert(0,"+repr(str(SCRIPT.parent))+");import test_issue as t;"
-                 "o=t.ISSUE.parse_args(sys.argv[1:]);o.poll_interval=.05;sys.exit(t.ISSUE.run_server(o))")
+                 "o=t.ISSUE.parse_args(sys.argv[1:]);o.poll_interval=.05;"
+                 "original=t.ISSUE.ServerConsole.event;"
+                 "t.ISSUE.ServerConsole.event=lambda self,n,label,stamp,when:(print('FIXED_EVENT',n,label,flush=True),original(self,n,label,stamp,when))[-1];"
+                 "sys.exit(t.ISSUE.run_server(o))")
         proc=subprocess.Popen([sys.executable,"-B","-c",program,"--server","--repo",REPO,*extra],
                               cwd=self.root,env=self.env,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT)
         self.processes.append(proc)
@@ -3378,6 +3749,108 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         proc.send_signal(signal.SIGINT);proc.wait(timeout=10)
         self.assertEqual(proc.returncode,0,self.output(output))
         self.assertNotIn("Traceback",self.output(output))
+
+
+    def test_same_scan_update_then_cancel_happens_before_any_launch(self):
+        first=server_request_row(1,1);second=server_request_row(2,2)
+        update=management_request(3,first,model="fixture",effort="low")
+        cancel=management_request(4,{**first,"request_id":update["request_id"]},action="cancel")
+        proc,out=self.start_server()
+        self.data(lambda row:row["comments"].extend(server_comment(r,i) for i,r in enumerate((first,second,update,cancel),1)))
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[second["request_id"]])
+        self.assertEqual(len(self.states("updated")),1);self.assertEqual(len(self.states("cancelled")),1)
+        self.assertIn("FIXED_EVENT 1 Updated",self.output(out));self.assertIn("FIXED_EVENT 1 Cancelled",self.output(out))
+        self.assertEqual([r["tool"] for r in self.calls() if r["tool"] in ("codex","claude")],["codex"])
+
+    def test_update_frees_exclusion_and_preserves_resume_and_fifo(self):
+        first=server_request_row(1,1,cli="codex")
+        target=server_request_row(2,2,action="resume",session_id=SID,cli="claude",exclusive_with=[1],model="old",effort="high")
+        follower=server_request_row(3,3)
+        proc,out=self.start_server("--max-running","2");self.submit(first)
+        self.wait_for(lambda:(self.base/"active").exists())
+        update=management_request(4,target,model="fixture",effort="low")
+        self.data(lambda row:row["comments"].extend(server_comment(r,i) for i,r in enumerate((target,follower,update),10)))
+        self.wait_for(lambda:len(self.states("finished"))==3,timeout=15);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[first["request_id"],update["request_id"],follower["request_id"]])
+        args=next(r["args"] for r in self.calls() if r["tool"]=="claude")
+        self.assertIn("--model",args);self.assertIn("fixture",args);self.assertIn(SID,args);self.assertNotIn("old",args)
+        self.assertIn(update["request_id"],(self.base/"original-2.txt").read_text())
+
+    def test_updated_body_sha_is_verified_by_child_before_cli_launch(self):
+        first=server_request_row();update=management_request(2,first,body_sha256="a"*64)
+        proc,out=self.start_server()
+        self.data(lambda row:row["comments"].extend((server_comment(first,1),server_comment(update,2))))
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual(self.states("finished")[0]["runner_exit"],2)
+        self.assertIn("body SHA-256 mismatch",self.output(out))
+        self.assertFalse(any(r["tool"] in ("codex","claude") for r in self.calls()))
+
+    def test_notify_receipt_is_written_for_both_clis_and_replacement_target(self):
+        for number,cli in ((108,"codex"),(109,"claude")):
+            with self.subTest(cli=cli):
+                first=server_request_row(number,number,cli=cli);update=management_request(number+10,first)
+                proc,out=self.start_server("--max-running","2")
+                (self.base/"active").unlink(missing_ok=True)
+                self.data(lambda row:row["comments"].extend((server_comment(first,number*10),server_comment(update,number*10+1))))
+                self.wait_for(lambda:(self.base/"active").exists())
+                body="受領確認の追加指示"+str(number)
+                self.data(lambda row:row.setdefault("bodies",{}).update({str(number):body}))
+                notice=server_request_row(number+20,number,action="notify",target_request_id=update["request_id"],body_sha256=hashlib.sha256(body.encode()).hexdigest())
+                del notice["cli"];del notice["mode"];self.submit(notice,identifier=number*10+2)
+                self.wait_for(lambda:any(r["request_id"]==notice["request_id"] for r in self.states("receipt")))
+                self.wait_for(lambda:any(r["request_id"]==update["request_id"] for r in self.states("finished")))
+                self.stop_server(proc,out)
+                row=next(r for r in self.states("receipt") if r["request_id"]==notice["request_id"])
+                self.assertEqual(row["notification"],"ack");self.assertEqual(row["target_request_id"],update["request_id"])
+                self.assertEqual(row["body_sha256"],notice["body_sha256"])
+                self.assertIn("FIXED_EVENT "+str(number)+" Notify ACCEPTED",self.output(out))
+                self.assertIn("FIXED_EVENT "+str(number)+" Notify ACK",self.output(out))
+
+    def test_manual_notify_also_reaches_server_fixed_event_row(self):
+        proc,out=self.start_server();first=server_request_row(1,108,cli="claude");self.submit(first)
+        self.wait_for(lambda:(self.base/"active").exists())
+        self.data(lambda row:row.update(bodies={"108":"手動追加通知"}))
+        notice=subprocess.run([sys.executable,"-B",str(SCRIPT),f"{REPO}#108","--notify"],cwd=self.root,env=self.env,capture_output=True,text=True,timeout=8)
+        self.assertEqual(notice.returncode,0,notice.stdout+notice.stderr)
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertIn("FIXED_EVENT 108 Notify ACCEPTED",self.output(out));self.assertIn("FIXED_EVENT 108 Notify ACK",self.output(out))
+        self.assertEqual(self.states("receipt"),[])
+
+
+    def test_lost_management_record_survives_restart_without_replaying_queue(self):
+        first=server_request_row();update=management_request(2,first)
+        self.data(lambda data:data.update(lost_control=True))
+        proc,out=self.start_server()
+        self.data(lambda row:row["comments"].extend((server_comment(first,1),server_comment(update,2))))
+        self.wait_for(lambda:"Control record UNKNOWN:" in self.output(out));self.stop_server(proc,out)
+        self.assertEqual(len(self.states("updated")),1);self.assertEqual(self.states("prepared"),[])
+        self.data(lambda data:data.update(lost_control=False))
+        proc,out=self.start_server();self.submit(first,identifier=2000)
+        fresh=server_request_row(3);self.submit(fresh,identifier=2001)
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[fresh["request_id"]])
+        self.assertEqual(len(self.states("updated")),1)
+
+    def test_native_missing_or_rejected_ack_never_becomes_success_from_report(self):
+        for ordinal,(cli,flag,expected) in enumerate((("codex","reject_update","rejected"),("codex","wrong_update_turn","unknown"),
+                                                      ("codex","lost_update_ack","unknown"),("claude","lost_update_ack","unknown")),1):
+            with self.subTest(cli=cli,flag=flag):
+                self.control(**{flag:True})
+                number=200+ordinal;first=server_request_row(ordinal*10,number,cli=cli)
+                (self.base/"active").unlink(missing_ok=True)
+                proc,out=self.start_server();self.submit(first,identifier=ordinal*10000)
+                self.wait_for(lambda:(self.base/"active").exists())
+                body="受領異常合成値"+str(ordinal);sha=hashlib.sha256(body.encode()).hexdigest()
+                self.data(lambda row:row.setdefault("bodies",{}).update({str(number):body}))
+                notice=server_request_row(ordinal*10+1,number,action="notify",target_request_id=first["request_id"],body_sha256=sha)
+                del notice["cli"];del notice["mode"];self.submit(notice,identifier=ordinal*10000+1)
+                self.wait_for(lambda:any(r["request_id"]==notice["request_id"] for r in self.states("receipt")))
+                self.wait_for(lambda:any(r["request_id"]==first["request_id"] for r in self.states("finished")))
+                self.stop_server(proc,out)
+                row=next(r for r in self.states("receipt") if r["request_id"]==notice["request_id"])
+                self.assertEqual(row["notification"],expected)
+                self.assertNotIn("Notify ACK",self.output(out))
 
     def test_server_bootstrap_follows_numeric_pages_without_starting_old_requests(self):
         old=[server_comment(server_request_row(n,n),n,created="2026-12-08T00:00:00Z") for n in (1,2)]
@@ -3488,7 +3961,9 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         req=server_request_row(1,action="notify",target_request_id=SID);del req["cli"];del req["mode"]
         self.submit(req)
         self.wait_for(lambda:"not a running managed Runner" in self.output(out));self.stop_server(proc,out)
-        self.assertEqual(self.states(),[]);self.assertFalse((self.base/"active").exists())
+        self.assertEqual([r["state"] for r in self.states()],["prepared","finished"])
+        self.assertEqual(self.states("finished")[0]["notification"],"not_delivered")
+        self.assertFalse((self.base/"active").exists())
 
     def test_exclusive_predecessor_then_two_parallel_followers(self):
         prefix=r"""
