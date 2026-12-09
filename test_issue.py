@@ -3024,6 +3024,77 @@ class ServerDisplay(unittest.TestCase):
         self.assertTrue(console.line(40).endswith("01:00 #99 Started"))
         self.assertEqual(console.line(2),"")
 
+    def test_idle_suffix_is_current_state_and_keeps_whole_events(self):
+        console,stream=self.console()
+        with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((80,10))):
+            console.event(108,"Ended PARTIAL","20:54",1)
+            console.set_idle(True)
+            self.assertEqual(console.line(80),"20:54 #108 Ended PARTIAL -> Idle")
+            before=stream.getvalue();console.set_idle(True)
+            self.assertEqual(stream.getvalue(),before)
+            self.assertEqual(console.line(25),"Idle")
+            self.assertEqual(len(console.events),1)
+            console.set_idle(False)
+            self.assertEqual(console.line(80),"20:54 #108 Ended PARTIAL")
+            console.restore()
+
+    def test_remaining_runner_waiting_control_notification_and_unknown_prevent_idle(self):
+        index=ISSUE.ServerIndex(REPO,7)
+        server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),None,index)
+        self.addCleanup(server.selector.close)
+        console,_=self.console();console.enabled=False;server.console=console
+        console.event(108,"Ended PARTIAL","20:54",1)
+        server.running[SID]=dict(request=server_request_row(number=72))
+        server.pump_output()
+        self.assertNotIn("Idle",console.line(100))
+        server.running.clear()
+        for field,value in (("waiting",ISSUE.deque([server_request_row()])),("pending_control",dict(row={})),
+                            ("notifications",{SID:dict()}),("dispatching",True),("stopping",True)):
+            previous=getattr(server,field);setattr(server,field,value)
+            server.refresh_status();self.assertFalse(console.no_pending_work,field)
+            setattr(server,field,previous)
+        index.state(dict(schema_version=1,request_id=SID,issue=f"{REPO}#72",state="prepared",action="start",body_sha256="a"*64))
+        server.refresh_status();self.assertFalse(console.no_pending_work)
+        index.state(dict(schema_version=1,request_id=SID,issue=f"{REPO}#72",state="resolved"))
+        server.refresh_status();self.assertTrue(console.no_pending_work)
+        server.waiting.append(server_request_row());server.pump_output()
+        self.assertFalse(console.no_pending_work)
+
+    def test_idle_follows_last_runner_and_confirmed_end_record_not_work_pass(self):
+        index=ISSUE.ServerIndex(REPO,7);api=mock.Mock()
+        server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),api,index)
+        self.addCleanup(server.selector.close)
+        console,_=self.console();console.enabled=False;server.console=console
+        request=server_request_row(number=72)
+        index.state(dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="prepared",action="start",body_sha256=request["body_sha256"]))
+        proc=mock.Mock();proc.poll.return_value=0;proc.stdout.closed=True
+        row=dict(event="ended",at=2,time="21:00",work="PARTIAL",cli="PASS",posting="SUCCESS",launched=True,valid=True,exit=0)
+        server.running[request["request_id"]]=dict(request=request,proc=proc,channel=SimpleNamespace(closed=True),end=row,event_invalid=False)
+        def record(_row):
+            server.refresh_status();self.assertFalse(console.no_pending_work)
+        api.record.side_effect=record
+        server.collect(0);server.refresh_status()
+        self.assertEqual(console.line(100),"21:00 #72 Ended PARTIAL -> Idle")
+        self.assertEqual(row["work"],"PARTIAL")
+
+    def test_idle_stays_hidden_after_failed_end_record_and_during_admission(self):
+        index=ISSUE.ServerIndex(REPO,7);api=mock.Mock(retry_at=0)
+        options=SimpleNamespace(max_running=1,exclude_issue=[])
+        server=ISSUE.IssueServer(options,ISSUE.Workspace(REPO,"/tmp",False),api,index)
+        self.addCleanup(server.selector.close)
+        console,_=self.console();console.enabled=False;server.console=console
+        request=server_request_row();server.waiting.append(request)
+        def eligible(_request):
+            self.assertEqual(list(server.waiting),[])
+            server.pump_output();self.assertFalse(console.no_pending_work)
+            return True
+        api.record.side_effect=ISSUE.Refused("state receipt lost")
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"eligible",side_effect=eligible),mock.patch.object(ISSUE.subprocess,"Popen") as launch:
+            server.dispatch()
+        launch.assert_not_called();server.refresh_status()
+        self.assertFalse(server.dispatching)
+        self.assertFalse(console.no_pending_work)
+
     def test_fixed_events_show_issue_and_time_without_request_uuid(self):
         console,_=self.console();console.enabled=False
         server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),None,None)

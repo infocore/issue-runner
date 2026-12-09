@@ -76,7 +76,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1054,6 +1054,7 @@ def parse_args(argv):
                            "Stop manual runs before server startup; do not start manual runs while serving.\n"
                            "Ctrl+C stops acceptance and drains workers; another interrupt requests native cleanup.\n"
                            "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show Started/Ended, Notify, Updated and Cancelled events.\n"
+                           "The fixed row shows Idle only when accepted processing and unconfirmed prepared records are empty.\n"
                            "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
                            "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
                            "Fixed events show local time, #ISSUE, Started/Ended and result; old events drop by whole entries.\n"
@@ -2286,6 +2287,7 @@ class ServerConsole:
         self.active = False
         self.line_open = False
         self.dirty = False
+        self.no_pending_work = False
         term = os.environ.get("TERM", "")
         program = os.environ.get("TERM_PROGRAM", "")
         multiplexer = bool(os.environ.get("TMUX") or os.environ.get("STY") or program == "tmux")
@@ -2309,6 +2311,8 @@ class ServerConsole:
     def line(self, columns):
         """ASCIIだけのイベントを単位ごと落とし、折返し用の最後の一桁を使わない。"""
         values = [value for _, value in self.events]
+        if self.no_pending_work:
+            values.append("Idle")
         while values and len(" -> ".join(values)) > columns - 1:
             values.pop(0)
         return " -> ".join(values)
@@ -2370,6 +2374,17 @@ class ServerConsole:
     def event(self, number, label, stamp, when):
         values = sorted([*self.events, (when, f"{stamp} #{number} {label}")], key=lambda value: value[0])[-64:]
         self.events = deque(values, maxlen=64)
+        self.dirty = True
+        before = self.size
+        self.resize()
+        if before == self.size:
+            self.draw()
+
+    def set_idle(self, value):
+        """処理残件なしの表示を現在状態として保ち、履歴には追加しない。"""
+        if value == self.no_pending_work:
+            return
+        self.no_pending_work = value
         self.dirty = True
         before = self.size
         self.resize()
@@ -2830,6 +2845,14 @@ class IssueServer:
         self.stop_reported = 0
         self.selector = selectors.DefaultSelector()
         self.console = None
+        self.dispatching = False
+
+    def refresh_status(self):
+        """受付済み処理と終端未確認記録がなくなった場合だけ待機表示にする。"""
+        if self.console is not None and self.index is not None:
+            self.console.set_idle(not (self.stopping or self.dispatching or self.waiting or self.running
+                                       or self.pending_control or self.notifications
+                                       or any(rid not in self.index.ended for rid in self.index.prepared)))
 
     def stop(self, _signal=None, _frame=None):
         """初回は正常終端を待ち、追加の中断では既存Runnerへ協調停止を依頼する。"""
@@ -3037,6 +3060,8 @@ class IssueServer:
 
     def dispatch(self):
         """通知は実行枠と分離し、競合するIssueの実行は終端後まで待つ。"""
+        self.dispatching = bool(self.waiting or self.pending_control)
+        self.refresh_status()
         self.controls()
         held = {request["target_request_id"] for request in self.waiting if request["action"] in ("update", "cancel")}
         if self.pending_control:
@@ -3130,6 +3155,7 @@ class IssueServer:
                 runner_line("Request " + rid + ": " + error_text(exc) + "; no automatic execution or write retry", "⚠️", issue=request["issue"])
         deferred.extend(self.waiting)
         self.waiting = deferred
+        self.dispatching = False
 
     def relay(self, worker, data, *, eof=False):
         """検査済みの子Runner表示を中継し、識別のない本文行だけにIssueを補う。"""
@@ -3151,6 +3177,7 @@ class IssueServer:
     def pump_output(self, timeout=0):
         """API待機中も一つの親出力経路で表示だけを処理する。"""
         self.show_stop()
+        self.refresh_status()
         if self.console:
             self.console.resize()
         for key, _ in self.selector.select(timeout):
@@ -3299,6 +3326,7 @@ def run_server(options):
                 server.dispatch()
             server.collect(0.2)
             server.notification_records()
+            server.refresh_status()
         for entry in server.notifications.values():
             runner_line("Notification receipt record unconfirmed; check STATE records and saved conversation; no automatic resend", "⚠️", issue=entry["request"]["issue"])
         server.show_stop()

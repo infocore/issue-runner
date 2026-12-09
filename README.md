@@ -101,7 +101,7 @@ mkdir -p -- "$HOME/.local/bin" &&
 
 同じ版番号の正本を再配置するときは、`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"` の両行が一致すれば、配置した内容も確認できます。
 
-サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。v0.2.0のschema_version 1のstart／resume／notify・prepared・finished・resolvedは読み込めます。既存の`finished/notification:received`はRunner受付として保持し、ackへ変換しません。受付開始前の待機要求は自動再開せず、新UUIDで登録します。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
+サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。要求と状態記録はschema_version 1で読み込みます。既存の`finished/notification:received`はRunner受付として保持し、ackへ変換しません。受付開始前の待機要求は自動再開せず、新UUIDで登録します。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
 
 ## 5. 基本的な使い方
 
@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.1のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.2のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -316,7 +316,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bb
 対応するTTYでは、最下段に開始・終了・通知・待機変更・取消イベントを固定します。VS Code端末（xterm.js系、`TERM_PROGRAM=vscode`・`TERM=xterm`または`xterm-256color`）、tmux、GNU Screenと、そのバックエンドを使うbyobuが対象です。tmux／screen内は`TMUX`・`STY`または`TERM_PROGRAM=tmux`と、`screen`・`tmux`系の`TERM`を組み合わせて検出します。byobuの設定変数だけでは有効にしません。64桁・4行未満、非TTY、リダイレクト、未知の端末では通常ログへ戻します。端末名だけがxtermである場合は対応を推測しません。
 
 ```text
-01:00 #123 Started -> 01:05 #123 Notify ACCEPTED -> 01:05 #123 Notify ACK -> 01:20 #123 Ended PARTIAL
+01:00 #123 Started -> 01:05 #123 Notify ACCEPTED -> 01:05 #123 Notify ACK -> 01:20 #123 Ended PARTIAL -> Idle
 ```
 
 固定行には時刻・Issue番号・イベント・判定の順で表示し、要求UUIDは表示しません。要求UUIDは内部照合・追加通知の宛先・GitHubの要求／状態記録と報告ヘッダに保持します。同じIssueの連続実行を厳密に区別する場合は、GitHubの要求IDを確認してください。開始は子Runnerが標準CLIプロセスを実際に起動した時点、終了は子Runnerの終了・出力回収時に表示します。時刻は既存の終了表示と同じローカルタイムゾーンです。子から匿名パイプで固定項目だけを受け、通常ログを解析しません。表示通知の欠落・不整合は固定行をUNKNOWNにするだけで、実行・投稿の判定を変更しません。CLI受領の記録は、同じパイプの識別情報を照合できた正規受領イベントだけを証拠とします。
@@ -332,6 +332,8 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bb
 | `Notify DUPLICATE` / `Notify STALE` / `Notify REJECTED` / `Notify NOT_DELIVERED` / `Notify UNKNOWN` | 通知の再配送なし／古い通知の拒否／明示拒否／未配送／結果不明 |
 | `Updated` / `Cancelled` | GitHubの成立STATEを完全読戻しし、待機要求を変更／取消 |
 | `Control REJECTED` / `Control UNKNOWN` | 管理要求の拒否／STATE書込み未確定で対象保留 |
+
+受付済みの実行・待機・通知・管理要求の処理がなくなり、開始準備後の終端未確認記録も残っていないときは、固定行の末尾に`Idle`を表示します。たとえば#108が終了しても#72が実行中なら表示しません。最後のRunnerの終了・出力回収と終了STATEの完全読戻し、通知結果等の必要な記録処理が完了してから表示します。新しい要求を受け付けると消え、状態が変わらない間は繰り返し再描画しません。これはサーバが把握する処理残件がないという意味で、PARTIAL等の業務上の課題解消や、まだ取得していないGitHub要求の不存在を保証しません。履歴イベントには追加せず、狭い画面でも古いイベントから落として現在状態を残します。
 
 固定行はASCIIだけで構成し、古いイベントから単位ごと表示対象外にします。右端に折り返さない長さを使い、表示用メモリは最大64イベントです。通常ログの日本語・絵文字・ANSI装飾は通常領域でそのまま表示します。イベント発生時と端末サイズ変更時に固定行を更新し、API待機中もサーバの一出力経路で子ログを排出します。停止シグナルのハンドラからは表示せず、停止受付の通知も通常の出力処理で行います。
 
@@ -413,7 +415,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.1の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.2の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -494,7 +496,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.1
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.2
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
