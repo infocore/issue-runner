@@ -4,7 +4,7 @@
 
 Issue Runnerを使うと、GitHub Issueを作業指示と結果報告の共通窓口にできます。実行中にIssue本文を更新し、同じ作業ルートの別端末から `issue 123 --notify` を実行して追加指示を渡せます。たとえばChatGPTで仕様を整理してIssue本文に登録し、開発端末で `issue 123` を実行すると、Codex CLIがその指示を受け取ります。報告全文は同じIssueに戻り、利用者もGitHub連携AIも結果をレビューできます。SSH先のサーバで調査するときも、ブラウザと端末の間で長文の指示や回答を往復コピーする手間を省けます。
 
-設計・指示作成・評価を担当するAIと、対象ディレクトリで調査・実装・試験を担当するCLIを選べます。Runnerはこの受け渡しを行う薄いラッパーです。ローカル作業は利用者が端末で起動し、認証・モデル・課金・権限・セッションと会話履歴は標準CLIが扱います。ChatGPTからの自動起動、Runner独自のAIエージェントや開発管理機能はありません。GitHub連携AIを使わず、利用者自身がIssueを作成・更新しても同じ手順で動きます。
+設計・指示作成・評価を担当するAIと、対象ディレクトリで調査・実装・試験を担当するCLIを選べます。Runnerはこの受け渡しを行う薄いラッパーです。手動実行に加え、[サーバモード](#53-サーバモード)ではGitHubに明示された要求から実行・再開・追加通知を自動で呼び出せます。サーバはAIによる判断を行いません。認証・モデル・課金・権限・セッションと会話履歴は標準CLIが扱います。GitHub連携AIを使わず、利用者自身がIssueと要求を作成しても同じ手順で動きます。
 
 | 利用場面 | 指示から報告まで |
 | --- | --- |
@@ -39,6 +39,8 @@ flowchart LR
 3. RunnerはIssue本文の末尾に最終報告の書き方を一度添え、選択されたCLIの標準入力に渡します。元のIssue本文は改変しません。そのCLIが権限内で作業し、Runnerはコマンド・結果などの進捗を端末に表示します。
 4. Runnerは最終応答が当回の会話に属することと、送信条件を満たすことを確認します。送信可能なら同じIssueへ全文を一回投稿し、受領コメントを読み戻して照合します。
 5. 実行中の追加・変更はIssue本文へ登録し、利用者が別端末から通知します。利用者またはGitHub連携AIが報告を読み、継続する場合はIssue本文を更新します。次回も利用者がコマンドを起動します。
+
+サーバモードでは、明示された構造化要求コメントをghで取得し、開始準備を同じIssueへ記録・読戻しした後、サーバ自身と同じ`issue`を独立子プロセスで起動します。CLI固有の制御・安全検査・報告投稿は子Runnerの既存経路を使います。要求の受付を、Git書込みやプロジェクト固有の操作の承認とは解釈しません。
 
 ## 3. 利用前の準備
 
@@ -186,6 +188,115 @@ Codexの通知対応経路では、親IDを起動・再開のRPC応答で確定�
 
 Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージとtool_progressを子の途中経過として扱います。子の入力・replay・回答・進捗通知は親の受領や完了には使いません。子のツール要求・結果・エラーは共通の安全検査を通して表示します。子の本文を転送する設定はRunnerから追加せず、届いた子の通常テキストは報告候補や進捗本文に採用しません。親のセッション・resultの入力参照は別に照合します。子の回答しか得られなかった場合も、親の報告を推測で補いません。
 
+### 5.3 サーバモード
+
+Issue Runner 0.2.0のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+
+```sh
+issue --server --repo owner/repo --max-running 2 --poll-interval 60
+```
+
+作業場所の既定は現在ディレクトリです。必要なら`--work-root /absolute/worktree`を指定します。Git管理下ではoriginとrepoを照合し、Git管理外では指定repoを使います。OS利用者・repoごとの抽象UNIXソケットで二重サーバを拒否します。同じrepoを別作業コピーのサーバから同時管理することもできません。`--exclude-issue NUMBER`は繰り返し指定できます。除外番号には管理用Issue等を指定します。要求と状態記録の投稿者には、既存の`gh`認証ユーザーを自動で使用します。利用者とChatGPTのGitHub連携が同じユーザーとして投稿する単独利用が対象で、投稿者を指定する引数や許可リストの設定はありません。
+
+監視間隔は既定60秒、最小30秒です。`--poll-interval 30`で30秒間隔を指定できます。起動時に必要な全ページの要求IDと開始・終了記録を照合します。`Started: server`の受付境界時刻より後に、新しい要求コメントを投稿してください。同秒の要求、起動前の未実行要求、編集された要求は実行しません。古い待機要求を使う場合も、内容を確認して新しい要求IDで再要求します。
+
+#### 5.3.1 実行要求
+
+要求は実行対象Issueのコメント全体を、識別子とJSONの間に半角スペースを置いた次の1行形式にします。JSONコードフェンスや前後の説明は付けません。以下の`owner/repo`・番号・UUID・SHAは自分の対象へ置換してください。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"<Issue本文のUTF-8バイト列のSHA-256>"}
+```
+
+`schema_version`は整数1、`request_id`は要求ごとの新しいUUIDです。`issue`はコメントの実投稿先と一致する小文字の`owner/repo#番号`、SHAは小文字16進64桁です。SHAはJSONの表現や報告契約を含まず、取得されたIssue本文そのもののUTF-8バイト列から計算します。例えば次の読取りで確認できます。コマンドは本文を端末へ表示しません。
+
+```sh
+gh issue view 123 -R owner/repo --json body |
+  python3 -B -c 'import sys,json,hashlib; print(hashlib.sha256(json.load(sys.stdin)["body"].encode("utf-8")).hexdigest())'
+```
+
+`cli`は`codex`または`claude`、`mode`は`review`または`implement`です。任意の`model`・`effort`を指定でき、省略時は標準CLIの設定を使います。通常の手動指定と同じ権限・値検査が適用されます。
+
+| action | 必須項目の違い |
+| --- | --- |
+| `start` | 上記の形式で新規セッションを起動 |
+| `resume` | startの`action`を`resume`にし、`"session_id":"標準CLIのUUID"`を追加。`--last`相当は使わない |
+| `notify` | 共通項目に`target_request_id`を指定。`cli`・`mode`・`model`・`effort`・`session_id`は含めない |
+
+`start`・`resume`では任意の`exclusive_with`に、同じrepo内で同時実行を禁止するIssue番号の配列を指定できます。値は1～99999999の整数です。省略・空配列は追加の排他指定なしで、同じIssueの排他は常に適用されます。`notify`には指定できません。片側が相手を列挙していれば双方を排他するため、両方の要求へ書く必要はありません。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#148","action":"resume","cli":"codex","mode":"implement","session_id":"11111111-1111-4111-8111-111111111111","body_sha256":"<Issue本文のUTF-8バイト列のSHA-256>","exclusive_with":[18,129]}
+```
+
+この#148の要求を先に、次に#18・#129の要求を登録すると、`--max-running 2`では#148の終端確認・終了記録の読戻し後に#18・#129を2並列で開始できます。#18・#129同士を排他する必要はありません。要求の受付順が開始順を決めるため、排他指定が後から来た要求を先行させることはありません。既に走行中の実行は中断せず、その終端を待ちます。
+
+排他はサーバ管理下の同一repo内に適用します。待機中の要求同士は排他を保持せず、指定は要求の受付時に固定します。要求コメントの編集や`notify`で実行中の排他条件を変更しません。作業結果やRunner終了コードに関係なく、実行の終端と終了記録が確定すれば排他を解除します。成功確認や成果評価が必要な場合は、利用者・ChatGPTが報告を確認してから後続要求を登録してください。
+
+通知の例です。先にIssue本文を更新してSHAを計算し、新しい要求IDを使います。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","issue":"owner/repo#123","action":"notify","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+```
+
+開始・再開の本文SHAは子Runnerが実際に取得した本文をCLIへ転送する前に照合します。不一致ならCLIは起動しません。通知は管理中の対象要求・生存する子Runner・OS資格情報・通知実行UUIDを照合し、取得本文SHAも配送前に確認します。別実行へ再接続しません。全実行枠が使用中でも通知を処理できます。Runner受付はCLI受領・作業反映・完了の保証ではありません。
+
+待機は受付順です。同じIssueや`exclusive_with`で競合する子が終端するまで起動せず、待機順を追い越す新規実行もしません。先頭が排他待ちの場合、後続の非競合要求も待機します。通知だけは実行枠・排他待ち・待機列の制約から分離します。別Issue間のソース・DB・成果物の競合、モデル選択、並列可否、個別操作の承認は利用者・ChatGPT等が判断してください。
+
+要求のJSON重複キー・不正型・未知項目・対象不一致を拒否します。GitHubの実投稿者IDを`gh`認証ユーザーのIDと照合し、Closed・PR・除外Issueを実行しません。通常コメント、Runner報告、本文更新だけでは起動しません。同じGitHub認証主体を使うAgentの意図的な偽装は独立して排除できません。
+
+#### 5.3.2 記録・UNKNOWN・停止
+
+通常ログはコンソールだけへ出します。子Runnerの英語・アイコン・Issue表示を維持し、識別のない本文行にはIssueを補います。コンソール文字列から成功を判定しません。正常な定期監視ごとの表示はありません。
+
+対応するTTYでは、最下段に開始・終了イベントを固定します。VS Code端末（xterm.js系、`TERM_PROGRAM=vscode`・`TERM=xterm`または`xterm-256color`）、tmux、GNU Screenと、そのバックエンドを使うbyobuが対象です。tmux／screen内は`TMUX`・`STY`または`TERM_PROGRAM=tmux`と、`screen`・`tmux`系の`TERM`を組み合わせて検出します。byobuの設定変数だけでは有効にしません。64桁・4行未満、非TTY、リダイレクト、未知の端末では通常ログへ戻します。端末名だけがxtermである場合は対応を推測しません。
+
+```text
+01:00 #123 Started -> 01:01 #124 Started -> 01:20 #123 Ended PARTIAL
+```
+
+固定行には時刻・Issue番号・開始／終了・終了時の判定の順で表示し、要求UUIDは表示しません。要求UUIDは内部照合・追加通知の宛先・GitHubの要求／状態記録と報告ヘッダに保持します。同じIssueの連続実行を厳密に区別する場合は、GitHubの要求IDを確認してください。開始は子Runnerが標準CLIプロセスを実際に起動した時点、終了は子Runnerの終了・出力回収時に表示します。時刻は既存の終了表示と同じローカルタイムゾーンです。子から匿名パイプで固定項目だけを受け、通常ログを解析しません。表示通知の欠落・不整合は固定行をUNKNOWNにするだけで、実行・投稿の判定を変更しません。
+
+| 終了イベントの例 | 意味 |
+| --- | --- |
+| `Ended PASS` / `Ended PARTIAL` / `Ended FAIL` / `Ended UNKNOWN` | 報告済みの作業判定。Runner終了0をPASSへ置換しない |
+| `Ended PASS:REPORT_ERR` | 作業判定はPASSだが、報告投稿・読戻しは正常完了していない |
+| `Ended UNKNOWN:CLI_ERR` | 標準CLIの正常完了を確認できない |
+| `Ended UNKNOWN:INVALID_REPORT` | 投稿原文は保持し、構造化した作業判定は不成立 |
+| `Ended NOT_STARTED` | CLI起動前に停止 |
+
+固定行はASCIIだけで構成し、古いイベントから単位ごと表示対象外にします。右端に折り返さない長さを使い、表示用メモリは最大64イベントです。通常ログの日本語・絵文字・ANSI装飾は通常領域でそのまま表示します。イベント発生時と端末サイズ変更時に固定行を更新し、API待機中もサーバの一出力経路で子ログを排出します。停止シグナルのハンドラからは表示せず、停止受付の通知も通常の出力処理で行います。
+
+端末の幅・高さが変わると、通常ログの末尾より後ろにある旧固定行を消し、最下段を確保してスクロール領域とイベント行を更新します。ログの途中出力がある場合は、改行まで領域変更と固定行更新を待ちます。64桁・4行未満では通常ログへ戻り、必要な大きさに戻ると固定表示を再開します。通常ログやスクロールバック全体を消去する処理は行いません。幅に入らないイベントは単位ごと表示対象外になるため、狭い画面では最新の一件だけ、または空欄になる場合があります。固定行に残らないイベントはGitHubの要求・終了記録と通常の終了報告で確認します。
+
+上段固定はスクロール領域の上端を下げ、通常ログがスクロールバックへ入らない場合があるため使用しません。下段固定はDECSTBMで上端を画面先頭に保ち、代替画面や履歴消去を使いません。[xterm.jsのスクロール処理](https://github.com/xtermjs/xterm.js/blob/master/src/common/services/BufferService.ts)と[GNU Screenのスクロール処理](https://sources.debian.org/src/screen/5.0.1-3/ansi.c/)で履歴への扱いを確認しています。tmux・screen・byobu内の履歴は、それぞれのコピー／スクロールバック機能で確認してください。外側の端末の履歴とは区別します。
+
+tmuxとbyobu（tmuxバックエンド）では固定表示・リサイズに対応します。接続クライアントでのスクロールバック保持とCtrl+C時の復元は個別の受入対象です。GNU Screenとbyobuのscreenバックエンドは実機未受入です。端末表示の確認は、実GitHubの要求から実行・投稿するサーバ全体の受入とは区別します。
+
+正常終了、Ctrl+C、捕捉可能な異常ではスクロール領域・カーソル・装飾を通常状態へ戻します。端末制御の失敗時は固定表示を止め、Runnerの結果には反映しません。SIGKILLや接続消失後の復元は保証しません。必要なら端末の標準リセット機能を使ってください。固定行は実行・承認・評価の正本ではなく、ベル・再通知・評価管理・永続通知履歴はありません。tmux・screen・byobuのステータスバーや設定は変更せず、pane／window内の最下段を使います。これらを製品の必須依存として追加することもありません。
+
+GitHubには`ISSUE_RUNNER_STATE: {...}`の1行コメントで開始準備と終了を記録します。指定した`exclusive_with`は開始準備記録にも保存します。開始準備の全文読戻し後だけ実行・配送し、結果不明の書込みを無条件に再投稿しません。既存Runner報告のヘッダに`Runner request`を追加して要求へ対応付けます。Agent最終報告原文は変更しません。終了記録は要求IDとRunner終了コード、または通知の受付状態が中心で、CLI・session・モデル・作業結果を重複投稿しません。終了コード0でも作業PASSとは限りません。3から未投稿・作業失敗を推測せず、既存報告とコンソールを確認します。
+
+終了記録の例です。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0}
+```
+
+開始準備があり終了確認のないstart／resumeはUNKNOWNです。同じ要求IDは再実行せず、そのIssueや排他で関係するIssueの新しいIDの要求も起動しません。UNKNOWNにより拒否された要求は自動再試行しません。拒否理由には未確定の元Issueと要求IDを表示します。通知の結果不明も再送しません。利用者が元のコンソール・標準CLI保存済み会話・OS上の実行残留・GitHub報告を照合し、子Runnerと関連CLIが実際に終端したことを確認した場合だけ、UNKNOWNとなった元実行のIssueへ、次の確認記録を新しいコメントで追記します。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"resolved"}
+```
+
+これは`gh`認証ユーザーによる実終端確認であり、元作業のPASS・報告送信成功・未実行を宣言するものではありません。元要求IDは再使用できません。続行するなら、実行済み副作用も確認して新しいIDのstart／resumeを登録します。自動UNKNOWN解消や過去実行への再接続はありません。要求・状態記録は運用上追記専用とし、削除・書換えによる完全復元は保証しません。GitHubへの記録とOS起動の厳密な原子性も保証しません。
+
+Ctrl+Cの初回は新規受付・起動を止め、待機要求を破棄し、実行中のRunnerと報告処理の正常終端を待ちます。子を独立セッションで起動するため、親へのCtrl+CはCLIへ直接伝播しません。もう一度中断すると、管理中の子RunnerへSIGTERMを送り、その既存のCLI後片付けを待ちます。強制終了やホスト停止時は残留・報告成否を確認し、必要ならUNKNOWNとして扱ってください。GitHub経由の個別停止機能はありません。
+
+サーバと管理下の実行が終端し、不明状態を照合した後は通常の手動コマンドへ戻れます。待機要求がサーバ停止後に起動することはありません。GitHub通信失敗・rate limitでは受付処理を待機し、取得GETは再開できますが、Agent実行・不明な投稿・通知は自動再試行しません。`Retry-After`・利用枠リセット予定を考慮します。[GitHubのページング](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api)では、repo名形式と数値repo ID形式の次ページリンクに対応し、数値IDは対象repoの実IDと照合します。ページ途中の失敗では要求索引を進めません。
+
+独自の永続設定・ログ・DB・キュー・session保存・ソケットファイルは作成しません。OS排他と実行状態はメモリで扱い、永続記録はGitHub、CLI履歴は標準CLIへ委譲します。サーバはLLMを使いませんが、起動されたCLIには契約に応じた利用枠・料金が発生します。サーバ経路は合成GitHubと隔離プロセスで検証し、実GitHubの要求投稿から実モデル起動までの受入は別途必要です。
+
 ## 6. コマンドリファレンス
 
 使用法の正本は `issue --help` です。
@@ -194,6 +305,8 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
              [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]
              [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
+       issue --server --repo OWNER/REPO [--work-root PATH]
+             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]
        issue -h | --help | --version
 ```
 
@@ -211,6 +324,13 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
 | `--effort LEVEL` | 任意、標準CLI設定 | 選択したCLIとモデルがサポートする推論レベル |
 | `--` と表示引数 | 任意、追加なし | Runner引数の末尾に置く。Codexは `--color auto\|always\|never`、Claudeは `--name NAME`。区切りは省略可 |
 | `-h`, `--help`, `--version` | 任意、単独使用可 | 使用方法または版を表示して終了 |
+| `--server` | 任意 | フォアグラウンドで構造化要求を監視。ISSUE、CLI・mode・resume等の実行指定と併用不可 |
+| `--repo OWNER/REPO` | サーバで必須 | 監視repo。Git管理下ではoriginと一致必須 |
+| `--work-root PATH` | サーバで任意、現在ディレクトリ | すべての子Runnerの作業ルート |
+| `--max-running N` | サーバで任意、1 | 正の整数。2以上の並列実行に対応 |
+| `--poll-interval SECONDS` | サーバで任意、60 | 秒単位、30未満は拒否 |
+| `--exclude-issue NUMBER` | サーバで任意、繰返し可 | 管理用Issue等の明示除外 |
+| `--request-id UUID`, `--body-sha256 HEX` | サーバ子実行で対指定 | 要求対応ヘッダと転送本文SHA照合。通常の手動実行では不要 |
 
 モデル・推論レベル・表示引数の値には、空白だけの値、先頭ハイフン、制御文字、200文字を超える値を使用できません。再開する会話は利用者が標準CLIで確認してください。異なるCLIや同時実行間の共有ファイルへの書込みは利用者が調整します。
 
@@ -225,7 +345,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.1.48の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.0の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -287,6 +407,8 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 
 `Work result` はAIの申告で、PASS・FAIL・PARTIAL・UNKNOWN (agent report)・NOT ACCEPTED（報告値は「未受入」）の5種類です。CLI起動前の停止は `not run`、当回応答や有効な結果欄を確認できない場合は `undetermined` です。Runnerの正常終了を作業PASSと読み替えないでください。結果欄が不正でも、安全な本文は投稿できます。
 
+サーバ自身の終了0は受付停止後に子Runnerを回収して停止したことを表します。個々の子の成功・作業PASSを意味しません。サーバの致命的な起動・処理エラーは終了3、引数解析の拒否は終了2です。子の結果は各Runner表示・既存報告・最小の終了記録で確認してください。
+
 | `GitHub report` | 意味と確認先 |
 | --- | --- |
 | `posted and verified` | コメントのID・対象Issue・全文一致を確認。併記URLで読める |
@@ -304,7 +426,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.1.48
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.0
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -390,17 +512,18 @@ Runnerによる定期取得、追加のモデル要求、外部API連携、認�
 
 ## 8. 開発・保守
 
-ルート直下の [issue](issue) が実行・配布の正本、このREADMEが唯一の説明文書、[test_issue.py](test_issue.py) が合成回帰試験です。公開helpは実行ファイルが生成します。開発・配布・実行のための専用の管理ファイルや監督処理は追加しません。
+ルート直下の [issue](issue) が実行・配布の正本、このREADMEが唯一の説明文書、[test_issue.py](test_issue.py) が合成回帰試験です。公開helpは実行ファイルが生成します。サーバは同じ配布物を子として起動します。独自の永続管理ファイルは作成しません。
 
-- 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。追加コメントの取得や指示の解析はしません。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
+- 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。手動実行では追加コメントを取得しません。サーバは構造化コメントの許可済み引数だけを解析し、指示本文は同じ取得経路を使います。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
 - Runnerの端末表示は共通の `🔗`・種別絵文字・`[owner/repo#番号]`・英語で統一します。対象識別情報は当回の呼出経路で受け渡し、永続化しません。CLIの本文・エラー理由は検査後に細い罫線内で元の言語を保ちます。終了要約と安全検査済み報告全文は太い罫線で区切ります。
+- サーバの端末制御は`ServerConsole`へ集約します。標準CLIや手動モードへ固定行を追加しません。子の匿名表示パイプは固定項目と時刻だけを運び、CLIへ継承しません。表示の失敗・通知欠落は実行・報告の判定から分離します。
 - 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、通知受付を使わないCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告にはUTF-8で送信可能な日本語・Markdownを使います。不可視文字や制御文字は警告対象で、本文の送信拒否条件にはしません。端末表示・引数・識別情報の文字検査は別に維持します。不要な不可視文字やANSIエスケープを挿入せず、説明には `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントの正規のJSONデコードで取得した原文を、削除・置換・正規化・改行変換・再生成せず投稿します。
 - 送信前に原文とJSON文字列の復号表現を検査します。制御文字を除いた検査用表現も既存の秘密検査へ渡し、既知の資格情報が不可視文字で分断された場合も検査します。検査用JSON文字列は再エスケープして文脈を保ち、投稿原文とは分離します。既知の資格情報署名、秘密鍵、パスワード付きURL、資格情報の実値代入などが対象です。妥当なJSONでは未設定の値 `null` と文字列の値を区別します。資格情報欄の空でない文字列は、文字列の `"null"` やシェル変数参照に似た表記も実値として検査します。シェル代入の変数参照はその文脈で扱います。長いファイル名やハッシュだけでは拒否しません。同一イベントの表示断片はまとめて検査します。署名のない未知の秘密や、独立したイベント間に分かれた断片には検出の保証がありません。公開してよい内容だけを報告してください。
 - JSONの開始候補は本文中の引用符の位置にかかわらず探し、標準デコーダで一つの値を読みます。成功した範囲内の入れ子や文字列を別の候補として再走査しません。曖昧な長い候補の再試行が検査予算を超えた場合やデコーダの深さ制限に達した場合は、保守的に非表示・未送信とします。Codex・Claudeの単一表示、複数断片、診断、モデル等の表示値、最終送信は同じ秘密判定を通ります。
 - ヘッダと原文を連結し、所属・対象・秘密の検査を経て、OPEN状態を再確認します。同じIssueに一度送信して受領コメントのID・URL・本文を読み戻します。容量は標準CLI・OS・GitHub・ghの制約に従います。投稿が拒否された場合は投稿状態と表示可能な理由を示し、本文が端末表示にも安全な場合だけ全文を表示します。
-- 認証、権限、課金、設定、セッション、履歴、ログは標準CLI・OS・利用者に委ねます。Runnerは独自の永続管理を行いません。通知受付の一意性は当回の抽象ソケットで確保します。責務追加には明示承認が必要です。
+- 認証、権限、課金、設定、セッション、履歴、ログは標準CLI・OS・利用者に委ねます。Runnerは独自の永続管理ファイルを持ちません。サーバの要求・最小状態はGitHub、当回の受付・排他・実行枠はメモリと抽象ソケットで扱います。サーバの受付・FIFO・並列枠・明示されたIssue間排他は機械的な管理だけを行い、作業内容や成果を判断しません。
 
 この3ファイルがあるディレクトリから、次のコマンドで全試験を実行します。試験は標準unittestを使い、一時ディレクトリでgh・Codex・Claudeと配置先を合成します。
 

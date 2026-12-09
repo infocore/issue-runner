@@ -2603,5 +2603,1134 @@ class Updates(Fixture):
         with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(["1","--accept-updates","--last"])
 
 
+def server_request_row(identifier=1, number=1, **values):
+    """サーバ要求の合成値を、実Issueや実資格情報を使わず作る。"""
+    row = dict(schema_version=1, request_id=f"00000000-0000-4000-8000-{identifier:012d}",
+               issue=f"{REPO}#{number}", action="start", cli="codex", mode="review",
+               body_sha256=hashlib.sha256("合成指示".encode()).hexdigest())
+    row.update(values)
+    return row
+
+
+def server_comment(row, identifier=1, *, state=False, author=7, created="2026-12-09T00:00:10Z"):
+    number = int(row["issue"].rsplit("#", 1)[1])
+    return dict(id=identifier, body=(ISSUE.STATE_PREFIX if state else ISSUE.REQUEST_PREFIX) + " " + json.dumps(row,separators=(",",":")),
+                issue_url=f"https://api.github.com/repos/{REPO}/issues/{number}", html_url=reference(number, identifier),
+                user=dict(id=author, login="tester"), created_at=created, updated_at=created)
+
+
+class ServerContracts(unittest.TestCase):
+    def test_server_arguments_and_manual_boundaries(self):
+        opts = ISSUE.parse_args(["--server", "--repo", REPO, "--max-running", "2"])
+        self.assertEqual((opts.poll_interval, opts.max_running, opts.work_root), (60, 2, None))
+        self.assertFalse(hasattr(opts,"requester"))
+        for seconds in (30,59,60,120):
+            self.assertEqual(ISSUE.parse_args(["--server","--repo",REPO,"--poll-interval",str(seconds)]).poll_interval,seconds)
+        for extra in (["--poll-interval", "29"], ["--poll-interval", "0"], ["--poll-interval", "-1"], ["--max-running", "0"], ["--cli", "codex"], ["--mode", "review"],
+                      ["--resume", SID], ["--notify"], ["--exclude-issue", "0"], ["--repo", "bad/repo/extra"]):
+            with self.subTest(extra=extra), self.assertRaises(ISSUE.Refused):
+                ISSUE.parse_args(["--server", "--repo", REPO, *extra])
+        for args in (["--server"], ["1", "--poll-interval", "60"], ["1", "--request-id", SID]):
+            with self.subTest(args=args), self.assertRaises(ISSUE.Refused): ISSUE.parse_args(args)
+        opts = ISSUE.parse_args(["1", "--request-id", SID, "--body-sha256", "a" * 64])
+        self.assertEqual(opts.request_id, SID)
+
+    def test_request_schema_and_exact_whole_comment(self):
+        good = server_request_row()
+        text = ISSUE.REQUEST_PREFIX + " " + json.dumps(good,separators=(",",":"))
+        self.assertEqual(ISSUE.server_request(text, REPO, 1), good)
+        self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+"\n"+json.dumps(good,indent=2),REPO,1),good)
+        for edit in (dict(cli="other"), dict(mode="auto"), dict(schema_version=True), dict(body_sha256="A" * 64),
+                     dict(issue="other/repo#1"), dict(extra="shell"), dict(action="stop"), dict(request_id="bad"),
+                     dict(model="--unsafe"), dict(effort=True), dict(cli=[])):
+            with self.subTest(edit=edit), self.assertRaises((ValueError, TypeError)):
+                ISSUE.server_request(ISSUE.REQUEST_PREFIX + json.dumps({**good, **edit}), REPO, 1)
+        for key in ("mode", "body_sha256", "request_id"):
+            bad = dict(good); del bad[key]
+            with self.assertRaises(ValueError): ISSUE.server_request(ISSUE.REQUEST_PREFIX + json.dumps(bad), REPO, 1)
+        for bad in ("explanation\n" + text, text + "\nextra", "```\n" + text + "\n```",
+                    text[:-1] + ', "action":"start"}', text.replace('"schema_version":1', '"schema_version":NaN')):
+            with self.assertRaises((ValueError, TypeError)): ISSUE.server_request(bad, REPO, 1)
+
+    def test_resume_and_notify_fields_do_not_change_permissions(self):
+        resume = server_request_row(action="resume", session_id=SID)
+        self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX + json.dumps(resume), REPO, 1)["session_id"], SID)
+        notify = server_request_row(action="notify", target_request_id=SID)
+        del notify["cli"]; del notify["mode"]
+        self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX + json.dumps(notify), REPO, 1)["target_request_id"], SID)
+        for key, value in (("cli", "claude"), ("mode", "implement"), ("model", "haiku"), ("effort", "low"), ("session_id", SID)):
+            with self.assertRaises(ValueError):
+                ISSUE.server_request(ISSUE.REQUEST_PREFIX + json.dumps({**notify, key: value}), REPO, 1)
+
+    def test_exclusive_issues_validate_start_resume_and_prepared_records(self):
+        for action in ("start","resume"):
+            for values in ([],[18,129],[1,2,2]):
+                with self.subTest(action=action,values=values):
+                    req=server_request_row(action=action,exclusive_with=values)
+                    if action=="resume":req["session_id"]=SID
+                    self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(req),REPO,1),req)
+                    prepared={k:req[k] for k in ("schema_version","request_id","issue","action","body_sha256","exclusive_with")}
+                    prepared["state"]="prepared"
+                    index=ISSUE.ServerIndex(REPO,7);index.state(prepared)
+                    self.assertEqual(index.prepared[req["request_id"]]["exclusive_with"],values)
+        for values in (None,18,"18",{},[True],[0],[-1],[100000000],["18"],[18.0]):
+            with self.subTest(values=values):
+                req=server_request_row(exclusive_with=values)
+                with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(req),REPO,1)
+                prepared={k:req[k] for k in ("schema_version","request_id","issue","action","body_sha256","exclusive_with")}
+                prepared["state"]="prepared"
+                with self.assertRaises(ValueError):ISSUE.ServerIndex(REPO,7).state(prepared)
+        req=server_request_row(action="notify",target_request_id=SID,exclusive_with=[])
+        del req["cli"];del req["mode"]
+        with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(req),REPO,1)
+        req["state"]="prepared"
+        with self.assertRaises(ValueError):ISSUE.ServerIndex(REPO,7).state(req)
+
+    def test_exclusive_conflicts_are_symmetric_and_repo_scoped(self):
+        first=server_request_row(1,148,exclusive_with=[18,129])
+        for other,expected in ((server_request_row(2,18),True),(server_request_row(3,129),True),
+                               (server_request_row(4,148),True),(server_request_row(5,77),False),
+                               (server_request_row(6,18,issue="other/repo#18"),False)):
+            with self.subTest(other=other["issue"]):
+                self.assertEqual(ISSUE.exclusive_conflict(first,other),expected)
+                self.assertEqual(ISSUE.exclusive_conflict(other,first),expected)
+        self.assertFalse(ISSUE.exclusive_conflict(server_request_row(2,18),server_request_row(3,129)))
+
+    def test_unknown_exclusion_is_retained_until_confirmed_termination(self):
+        for ending in (dict(state="finished",runner_exit=0),dict(state="finished",runner_exit=3),dict(state="resolved")):
+            index=ISSUE.ServerIndex(REPO,7)
+            req=server_request_row(1,148,exclusive_with=[18,129])
+            prepared={k:req[k] for k in ("schema_version","request_id","issue","action","body_sha256","exclusive_with")}
+            prepared["state"]="prepared";index.state(prepared)
+            self.assertTrue(index.blocked(server_request_row(2,18)))
+            self.assertTrue(index.blocked(server_request_row(3,129)))
+            self.assertTrue(index.blocked(server_request_row(4,77,exclusive_with=[148])))
+            self.assertFalse(index.blocked(server_request_row(5,99)))
+            with self.assertRaises(ValueError):index.state({**prepared,"exclusive_with":[]})
+            index.state(dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],**ending))
+            self.assertFalse(index.blocked(server_request_row(2,18)))
+            self.assertIn(req["request_id"],index.requests)
+        index=ISSUE.ServerIndex(REPO,7)
+        index.state(dict(schema_version=1,request_id=SID,issue=f"{REPO}#18",state="prepared",action="notify",body_sha256="a"*64,target_request_id=OTHER))
+        self.assertFalse(index.blocked(server_request_row(2,18,exclusive_with=[129])))
+
+    def test_index_cutoff_duplicate_edit_and_author(self):
+        index = ISSUE.ServerIndex(REPO, 7)
+        old = server_comment(server_request_row(1), 1, created="2026-12-08T00:00:00Z")
+        fresh = server_comment(server_request_row(2), 2)
+        own = server_comment(server_request_row(3), 3, author=9)
+        foreign = server_comment(server_request_row(4), 4, author=8)
+        edited = server_comment(server_request_row(5), 5); edited["updated_at"] = "2026-12-09T00:00:11Z"
+        duplicate = server_comment(server_request_row(2), 6)
+        with redirect_stdout(io.StringIO()):
+            result = index.ingest([old, fresh, own, foreign, edited, duplicate], "2026-12-09T00:00:00Z")
+            self.assertEqual([r["request_id"] for r in result], [server_request_row(2)["request_id"]])
+            self.assertEqual(index.ingest([fresh], ""), [])
+
+    def test_unknown_blocks_new_id_until_explicit_resolution(self):
+        index = ISSUE.ServerIndex(REPO, 7)
+        req = server_request_row()
+        prepared = {k: req[k] for k in ("schema_version", "request_id", "issue", "action", "body_sha256")}
+        prepared["state"] = "prepared"
+        index.state(prepared)
+        self.assertTrue(index.blocked(server_request_row(number=1))); self.assertFalse(index.blocked(server_request_row(number=2)))
+        index.state(dict(schema_version=1, request_id=req["request_id"], issue=req["issue"], state="resolved"))
+        self.assertFalse(index.blocked(server_request_row(number=1))); self.assertIn(req["request_id"], index.requests)
+        with self.assertRaises(ValueError): index.state({**prepared, "body_sha256": "b" * 64})
+
+    def test_record_identity_types_and_conflicts(self):
+        index = ISSUE.ServerIndex(REPO, 7)
+        req = server_request_row()
+        record = dict(schema_version=1, request_id=req["request_id"], issue=req["issue"], state="finished", runner_exit=0)
+        with self.assertRaises(ValueError): index.state(record)
+        index.state(dict(schema_version=1, request_id=req["request_id"], issue=req["issue"], state="prepared", action="start", body_sha256=req["body_sha256"]))
+        for bad in ({**record, "runner_exit": True}, {**record, "issue": f"{REPO}#2"}, {**record, "extra": "x"}):
+            with self.assertRaises(ValueError): index.state(bad)
+        index.state(record); self.assertFalse(index.blocked(server_request_row(number=1)))
+        row = server_comment(req)
+        for edit in (dict(id=True), dict(issue_url="https://api.github.com/repos/other/repo/issues/1"),
+                     dict(user=dict(id=True)), dict(html_url=reference(2)), dict(created_at="bad")):
+            with self.assertRaises((ISSUE.Refused, ValueError)): ISSUE.comment_identity({**row, **edit}, REPO)
+
+    def test_api_paging_and_incomplete_page_never_returns_partial(self):
+        api = ISSUE.ServerAPI(ISSUE.Workspace(REPO, "/tmp", False))
+        page = [server_comment(server_request_row())]
+        headers = dict(date="Wed, 09 Dec 2026 00:00:00 GMT", link=f'<https://api.github.com/repos/{REPO}/issues/comments?page=2>; rel="next"')
+        with mock.patch.object(api, "request", side_effect=[(page, headers), ISSUE.Refused("page failed")]):
+            with self.assertRaises(ISSUE.Refused): api.comments()
+        with mock.patch.object(api, "request", side_effect=[(page, headers), ([], dict(date=headers["date"]))]) as get:
+            rows, stamp = api.comments("2026-12-08T00:00:00Z")
+            self.assertEqual(rows, page); self.assertGreater(stamp, 0); self.assertEqual(get.call_count, 2)
+        for link in ('<https://evil.invalid/comments?page=2>; rel="next"', '<https://api.github.com/user>; rel="next"'):
+            with mock.patch.object(api, "request", return_value=(page, {**headers, "link": link})):
+                with self.assertRaises(ISSUE.Refused): api.comments()
+
+    def test_api_numeric_repository_pages_use_verified_named_destination(self):
+        page=[server_comment(server_request_row())]
+        for since in (None,"2026-12-08T00:00:00Z"):
+            with self.subTest(since=since):
+                api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+                suffix="&since=2026-12-08T00%3A00%3A00Z" if since else ""
+                query="per_page=100&sort=created&direction=asc"+suffix
+                headers=dict(date="Wed, 09 Dec 2026 00:00:00 GMT")
+                next_header=lambda n:{**headers,"link":f'<https://api.github.com/repositories/42/issues/comments?{query}&page={n}>; rel="next"'}
+                responses=[(page,next_header(2)),(dict(id=42,full_name=REPO),{}),([],next_header(3)),([],headers)]
+                with mock.patch.object(api,"request",side_effect=responses) as get:
+                    rows,stamp=api.comments(since)
+                self.assertEqual(rows,page);self.assertGreater(stamp,0)
+                self.assertEqual([c.args[0] for c in get.call_args_list],
+                                 [f"/repos/{REPO}/issues/comments?{query}",f"/repos/{REPO}",
+                                  f"/repos/{REPO}/issues/comments?{query}&page=2",
+                                  f"/repos/{REPO}/issues/comments?{query}&page=3"])
+
+    def test_numeric_pagination_rejects_wrong_or_unverified_destinations(self):
+        page=[server_comment(server_request_row())]
+        header=dict(date="Wed, 09 Dec 2026 00:00:00 GMT")
+        good=dict(id=42,full_name=REPO)
+        cases=[("https://api.github.com/repositories/43/issues/comments?page=2",good),
+               ("https://api.github.com/repositories/42/issues/comments?page=2",dict(id=True,full_name=REPO)),
+               ("https://api.github.com/repositories/42/issues/comments?page=2",dict(id=0,full_name=REPO)),
+               ("https://api.github.com/repositories/42/issues/comments?page=2",dict(id=42,full_name="other/repo")),
+               ("https://api.github.com/repositories/42/issues/comments?page=2",dict(id=42,full_name=None)),
+               ("https://api.github.com/repositories/42/issues/comments?page=2",[]),
+               ("https://api.github.com/repositories/42/issues/comments?page=2",ISSUE.Refused("metadata unavailable")),
+               ("https://evil.invalid/repositories/42/issues/comments?page=2",good),
+               ("http://api.github.com/repositories/42/issues/comments?page=2",good),
+               ("https://api.github.com/repositories/42/issues?page=2",good),
+               ("https://api.github.com/repositories/42/issues/comments?page=2#fragment",good)]
+        for link,identity in cases:
+            with self.subTest(link=link,identity=identity):
+                api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+                second=identity if isinstance(identity,Exception) else (identity,{})
+                with mock.patch.object(api,"request",side_effect=[(page,{**header,"link":f'<{link}>; rel="next"'}),second]) as get:
+                    with self.assertRaises(ISSUE.Refused):api.comments()
+                    self.assertLessEqual(get.call_count,2)
+
+    def test_numeric_pagination_failure_and_alias_loop_never_return_partial(self):
+        first=[server_comment(server_request_row())]
+        header=dict(date="Wed, 09 Dec 2026 00:00:00 GMT")
+        first_query="per_page=100&sort=created&direction=asc"
+        first_link=f'<https://api.github.com/repositories/42/issues/comments?{first_query}&page=2>; rel="next"'
+        for last in (ISSUE.Refused("page two unavailable"),
+                     ([],{**header,"link":f'<https://api.github.com/repositories/42/issues/comments?{first_query}>; rel="next"'})):
+            api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+            with mock.patch.object(api,"request",side_effect=[(first,{**header,"link":first_link}),(dict(id=42,full_name=REPO),{}),last]) as get:
+                with self.assertRaises(ISSUE.Refused):api.comments()
+                self.assertEqual(get.call_count,3)
+
+    def test_api_rate_limits_transport_and_exact_json_bytes(self):
+        api = ISSUE.ServerAPI(ISSUE.Workspace(REPO, "/tmp", False))
+        response = subprocess.CompletedProcess([], 1, b'HTTP/2 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n{}', b'HTTP 429')
+        with mock.patch.object(ISSUE, "gh", return_value=response) as call, mock.patch.object(ISSUE.time, "monotonic", return_value=100):
+            with self.assertRaises(ISSUE.Refused): api.request("/user")
+            self.assertGreaterEqual(api.retry_at, 220)
+            with self.assertRaises(ISSUE.Refused): api.request("/user")
+            self.assertEqual(call.call_count, 1)
+        api.retry_at = 0
+        payload = json.dumps(dict(body="first\r\nnext\u200b"), ensure_ascii=False).encode()
+        response = subprocess.CompletedProcess([], 0, b'HTTP/2 200 OK\r\nDate: Wed, 09 Dec 2026 00:00:00 GMT\r\n\r\n' + payload, b'')
+        with mock.patch.object(ISSUE, "gh", return_value=response):
+            self.assertEqual(api.request("/user")[0]["body"], "first\r\nnext\u200b")
+        api.retry_at = 0
+        with mock.patch.object(ISSUE, "gh", side_effect=subprocess.TimeoutExpired("gh", 40, stderr=b"secret fragment")):
+            with self.assertRaises(ISSUE.Refused) as error: api.request("/user")
+            self.assertNotIn("secret fragment", str(error.exception))
+
+    def test_state_comments_are_single_line_and_read_back_exactly(self):
+        req=server_request_row()
+        common=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"])
+        records=[dict(common,state="prepared",action="start",body_sha256=req["body_sha256"]),
+                 dict(common,state="finished",runner_exit=0)]
+        for record in records:
+            with self.subTest(state=record["state"]):
+                api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False));posted=[];reads=[]
+                def reply(path,*,body=None):
+                    if body is not None:
+                        self.assertEqual(path,f"/repos/{REPO}/issues/1/comments")
+                        posted.append(body)
+                    else:
+                        self.assertEqual(path,f"/repos/{REPO}/issues/comments/300")
+                        reads.append(path)
+                    row=server_comment(record,300,state=True);row["body"]=posted[0]
+                    return row,{}
+                with mock.patch.object(api,"request",side_effect=reply):api.record(record)
+                expected=ISSUE.STATE_PREFIX+" "+json.dumps(record,ensure_ascii=False,separators=(",",":"))
+                self.assertEqual(posted,[expected]);self.assertEqual(len(reads),1)
+                self.assertNotIn("\n",posted[0]);self.assertNotIn("\r",posted[0])
+                self.assertEqual(ISSUE.server_json(posted[0],ISSUE.STATE_PREFIX),record)
+
+    def test_write_readback_failure_is_not_reposted(self):
+        target=ISSUE.Workspace(REPO,"/tmp",False);api=ISSUE.ServerAPI(target)
+        req=server_request_row()
+        record=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],state="prepared",action="start",body_sha256=req["body_sha256"])
+        with mock.patch.object(api,"request",return_value=(dict(id=300,html_url=reference(identifier=300)),{})) as post, \
+             mock.patch.object(ISSUE,"read_posted_comment",side_effect=ISSUE.Refused("readback failed")) as read:
+            with self.assertRaises(ISSUE.Refused):api.record(record)
+            self.assertEqual(post.call_count,1);self.assertEqual(read.call_count,1)
+            self.assertGreater(api.retry_at,time.monotonic())
+
+    def test_polling_rejects_missing_dates_invalid_pages_and_repeated_links(self):
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+        for page,headers in (([],{}),({},dict(date="Wed, 09 Dec 2026 00:00:00 GMT")),
+                             ([True],dict(date="Wed, 09 Dec 2026 00:00:00 GMT"))):
+            with mock.patch.object(api,"request",return_value=(page,headers)):
+                with self.assertRaises(ISSUE.Refused):api.comments()
+        path=f"https://api.github.com/repos/{REPO}/issues/comments?per_page=100&sort=created&direction=asc"
+        with mock.patch.object(api,"request",return_value=([],dict(date="Wed, 09 Dec 2026 00:00:00 GMT",link=f'<{path}>; rel="next"'))):
+            with self.assertRaises(ISSUE.Refused):api.comments()
+
+    def test_edited_or_invalid_trusted_state_fails_closed(self):
+        index=ISSUE.ServerIndex(REPO,7);req=server_request_row()
+        record=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],state="prepared",action="start",body_sha256=req["body_sha256"])
+        row=server_comment(record,state=True);row["updated_at"]="2026-12-09T00:00:11Z"
+        with self.assertRaises(ISSUE.Refused):index.ingest([row],"")
+        row=server_comment({**record,"state":"unsupported"},identifier=2,state=True)
+        with self.assertRaises(ISSUE.Refused):index.ingest([row],"")
+
+    def test_child_command_metadata_does_not_change_manual_report(self):
+        target=ISSUE.Workspace(REPO,"/tmp",False)
+        item=dict(exit_code=0,work_result="PARTIAL",seconds=1,final="unchanged",session_id=SID)
+        manual=ISSUE.parse_args(["1"])
+        body=ISSUE.markdown_comment(manual,item,target)
+        self.assertNotIn("Runner request:",body)
+        managed=ISSUE.parse_args(["1","--request-id",OTHER,"--body-sha256","a"*64])
+        other=ISSUE.markdown_comment(managed,item,target)
+        self.assertEqual(other.replace("- Runner request: "+OTHER+"\n",""),body)
+        self.assertTrue(other.endswith("unchanged"))
+
+    def test_api_wait_pumps_only_output_and_propagates_failure(self):
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False));api.pump=mock.Mock()
+        def success():time.sleep(.06);return 123
+        self.assertEqual(api.call(success),123);self.assertGreater(api.pump.call_count,0)
+        def failure():time.sleep(.02);raise ISSUE.Refused("fixture unavailable")
+        with self.assertRaises(ISSUE.Refused):api.call(failure)
+        api.cancelled=lambda:True
+        with mock.patch.object(api,"request") as get:
+            with self.assertRaises(ISSUE.Refused):api.comments()
+            get.assert_not_called()
+
+
+SERVER_GH_MOCK = r'''
+import json,os,sys,fcntl
+from pathlib import Path
+from urllib.parse import urlsplit,parse_qs,urlencode
+p=Path(os.environ["IR_FIXTURE"])
+args=sys.argv[1:]
+with (p/"server-lock").open("a") as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX)
+ data=json.loads((p/"server-data.json").read_text())
+ with (p/"calls.jsonl").open("a") as out:print(json.dumps(dict(tool="gh",args=args,cwd=str(Path.cwd()))),file=out)
+ def save():
+  (p/"server-data.json").write_text(json.dumps(data))
+ def comment(number,body):
+  identifier=data.get("next_id",1000);data["next_id"]=identifier+1
+  row=dict(id=identifier,body=body,user=dict(id=data.get("user_id",7),login="tester"),
+           issue_url=f"https://api.github.com/repos/fixture/one/issues/{number}",
+           html_url=f"https://github.com/fixture/one/issues/{number}#issuecomment-{identifier}",
+           created_at="2026-12-09T00:00:20Z",updated_at="2026-12-09T00:00:20Z")
+  data["comments"].append(row);save();return row
+ if args[:2]==["issue","view"]:
+  number=int(args[2]);body=data.get("bodies",{}).get(str(number),"合成指示")
+  print(json.dumps(dict(number=number,body=body,state="OPEN",url=f"https://github.com/fixture/one/issues/{number}")));sys.exit(0)
+ if args[:2]==["issue","comment"]:
+  number=int(args[2]);raw=sys.stdin.buffer.read();body=raw.decode()
+  (p/f"original-{number}.txt").write_bytes(raw)
+  row=comment(number,body)
+  if data.get("report_lost"):sys.exit(1)
+  print(row["html_url"]);sys.exit(0)
+ assert args[0]=="api"
+ include="--include" in args
+ endpoint=next(a for a in args if a.startswith(("/repos/","/user","repos/")))
+ parsed=urlsplit(endpoint);path=parsed.path.lstrip("/")
+ post="POST" in args
+ headers={"Date":"Wed, 09 Dec 2026 00:00:00 GMT"}
+ status=200
+ if path=="user":value=dict(id=data.get("user_id",7),login="tester")
+ elif path=="repos/fixture/one":value=dict(id=42,full_name="fixture/one")
+ elif path=="repos/fixture/one/issues/comments":
+  value=data["comments"]
+  if data.get("paged_comments"):
+   query=parse_qs(parsed.query);page=int(query.get("page",["1"])[0]);value=value[page-1:page]
+   if page<len(data["comments"]):
+    query["page"]=[str(page+1)]
+    headers["Link"]='<https://api.github.com/repositories/42/issues/comments?'+urlencode(query,doseq=True)+'>; rel="next"'
+ elif path.startswith("repos/fixture/one/issues/comments/"):
+  identifier=int(path.rsplit("/",1)[1]);value=next(r for r in data["comments"] if r["id"]==identifier)
+  if data.get("bad_prepared_readback") and value["body"].startswith("ISSUE_RUNNER_STATE:") and json.loads(value["body"].partition(":")[2]).get("state")=="prepared":
+   value={**value,"body":value["body"]+"wrong"}
+ elif path.startswith("repos/fixture/one/issues/"):
+  number=int(path.split("/")[4])
+  if post:
+   value=comment(number,json.load(sys.stdin)["body"]);status=201
+   if data.get("lost_prepared") and value["body"].startswith("ISSUE_RUNNER_STATE:") and json.loads(value["body"].partition(":")[2]).get("state")=="prepared":
+    print("HTTP/2 503 Unavailable\r\nRetry-After: 60\r\n\r\n{}")
+    sys.exit(1)
+  else:
+   value=dict(number=number,state=data.get("states",{}).get(str(number),"open"),html_url=f"https://github.com/fixture/one/issues/{number}")
+   if number in data.get("prs",[]):value["pull_request"]={}
+ else:sys.exit(90)
+ if include:
+  print(f"HTTP/2 {status} OK\r")
+  for k,v in headers.items():print(k+": "+v+"\r")
+  print("\r")
+ print(json.dumps(value))
+'''
+
+
+class ServerDisplay(unittest.TestCase):
+    class Terminal(io.StringIO):
+        def isatty(self): return True
+        def fileno(self): return 99
+
+    def console(self):
+        stream=self.Terminal()
+        with mock.patch.dict(os.environ,dict(TERM_PROGRAM="vscode",TERM="xterm-256color",TMUX="",STY="")):
+            console=ISSUE.ServerConsole(stream)
+        return console,stream
+
+    def test_fixed_row_keeps_normal_logs_and_uses_bottom_margin(self):
+        console,stream=self.console()
+        with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((80,10))):
+            console.event(1,"Started","01:00",1)
+            console.write("日本語のログ\n\x1b[31merror\x1b[0m\n")
+            before=stream.getvalue();console.resize();self.assertEqual(stream.getvalue(),before)
+            console.event(2,"Started","01:01",2)
+            console.restore()
+        value=stream.getvalue()
+        self.assertIn("\x1b[1;9r",value);self.assertIn("\x1b[10;1H",value)
+        self.assertIn("日本語のログ\n\x1b[31merror\x1b[0m\n",value)
+        self.assertIn("01:00 #1 Started -> 01:01 #2 Started",value)
+        self.assertIn("\x1b[r",value);self.assertIn("\x1b[0m",value)
+        self.assertNotIn("\x1b[?1049",value);self.assertNotIn("\x1b[3J",value)
+
+    def test_event_width_uses_whole_ascii_events_and_bounded_memory(self):
+        console,stream=self.console();console.enabled=False
+        for n in range(100):console.event(n,"Started","01:00",n+1)
+        self.assertEqual(len(console.events),64)
+        value=console.line(40)
+        self.assertLessEqual(len(value),39);self.assertTrue(value.endswith("01:00 #99 Started"))
+        self.assertNotIn("01:00 #98 Start",value.replace("01:00 #98 Started",""))
+        console.event(3,"Started","00:00",1)
+        self.assertTrue(console.line(40).endswith("01:00 #99 Started"))
+        self.assertEqual(console.line(2),"")
+
+    def test_fixed_events_show_issue_and_time_without_request_uuid(self):
+        console,_=self.console();console.enabled=False
+        server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),None,None)
+        self.addCleanup(server.selector.close);server.console=console
+        for number in (148,149):
+            request=server_request_row(number,number);original=dict(request)
+            worker=dict(request=request,event_buffer=b"",started=False,end=None,event_invalid=False)
+            row=dict(event="started",time="18:12",at=number)
+            server.display_events(worker,json.dumps(row).encode()+b"\n")
+            self.assertEqual(worker["request"],original)
+        self.assertEqual(console.line(80),"18:12 #148 Started -> 18:12 #149 Started")
+        console.event(148,"Ended PARTIAL","18:20",150)
+        self.assertIn("18:20 #148 Ended PARTIAL",console.line(80))
+        self.assertNotIn("@",console.line(80))
+
+    def test_resize_keeps_fixed_row_and_recovers_from_small_terminal(self):
+        console,stream=self.console()
+        for columns,lines,active in ((80,10,True),(100,12,True),(64,8,True),(40,3,False),(100,12,True)):
+            with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((columns,lines))):
+                console.event(1,"Started","01:00",1)
+                self.assertEqual(console.active,active)
+                console.write("normal\n")
+        console.restore()
+        self.assertIn("\x1b[1;11r",stream.getvalue());self.assertIn("normal\n",stream.getvalue())
+        self.assertNotIn("disabled after terminal resize",stream.getvalue())
+
+    def test_partial_output_defers_control_updates_until_newline(self):
+        console,stream=self.console()
+        with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((80,10))):
+            console.event(1,"Started","01:00",1)
+            console.write("partial 日本語 e\u0301 🙂")
+        before=stream.getvalue()
+        with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((64,8))):
+            console.event(1,"Ended PARTIAL","01:01",2);console.resize()
+            self.assertEqual(stream.getvalue(),before)
+            console.write(" finished\n")
+            self.assertEqual(console.size,os.terminal_size((64,8)))
+            self.assertTrue(console.active)
+            self.assertIn("partial 日本語 e\u0301 🙂 finished\n",stream.getvalue())
+            console.write("last partial")
+            console.restore()
+        self.assertIn("last partial\n\x1b[J",stream.getvalue())
+        self.assertFalse(console.active)
+
+    def test_known_multiplexer_and_byobu_backends_are_detected(self):
+        base=dict(TERM_PROGRAM="",TERM="screen-256color",TMUX="",STY="",BYOBU_BACKEND="")
+        cases=[dict(TERM_PROGRAM="tmux",TMUX="/tmp/fixture,123,0"),
+               dict(TMUX="/tmp/fixture,123,0",TERM="tmux-256color"),
+               dict(TMUX="/tmp/fixture,123,0",BYOBU_BACKEND="tmux"),
+               dict(STY="123.fixture",TERM="screen"),
+               dict(STY="123.fixture",BYOBU_BACKEND="screen"),
+               dict(TERM_PROGRAM="tmux",TERM="screen.xterm-256color")]
+        for case in cases:
+            with self.subTest(case=case),mock.patch.dict(os.environ,{**base,**case}):
+                self.assertTrue(ISSUE.ServerConsole(self.Terminal()).enabled)
+
+    def test_byobu_config_alone_does_not_enable_fixed_output(self):
+        base=dict(TERM_PROGRAM="",TERM="screen-256color",TMUX="",STY="",BYOBU_BACKEND="tmux")
+        for extra in ({},{"BYOBU_BACKEND":"screen"},{"TERM":"dumb","TMUX":"session"}):
+            with mock.patch.dict(os.environ,{**base,**extra}):
+                self.assertFalse(ISSUE.ServerConsole(self.Terminal()).enabled)
+
+    def test_unknown_terminal_and_unverified_multiplexer_fallback(self):
+        for env in (dict(TERM_PROGRAM="unknown",TERM="xterm"),dict(TERM_PROGRAM="vscode",TERM="dumb"),
+                    dict(TERM_PROGRAM="vscode",TERM="xterm",TMUX="session")):
+            with mock.patch.dict(os.environ,env):
+                console=ISSUE.ServerConsole(self.Terminal());self.assertFalse(console.enabled)
+        with mock.patch.dict(os.environ,dict(TERM_PROGRAM="vscode",TERM="xterm",TMUX="",STY="")):
+            console=ISSUE.ServerConsole(io.StringIO());console.event(1,"Started","00:00",1);console.write("plain\n")
+            self.assertEqual(console.stream.getvalue(),"plain\n")
+
+    def test_terminal_control_failure_does_not_block_normal_output(self):
+        class Broken(self.Terminal):
+            def write(self,text):
+                if "\x1b" in text:raise OSError("control unavailable")
+                return super().write(text)
+        console,_=self.console();console.stream=Broken()
+        with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((80,10))):
+            console.event(1,"Started","00:00",1);console.restore();console.write("normal\n")
+        self.assertFalse(console.enabled);self.assertEqual(console.stream.getvalue(),"normal\n")
+
+    def test_stop_handler_defers_display_with_an_api_wait_thread(self):
+        import threading
+        console,stream=self.console()
+        server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),None,None)
+        self.addCleanup(server.selector.close);server.console=console
+        original=stream.write;pending=True
+        ready=threading.Event();done=threading.Event()
+        def worker():ready.set();done.wait()
+        thread=threading.Thread(target=worker);thread.start();ready.wait()
+        def write(text):
+            nonlocal pending
+            if pending:
+                pending=False
+                os.kill(os.getpid(),signal.SIGTERM)
+                time.sleep(.03)
+            return original(text)
+        previous=signal.signal(signal.SIGTERM,server.stop)
+        try:
+            with redirect_stdout(console),mock.patch.object(stream,"write",side_effect=write), \
+                 mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((80,10))):
+                console.event(1,"Started","01:00",1)
+                self.assertTrue(server.stopping)
+                self.assertNotIn("Stopping:",stream.getvalue())
+                server.pump_output();server.pump_output()
+                self.assertEqual(stream.getvalue().count("Stopping:"),1)
+                console.restore()
+        finally:
+            signal.signal(signal.SIGTERM,previous);done.set();thread.join()
+        self.assertFalse(console.active)
+
+    def test_display_pipe_fragmentation_validation_and_no_duplicate_start(self):
+        opts=SimpleNamespace();target=ISSUE.Workspace(REPO,"/tmp",False)
+        server=ISSUE.IssueServer(opts,target,None,None);self.addCleanup(server.selector.close)
+        server.console=mock.Mock()
+        worker=dict(request=server_request_row(),event_buffer=b"",started=False,end=None,event_invalid=False)
+        row=dict(event="started",time="01:00",at=1);raw=json.dumps(row).encode()+b"\n"
+        server.display_events(worker,raw[:4]);server.display_events(worker,raw[4:]);server.display_events(worker,raw)
+        self.assertEqual(server.console.event.call_count,1)
+        self.assertEqual(server.console.event.call_args.args,(1,"Started","01:00",1))
+        self.assertEqual(server.console.event.call_args.kwargs,{})
+        for bad in (dict(row,time="\x1b[31m"),dict(row,extra="private"),dict(row,at=True)):
+            server.display_events(worker,json.dumps(bad).encode()+b"\n")
+        self.assertTrue(worker["event_invalid"]);self.assertEqual(server.console.event.call_count,1)
+
+    def test_end_display_distinguishes_work_cli_and_publication(self):
+        target=ISSUE.Workspace(REPO,"/tmp",False)
+        cases=[("PASS","PASS","SUCCESS",True,True,0,"Ended PASS"),
+               ("PARTIAL","PASS","SUCCESS",True,True,0,"Ended PARTIAL"),
+               ("FAIL","PASS","SUCCESS",True,True,0,"Ended FAIL"),
+               ("PASS","PASS",ISSUE.UNKNOWN,True,True,3,"Ended PASS:REPORT_ERR"),
+               (None,"FAIL","NOT_POSTED",True,True,3,"Ended UNKNOWN:CLI_ERR"),
+               (ISSUE.UNKNOWN,"PASS","SUCCESS",True,False,3,"Ended UNKNOWN:INVALID_REPORT"),
+               (None,"FAIL","NOT_POSTED",False,True,2,"Ended NOT_STARTED")]
+        for work,cli,posting,launched,valid,code,expected in cases:
+            with self.subTest(expected=expected):
+                server=ISSUE.IssueServer(SimpleNamespace(),target,None,None)
+                self.addCleanup(server.selector.close);server.console=mock.Mock()
+                row=dict(event="ended",at=1,time="01:00",work=work,cli=cli,posting=posting,launched=launched,valid=valid,exit=code)
+                proc=mock.Mock();proc.poll.return_value=code;proc.stdout.closed=True
+                server.running[SID]=dict(proc=proc,request=server_request_row(),channel=SimpleNamespace(closed=True),end=row,event_invalid=False)
+                with mock.patch.object(server.selector,"select",return_value=[]),mock.patch.object(server,"record"):
+                    server.collect(0)
+                self.assertEqual(server.console.event.call_args.args[1],expected)
+                self.assertEqual(server.console.event.call_args.args,(1,expected,"01:00",1))
+                self.assertEqual(server.console.event.call_args.kwargs,{})
+                self.assertEqual(server.running,{})
+
+    def test_pty_emits_scrolling_region_and_restores_without_alternate_screen(self):
+        import termios
+        master,slave=os.openpty()
+        self.addCleanup(os.close,master);self.addCleanup(os.close,slave)
+        fcntl.ioctl(slave,termios.TIOCSWINSZ,__import__('struct').pack("HHHH",8,80,0,0))
+        stream=os.fdopen(os.dup(slave),"w",buffering=1);self.addCleanup(stream.close)
+        with mock.patch.dict(os.environ,dict(TERM_PROGRAM="vscode",TERM="xterm",TMUX="",STY="")):
+            console=ISSUE.ServerConsole(stream);console.event(1,"Started","01:00",1);console.write("log\n");console.restore()
+        os.set_blocking(master,False);data=b"";deadline=time.monotonic()+1
+        while time.monotonic()<deadline:
+            try:data+=os.read(master,8192)
+            except BlockingIOError:
+                if b"\x1b[r" in data:break
+                time.sleep(.005)
+        self.assertIn(b"\x1b[1;7r",data);self.assertIn(b"log\r\n",data);self.assertIn(b"\x1b[r",data);self.assertIn(b"\x1b[0m",data)
+        self.assertNotIn(b"\x1b[?1049",data)
+
+    def test_display_metadata_contains_no_arbitrary_values_and_broken_pipe_is_ignored(self):
+        read,write=os.pipe()
+        options=SimpleNamespace(server_event_fd=write)
+        item=dict(work_result=SECRET_VALUES[0],posting="private payload",execution_result="PASS",launch_started=True)
+        ISSUE.server_display_event(options,"ended",item,3)
+        raw=os.read(read,4096);os.close(read)
+        self.assertNotIn(SECRET_VALUES[0].encode(),raw);self.assertNotIn(b"private payload",raw)
+        self.assertEqual(json.loads(raw)["work"],ISSUE.UNKNOWN)
+        read,write=os.pipe();os.close(read)
+        ISSUE.server_display_event(SimpleNamespace(server_event_fd=write),"ended",item,3)
+
+    def test_event_order_uses_monotonic_clock_even_if_wall_clock_moves_back(self):
+        read,write=os.pipe()
+        with mock.patch.object(ISSUE.time,"monotonic_ns",side_effect=[10,20]), \
+             mock.patch.object(ISSUE.time,"time_ns",side_effect=[200,100]):
+            options=SimpleNamespace(server_event_fd=write)
+            ISSUE.server_display_event(options,"started")
+            ISSUE.server_display_event(options,"ended",dict(work_result="PASS",posting="SUCCESS",execution_result="PASS",launch_started=True),0)
+        rows=[json.loads(line) for line in os.read(read,4096).splitlines()];os.close(read)
+        self.assertEqual([r["at"] for r in rows],[10,20])
+
+    def test_tmux_emulated_scrollback_preserves_earliest_log(self):
+        self.check_tmux_history(False)
+
+    def test_byobu_tmux_backend_preserves_status_and_history(self):
+        self.check_tmux_history(True)
+
+    def check_tmux_history(self, byobu):
+        if not shutil.which("tmux"):self.skipTest("optional tmux emulator unavailable")
+        import shlex
+        with tempfile.TemporaryDirectory(prefix="issue-terminal-test-") as folder:
+            root=Path(folder);socket=str(root/"socket");script=root/"screen.py"
+            script.write_text("import sys,time,json,os;sys.path.insert(0,"+repr(str(SCRIPT.parent))+");import test_issue as t\n"
+                              "from pathlib import Path\n"
+                              "c=t.ISSUE.ServerConsole(sys.stdout);assert c.enabled;c.event(1,'Started','01:00',1)\n"
+                              "for i in range(50): c.write('HISTORY-'+str(i)+'\\n')\n"
+                              "c.event(2,'Started','01:01',2);c.event(1,'Ended PARTIAL','01:20',3)\n"
+                              "c.write('PARTIAL-日本語-e\\u0301-🙂');c.flush()\n"
+                              "Path("+repr(str(root/"ready"))+").write_text(json.dumps(dict(enabled=c.enabled,backend=os.environ.get('BYOBU_BACKEND',''))))\n"
+                              "initial=c.size\n"
+                              "while not Path("+repr(str(root/"stop"))+").exists():\n"
+                              " if os.get_terminal_size()!=c.size and c.line_open:c.write('-PARTIAL-END\\n')\n"
+                              " c.resize()\n"
+                              " if c.size!=initial:\n"
+                              "  initial=c.size;c.write('AFTER-RESIZE-'+str(c.size.columns)+','+str(c.size.lines)+' 日本語 e\\u0301 🙂'+('x'*160)+'\\n');c.flush()\n"
+                              "  Path("+repr(str(root/"resized"))+").write_text(str(c.size.columns)+','+str(c.size.lines))\n"
+                              " time.sleep(.03)\n"
+                              "c.restore();print('SHELL-READY',flush=True)\n"
+                              "Path("+repr(str(root/"restored"))+").touch();time.sleep(15)\n")
+            command=["tmux","-S",socket,"-f","/dev/null"]
+            env=dict(os.environ)
+            for key in ("TMUX","STY","BYOBU_BACKEND"):env.pop(key,None)
+            if byobu:env["BYOBU_BACKEND"]="tmux"
+            try:
+                result=subprocess.run([*command,"new-session","-d","-s","isolated","-x","80","-y","10",
+                                       shlex.join([sys.executable,"-B",str(script)])],capture_output=True,timeout=5,env=env)
+                self.assertEqual(result.returncode,0,result.stderr)
+                # byobu相当の二段ステータスを隔離サーバだけに設定し、既存セッションへ接続しない。
+                if byobu:
+                    subprocess.run([*command,"set-option","-g","status","2"],check=True,capture_output=True,timeout=5)
+                deadline=time.monotonic()+5
+                while not (root/"ready").exists() and time.monotonic()<deadline:time.sleep(.03)
+                self.assertTrue((root/"ready").exists())
+                probe=json.loads((root/"ready").read_text());self.assertTrue(probe["enabled"])
+                if byobu:self.assertEqual(probe["backend"],"tmux")
+                history=subprocess.run([*command,"capture-pane","-p","-S","-1000","-t","isolated"],capture_output=True,text=True,timeout=5)
+                self.assertEqual(history.returncode,0,history.stderr)
+                for number in range(50):self.assertIn(f"HISTORY-{number}\n",history.stdout)
+                self.assertIn("01:00 #1 Started -> 01:01 #2 Started -> 01:20 #1 Ended PARTIAL",history.stdout)
+                for columns,rows in ((100,14),(64,14),(64,8),(139,32),(153,27),(153,33),(80,10),(40,3),(100,14)):
+                    subprocess.run([*command,"resize-window","-t","isolated","-x",str(columns),"-y",str(rows)],check=True,capture_output=True,timeout=5)
+                    deadline=time.monotonic()+5
+                    expected=subprocess.run([*command,"display-message","-p","-t","isolated","#{pane_width},#{pane_height}"],check=True,capture_output=True,text=True,timeout=5).stdout.strip()
+                    while time.monotonic()<deadline:
+                        if (root/"resized").exists() and (root/"resized").read_text()==expected:break
+                        time.sleep(.03)
+                    self.assertEqual((root/"resized").read_text(),expected)
+                    resized=subprocess.run([*command,"capture-pane","-p","-S","-1000","-t","isolated"],capture_output=True,text=True,timeout=5)
+                    with self.subTest(columns=columns,rows=rows):
+                        height=int(expected.split(",")[1]);active=columns>=64 and height>=4
+                        self.assertEqual(resized.stdout.count("01:20 #1 Ended PARTIAL"),int(active))
+                        self.assertNotIn("disabled after terminal resize",resized.stdout)
+                        for number in range(50):self.assertIn(f"HISTORY-{number}\n",resized.stdout)
+                        pane=subprocess.run([*command,"capture-pane","-p","-t","isolated"],capture_output=True,text=True,timeout=5)
+                        if active:self.assertIn("01:20 #1 Ended PARTIAL",pane.stdout.splitlines()[-1])
+                        self.assertIn("AFTER-RESIZE-"+expected,resized.stdout)
+                        self.assertIn("PARTIAL-日本語-e\u0301-🙂-PARTIAL-END",resized.stdout)
+                (root/"stop").touch()
+                deadline=time.monotonic()+5
+                while not (root/"restored").exists() and time.monotonic()<deadline:time.sleep(.03)
+                self.assertTrue((root/"restored").exists())
+                history=subprocess.run([*command,"capture-pane","-p","-S","-1000","-t","isolated"],capture_output=True,text=True,timeout=5)
+                self.assertIn("HISTORY-0\n",history.stdout);self.assertIn("SHELL-READY",history.stdout)
+                if byobu:
+                    status=subprocess.run([*command,"show-option","-gv","status"],capture_output=True,text=True,timeout=5)
+                    self.assertEqual(status.stdout.strip(),"2")
+            finally:
+                subprocess.run([*command,"kill-server"],capture_output=True,timeout=5)
+
+    def test_screen_native_scrollback_and_restore_when_available(self):
+        if not shutil.which("screen"):self.skipTest("GNU Screen is not installed; native acceptance pending")
+        with tempfile.TemporaryDirectory(prefix="issue-screen-test-") as folder:
+            root=Path(folder);sockets=root/"sockets";sockets.mkdir(mode=0o700)
+            script=root/"display.py"
+            script.write_text("import sys,time;sys.path.insert(0,"+repr(str(SCRIPT.parent))+");import test_issue as t\n"
+                              "from pathlib import Path\n"
+                              "c=t.ISSUE.ServerConsole(sys.stdout);assert c.enabled;c.event(1,'Started','01:00',1)\n"
+                              "for i in range(80):c.write('SCREEN-HISTORY-'+str(i)+'\\n')\n"
+                              "c.event(1,'Ended PARTIAL','01:20',2)\n"
+                              "Path("+repr(str(root/"ready"))+").touch()\n"
+                              "while not Path("+repr(str(root/"stop"))+").exists():time.sleep(.03)\n"
+                              "c.restore();print('SHELL-READY',flush=True)\n"
+                              "Path("+repr(str(root/"restored"))+").touch();time.sleep(15)\n")
+            env=dict(os.environ,HOME=str(root),SCREENDIR=str(sockets),SCREENRC="/dev/null",SYSSCREENRC="/dev/null",TERM="xterm")
+            for key in ("TMUX","STY"):env.pop(key,None)
+            command=["screen","-S","isolated"]
+            try:
+                result=subprocess.run(["screen","-c","/dev/null","-h","1000","-DmS","isolated",sys.executable,"-B",str(script)],
+                                      env=env,capture_output=True,timeout=5)
+                self.assertEqual(result.returncode,0,result.stderr)
+                deadline=time.monotonic()+5
+                while not (root/"ready").exists() and time.monotonic()<deadline:time.sleep(.03)
+                self.assertTrue((root/"ready").exists())
+                capture=root/"capture"
+                subprocess.run([*command,"-X","hardcopy","-h",str(capture)],env=env,check=True,capture_output=True,timeout=5)
+                self.assertIn("SCREEN-HISTORY-0",capture.read_text())
+                self.assertIn("01:20 #1 Ended PARTIAL",capture.read_text())
+                (root/"stop").touch();deadline=time.monotonic()+5
+                while not (root/"restored").exists() and time.monotonic()<deadline:time.sleep(.03)
+                self.assertTrue((root/"restored").exists())
+            finally:
+                subprocess.run([*command,"-X","quit"],env=env,capture_output=True,timeout=5)
+
+
+class Servers(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.write("server-data.json", dict(comments=[]))
+        (self.bin/"gh").write_text(f"#!{sys.executable}\n" + SERVER_GH_MOCK)
+        invocation = r"""
+import fcntl,json,os,sys
+from pathlib import Path
+with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
+ fcntl.flock(_fixture_lock,fcntl.LOCK_EX)
+ with (Path(os.environ["IR_FIXTURE"])/"calls.jsonl").open("a") as _fixture_calls:
+  print(json.dumps(dict(tool=Path(sys.argv[0]).name,args=sys.argv[1:],cwd=str(Path.cwd()))),file=_fixture_calls)
+"""
+        for name in ("codex", "claude"):
+            (self.bin/name).write_text(f"#!{sys.executable}\n" + invocation + UPDATE_MOCK)
+        self.processes = []
+        self.addCleanup(self.cleanup_processes)
+
+    def cleanup_processes(self):
+        for proc in self.processes:
+            if proc.poll() is None: proc.send_signal(signal.SIGTERM)
+        for proc in self.processes:
+            try: proc.wait(timeout=8)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+
+    def data(self, change=None):
+        with (self.base/"server-lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row=json.loads((self.base/"server-data.json").read_text())
+            if change:
+                change(row);self.write("server-data.json",row)
+            return row
+
+    def submit(self, row, identifier=None, **kwargs):
+        self.data(lambda data:data["comments"].append(server_comment(row, identifier or len(data["comments"])+1, **kwargs)))
+
+    def start_server(self, *extra):
+        output=tempfile.TemporaryFile(); self.addCleanup(output.close)
+        # 公開引数の30秒制約を変えず、隔離ハーネスだけで監視待機を短縮する。
+        program=("import sys;sys.path.insert(0,"+repr(str(SCRIPT.parent))+");import test_issue as t;"
+                 "o=t.ISSUE.parse_args(sys.argv[1:]);o.poll_interval=.05;sys.exit(t.ISSUE.run_server(o))")
+        proc=subprocess.Popen([sys.executable,"-B","-c",program,"--server","--repo",REPO,*extra],
+                              cwd=self.root,env=self.env,stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT)
+        self.processes.append(proc)
+        self.wait_for(lambda:"Started: server" in self.output(output) or proc.poll() is not None)
+        return proc,output
+
+    def output(self, stream):
+        return os.pread(stream.fileno(),2_000_000,0).decode("utf-8","replace")
+
+    def wait_for(self, condition, timeout=10):
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            if condition():return
+            time.sleep(.03)
+        self.fail("Timed out waiting for isolated server fixture")
+
+    def states(self, state=None):
+        records=[ISSUE.server_json(r["body"],ISSUE.STATE_PREFIX) for r in self.data()["comments"] if r["body"].startswith(ISSUE.STATE_PREFIX)]
+        return [r for r in records if state is None or r["state"]==state]
+
+    def stop_server(self, proc, output):
+        proc.send_signal(signal.SIGINT);proc.wait(timeout=10)
+        self.assertEqual(proc.returncode,0,self.output(output))
+        self.assertNotIn("Traceback",self.output(output))
+
+    def test_server_bootstrap_follows_numeric_pages_without_starting_old_requests(self):
+        old=[server_comment(server_request_row(n,n),n,created="2026-12-08T00:00:00Z") for n in (1,2)]
+        self.data(lambda data:data.update(comments=old,paged_comments=True))
+        proc,out=self.start_server()
+        self.assertIsNone(proc.poll(),self.output(out))
+        self.assertEqual(self.states(),[])
+        self.submit(server_request_row(3,3))
+        self.wait_for(lambda:len(self.states("finished"))==1)
+        self.stop_server(proc,out)
+        self.assertEqual({r["issue"] for r in self.states()},{f"{REPO}#3"})
+        self.assertEqual(sum(f"/repos/{REPO}" in r["args"] for r in self.calls() if r["tool"]=="gh"),1)
+
+    def test_authenticated_user_is_selected_without_requester(self):
+        self.data(lambda row:row.update(user_id=17))
+        proc,out=self.start_server()
+        self.submit(server_request_row(1,1),author=7)
+        self.submit(server_request_row(2,2),author=17)
+        self.wait_for(lambda:len(self.states("finished"))==1)
+        self.stop_server(proc,out)
+        self.assertEqual({r["issue"] for r in self.states()},{f"{REPO}#2"})
+        calls=self.calls()
+        self.assertEqual(sum("/user" in r["args"] for r in calls if r["tool"]=="gh"),1)
+        self.assertFalse(any(a.startswith("/users/") for r in calls for a in r["args"]))
+
+    def test_invalid_authenticated_user_never_accepts_or_starts(self):
+        for value in (None,True,0,-1):
+            with self.subTest(user_id=value):
+                self.data(lambda row:row.update(user_id=value))
+                result=subprocess.run([sys.executable,"-B",str(SCRIPT),"--server","--repo",REPO],
+                                      cwd=self.root,env=self.env,capture_output=True,text=True,timeout=5)
+                self.assertEqual(result.returncode,3,result.stdout+result.stderr)
+                self.assertIn("Cannot verify the authenticated GitHub user",result.stdout)
+                self.assertNotIn("Traceback",result.stderr)
+                self.assertEqual(self.states(),[])
+                self.assertFalse(any(r["tool"] in ("codex","claude") for r in self.calls()))
+
+    def test_both_clis_start_resume_exact_original_and_single_report(self):
+        proc,out=self.start_server("--max-running","2")
+        self.submit(server_request_row(1,1,cli="codex"))
+        self.submit(server_request_row(2,2,cli="claude",action="resume",session_id=SID,model="fixture",effort="low"))
+        self.wait_for(lambda:len(self.states("finished"))==2)
+        self.stop_server(proc,out)
+        reports=[r for r in self.data()["comments"] if "CLI execution report" in r["body"]]
+        self.assertEqual(len(reports),2)
+        for n in (1,2):
+            body=(self.base/f"original-{n}.txt").read_text()
+            self.assertIn("- Runner request: "+server_request_row(n)["request_id"],body)
+            self.assertTrue(body.endswith("更新反映済み\nISSUE_REPORT: "+json.dumps(REPORT)))
+        self.assertTrue(all(r["runner_exit"]==0 for r in self.states("finished")))
+
+    def test_notify_while_slots_full_and_target_fixed(self):
+        proc,out=self.start_server()
+        start=server_request_row(1);self.submit(start)
+        self.wait_for(lambda:(self.base/"active").exists())
+        body="日本語の追加指示\n次の行"
+        self.data(lambda d:d.update(bodies={"1":body}))
+        notify=server_request_row(2,action="notify",target_request_id=start["request_id"],body_sha256=hashlib.sha256(body.encode()).hexdigest())
+        del notify["cli"];del notify["mode"];self.submit(notify)
+        self.wait_for(lambda:len(self.states("finished"))==2)
+        self.stop_server(proc,out)
+        result=next(r for r in self.states("finished") if r["request_id"]==notify["request_id"])
+        self.assertIn(result["notification"],("received","ack"))
+        self.assertIn(body,json.loads((self.base/"updates.txt").read_text().splitlines()[0])["params"]["input"][0]["text"])
+        self.assertIn("CLI received the update",self.output(out))
+
+    def test_claude_notify_bypasses_waiting_start_without_new_model_arguments(self):
+        proc,out=self.start_server()
+        req=server_request_row(1,cli="claude");self.submit(req)
+        self.wait_for(lambda:(self.base/"active").exists())
+        self.submit(server_request_row(2,2))
+        body="Claudeへの追加\n複数行";self.data(lambda d:d.update(bodies={"1":body}))
+        notify=server_request_row(3,action="notify",target_request_id=req["request_id"],body_sha256=hashlib.sha256(body.encode()).hexdigest())
+        del notify["cli"];del notify["mode"];self.submit(notify)
+        self.wait_for(lambda:len(self.states("finished"))==3,timeout=15);self.stop_server(proc,out)
+        result=next(r for r in self.states("finished") if r["request_id"]==notify["request_id"])
+        self.assertIn(result["notification"],("received","ack"))
+        self.assertIn(body,json.loads((self.base/"updates.txt").read_text().splitlines()[0])["message"]["content"])
+
+    def test_notify_pid_and_sha_checks_prevent_delivery(self):
+        proc,out=self.start_server();req=server_request_row();self.submit(req)
+        self.wait_for(lambda:(self.base/"active").exists())
+        target=ISSUE.Workspace(REPO,str(self.root),True)
+        with mock.patch.object(ISSUE,"read_issue") as fetch:
+            with self.assertRaises(ISSUE.Refused):
+                ISSUE.notify_update(SimpleNamespace(number=1),target,expected_pid=os.getpid())
+            fetch.assert_not_called()
+        self.data(lambda d:d.update(bodies={"1":"changed"}))
+        notify=server_request_row(2,action="notify",target_request_id=req["request_id"])
+        del notify["cli"];del notify["mode"];self.submit(notify)
+        self.wait_for(lambda:len(self.states("finished"))==2);self.stop_server(proc,out)
+        self.assertFalse((self.base/"updates.txt").exists())
+        self.assertIn("update was not delivered",self.output(out))
+
+    def test_unknown_requires_manual_resolution_then_new_request_id(self):
+        req=server_request_row(1)
+        prepared=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],state="prepared",action="start",body_sha256=req["body_sha256"])
+        self.data(lambda d:d["comments"].append(server_comment(prepared,100,state=True,author=7,created="2026-12-08T00:00:00Z")))
+        proc,out=self.start_server()
+        resolution=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],state="resolved")
+        self.data(lambda d:d["comments"].append(server_comment(resolution,101,state=True)))
+        self.submit(server_request_row(2),identifier=102)
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual(self.states("finished")[0]["request_id"],server_request_row(2)["request_id"])
+
+    def test_notify_missing_managed_target_never_starts_an_agent(self):
+        proc,out=self.start_server()
+        req=server_request_row(1,action="notify",target_request_id=SID);del req["cli"];del req["mode"]
+        self.submit(req)
+        self.wait_for(lambda:"not a running managed Runner" in self.output(out));self.stop_server(proc,out)
+        self.assertEqual(self.states(),[]);self.assertFalse((self.base/"active").exists())
+
+    def test_exclusive_predecessor_then_two_parallel_followers(self):
+        prefix=r"""
+import atexit,fcntl,json,os,time
+from pathlib import Path
+_native_trace=Path(os.environ["IR_FIXTURE"])/"exclusive-lifecycle"
+def _native_record(stage,ordinal=None):
+ with _native_trace.open("a+") as out:
+  fcntl.flock(out,fcntl.LOCK_EX);out.seek(0)
+  if ordinal is None:ordinal=1+sum(json.loads(line)["stage"]=="begin" for line in out)
+  print(json.dumps(dict(stage=stage,ordinal=ordinal,at=time.monotonic_ns())),file=out)
+ return ordinal
+_native_ordinal=_native_record("begin")
+atexit.register(_native_record,"end",_native_ordinal)
+if _native_ordinal>1:
+ while not (Path(os.environ["IR_FIXTURE"])/"release-followers").exists():time.sleep(.02)
+"""
+        for name in ("codex","claude"):(self.bin/name).write_text(f"#!{sys.executable}\n"+prefix+UPDATE_MOCK)
+        release=self.base/"release-followers";self.addCleanup(release.touch)
+        def events():
+            path=self.base/"exclusive-lifecycle"
+            if not path.exists():return []
+            with path.open() as stream:
+                fcntl.flock(stream,fcntl.LOCK_SH)
+                return [json.loads(line) for line in stream]
+        self.control(final="合成の一部完了報告\nISSUE_REPORT: "+json.dumps(dict(schema_version=1,result="PARTIAL")))
+        proc,out=self.start_server("--max-running","2")
+        first=server_request_row(1,148,action="resume",session_id=SID,exclusive_with=[18,129])
+        self.submit(first);self.submit(server_request_row(2,18));self.submit(server_request_row(3,129,cli="claude"))
+        self.wait_for(lambda:sum(r["stage"]=="begin" for r in events())==3)
+        rows=events();starts={r["ordinal"]:r["at"] for r in rows if r["stage"]=="begin"}
+        first_end=next(r["at"] for r in rows if r["stage"]=="end" and r["ordinal"]==1)
+        self.assertLess(first_end,min(starts[2],starts[3]))
+        self.assertEqual({r["ordinal"] for r in rows if r["stage"]=="end"},{1})
+        release.touch();self.wait_for(lambda:len(self.states("finished"))==3);self.stop_server(proc,out)
+        ends={r["ordinal"]:r["at"] for r in events() if r["stage"]=="end"}
+        self.assertLess(max(starts[2],starts[3]),min(ends[2],ends[3]))
+        records=self.states();prepared=[r for r in records if r["state"]=="prepared"]
+        self.assertEqual([r["issue"] for r in prepared],[f"{REPO}#{n}" for n in (148,18,129)])
+        self.assertEqual(prepared[0]["exclusive_with"],[18,129])
+        first_end=next(i for i,r in enumerate(records) if r["state"]=="finished" and r["request_id"]==first["request_id"])
+        for follower in prepared[1:]:self.assertGreater(records.index(follower),first_end)
+        self.assertEqual(self.output(out).count("Work result: PARTIAL"),3)
+        self.assertTrue(all(r["runner_exit"]==0 for r in self.states("finished")))
+
+    def test_new_exclusion_waits_for_active_issue_but_notify_bypasses_it(self):
+        proc,out=self.start_server("--max-running","2")
+        first=server_request_row(1,18,cli="claude");self.submit(first)
+        self.wait_for(lambda:(self.base/"active").exists())
+        follower=server_request_row(2,148,exclusive_with=[18]);self.submit(follower)
+        body="排他待機中の追加指示"
+        self.data(lambda row:row.update(bodies={"18":body}))
+        notice=server_request_row(3,18,action="notify",target_request_id=first["request_id"],body_sha256=hashlib.sha256(body.encode()).hexdigest())
+        del notice["cli"];del notice["mode"];self.submit(notice)
+        self.wait_for(lambda:len(self.states("finished"))==3);self.stop_server(proc,out)
+        records=self.states()
+        finished=lambda rid:next(i for i,r in enumerate(records) if r["state"]=="finished" and r["request_id"]==rid)
+        second_start=next(i for i,r in enumerate(records) if r["state"]=="prepared" and r["request_id"]==follower["request_id"])
+        self.assertLess(finished(notice["request_id"]),finished(first["request_id"]))
+        self.assertGreater(second_start,finished(first["request_id"]))
+        self.assertIn(records[finished(notice["request_id"])]["notification"],("received","ack"))
+
+    def test_unconfirmed_exclusion_survives_restart_until_manual_resolution(self):
+        self.data(lambda row:row.update(lost_prepared=True))
+        proc,out=self.start_server();first=server_request_row(1,148,exclusive_with=[18,129]);self.submit(first)
+        self.wait_for(lambda:len(self.states("prepared"))==1);self.stop_server(proc,out)
+        self.assertEqual(self.states("prepared")[0]["exclusive_with"],[18,129])
+        self.assertFalse(any(r["tool"] in ("codex","claude") for r in self.calls()))
+        self.data(lambda row:row.update(lost_prepared=False))
+        proc,out=self.start_server();self.submit(server_request_row(2,18),identifier=2000)
+        self.wait_for(lambda:"previous execution UNKNOWN" in self.output(out))
+        self.submit(server_request_row(3,99,exclusive_with=[148]),identifier=2001)
+        self.wait_for(lambda:self.output(out).count("previous execution UNKNOWN")==2)
+        self.assertIn(f"{REPO}#148; request "+first["request_id"],self.output(out))
+        self.assertFalse(any(r["tool"] in ("codex","claude") for r in self.calls()))
+        resolution=dict(schema_version=1,request_id=first["request_id"],issue=first["issue"],state="resolved")
+        self.data(lambda row:row["comments"].append(server_comment(resolution,2002,state=True)))
+        fresh=server_request_row(4,18,cli="claude");self.submit(fresh,identifier=2003)
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[first["request_id"],fresh["request_id"]])
+        self.assertEqual([r["tool"] for r in self.calls() if r["tool"] in ("codex","claude")],["claude"])
+
+    def test_two_slots_fifo_and_same_issue_serialization(self):
+        proc,out=self.start_server("--max-running","2")
+        for identifier,number in ((1,1),(2,2),(3,1),(4,3)):self.submit(server_request_row(identifier,number))
+        self.wait_for(lambda:len(self.states("prepared"))>=2)
+        self.assertEqual([r["issue"] for r in self.states("prepared")[:2]],[f"{REPO}#1",f"{REPO}#2"])
+        self.wait_for(lambda:len(self.states("finished"))==4,timeout=15)
+        self.stop_server(proc,out)
+        records=self.states();starts=[r["request_id"] for r in records if r["state"]=="prepared"]
+        self.assertEqual(starts,[server_request_row(n)["request_id"] for n in range(1,5)])
+        end=next(i for i,r in enumerate(records) if r["state"]=="finished" and r["request_id"]==starts[0])
+        again=next(i for i,r in enumerate(records) if r["state"]=="prepared" and r["request_id"]==starts[2])
+        self.assertLess(end,again)
+
+    def test_three_slots_keep_independent_cli_results(self):
+        proc,out=self.start_server("--max-running","3")
+        for number in (1,2,3):self.submit(server_request_row(number,number,cli="claude" if number==2 else "codex"))
+        self.wait_for(lambda:len(self.states("prepared"))==3)
+        self.assertLess(len(self.states("finished")),3)
+        self.wait_for(lambda:len(self.states("finished"))==3);self.stop_server(proc,out)
+        self.assertTrue(all(r["runner_exit"]==0 for r in self.states("finished")))
+        self.assertEqual(len([r for r in self.data()["comments"] if "CLI execution report" in r["body"]]),3)
+
+    def test_actual_body_sha_mismatch_never_starts_native_cli(self):
+        proc,out=self.start_server();self.submit(server_request_row(body_sha256="a"*64))
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual(self.states("finished")[0]["runner_exit"],2)
+        self.assertIn("SHA-256 mismatch",self.output(out));self.assertFalse((self.base/"active").exists())
+        self.assertFalse(any("CLI execution report" in r["body"] for r in self.data()["comments"]))
+
+    def test_prepared_readback_failure_and_unknown_restart_never_launch(self):
+        self.data(lambda d:d.update(bad_prepared_readback=True))
+        proc,out=self.start_server();req=server_request_row();self.submit(req)
+        self.wait_for(lambda:bool(self.states("prepared")));time.sleep(.3);self.stop_server(proc,out)
+        self.assertFalse((self.base/"active").exists())
+        self.data(lambda d:d.update(bad_prepared_readback=False))
+        proc,out=self.start_server();self.submit(server_request_row(2))
+        self.wait_for(lambda:"previous execution UNKNOWN" in self.output(out));self.stop_server(proc,out)
+        self.assertEqual(len(self.states("prepared")),1)
+
+    def test_lost_prepared_receipt_never_reposts_or_starts(self):
+        self.data(lambda d:d.update(lost_prepared=True))
+        proc,out=self.start_server();self.submit(server_request_row())
+        self.wait_for(lambda:bool(self.states("prepared")));time.sleep(.3);self.stop_server(proc,out)
+        self.assertEqual(len(self.states("prepared")),1);self.assertFalse((self.base/"active").exists())
+
+    def test_duplicate_request_id_and_old_requests_are_not_launched(self):
+        self.submit(server_request_row(1),created="2026-12-08T00:00:00Z")
+        proc,out=self.start_server()
+        self.submit(server_request_row(1),identifier=20)
+        self.submit(server_request_row(2),identifier=21)
+        self.submit(server_request_row(2),identifier=22)
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[server_request_row(2)["request_id"]])
+
+    def test_closed_pr_excluded_foreign_and_normal_comments(self):
+        self.data(lambda d:d.update(states={"1":"closed"},prs=[2]))
+        proc,out=self.start_server("--exclude-issue","3")
+        self.submit(server_request_row(1,1));self.submit(server_request_row(2,2));self.submit(server_request_row(3,3))
+        self.submit(server_request_row(4,4),author=8)
+        self.data(lambda d:d["comments"].append({**server_comment(server_request_row(5,5),5),"body":"normal report"}))
+        self.submit(server_request_row(6,6))
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual(self.states("prepared")[0]["issue"],f"{REPO}#6")
+
+    def test_ctrl_c_drains_workers_and_never_starts_waiting(self):
+        proc,out=self.start_server()
+        self.submit(server_request_row(1,1));self.submit(server_request_row(2,2))
+        self.wait_for(lambda:(self.base/"active").exists())
+        self.stop_server(proc,out)
+        self.assertEqual(len(self.states("prepared")),1);self.assertEqual(self.states("finished")[0]["runner_exit"],0)
+        self.assertIn("waiting for running Runners",self.output(out))
+
+    def test_second_interrupt_uses_existing_runner_cleanup(self):
+        proc,out=self.start_server();self.submit(server_request_row())
+        self.wait_for(lambda:(self.base/"active").exists())
+        proc.send_signal(signal.SIGINT)
+        self.wait_for(lambda:"new requests disabled" in self.output(out))
+        proc.send_signal(signal.SIGINT);proc.wait(timeout=10)
+        self.assertEqual(proc.returncode,0,self.output(out))
+        self.assertEqual(self.states("finished")[0]["runner_exit"],130)
+        self.assertIn("cooperative termination requested",self.output(out))
+
+    def test_server_lock_and_workspace_mismatch(self):
+        proc,out=self.start_server()
+        duplicate,log=self.start_server()
+        self.assertNotEqual(duplicate.poll(),None);self.assertIn("already owns",self.output(log))
+        self.stop_server(proc,out)
+        with self.assertRaises(ISSUE.Refused): ISSUE.workspace(self.root,"other/repo")
+
+    def test_report_unknown_is_not_retried_or_called_work_failure(self):
+        self.data(lambda d:d.update(report_lost=True))
+        proc,out=self.start_server();self.submit(server_request_row())
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual(self.states("finished")[0]["runner_exit"],3)
+        self.assertEqual(len([r for r in self.data()["comments"] if "CLI execution report" in r["body"]]),1)
+        self.assertIn("Work result: PASS",self.output(out));self.assertIn("outcome unknown",self.output(out))
+
+    def test_no_persistent_runner_files_and_manual_return(self):
+        before=set(self.root.rglob("*"));proc,out=self.start_server();self.submit(server_request_row())
+        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
+        self.assertEqual(set(self.root.rglob("*")),before)
+        result=subprocess.run([sys.executable,"-B",str(SCRIPT),"2","--cli","claude"],cwd=self.root,env=self.env,
+                              capture_output=True,text=True,timeout=8)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertNotIn("Runner request:",result.stdout)
+
+    def test_public_server_entrypoint_obeys_minimum_interval_and_stops(self):
+        for identifier,interval in enumerate((None,30),1):
+            with self.subTest(interval=interval):
+                output=tempfile.TemporaryFile();self.addCleanup(output.close)
+                args=[sys.executable,"-B",str(SCRIPT),"--server","--repo",REPO]
+                if interval is not None:args.extend(("--poll-interval",str(interval)))
+                proc=subprocess.Popen(args,cwd=self.root,env=self.env,stdout=output,stderr=subprocess.STDOUT)
+                self.processes.append(proc)
+                self.wait_for(lambda:"Started: server" in self.output(output))
+                self.assertIn(f"interval {60 if interval is None else interval}s",self.output(output))
+                self.submit(server_request_row(identifier));time.sleep(.3)
+                self.assertEqual(self.states(),[])
+                self.stop_server(proc,output)
+        before=len(self.calls())
+        rejected=subprocess.run([sys.executable,"-B",str(SCRIPT),"--server","--repo",REPO,"--poll-interval","29"],
+                                cwd=self.root,env=self.env,capture_output=True,text=True,timeout=5)
+        self.assertEqual(rejected.returncode,2,rejected.stdout+rejected.stderr)
+        self.assertIn("at least 30 seconds",rejected.stdout)
+        self.assertEqual(len(self.calls()),before)
+        wrong=subprocess.run([sys.executable,"-B",str(SCRIPT),"--server","--repo","other/repo"],
+                             cwd=self.root,env=self.env,capture_output=True,text=True,timeout=5)
+        self.assertEqual(wrong.returncode,3);self.assertIn("Git origin",wrong.stdout);self.assertNotIn("Traceback",wrong.stderr)
+
+    def test_abnormal_server_exit_leaves_unknown_not_a_replay(self):
+        proc,out=self.start_server();self.submit(server_request_row())
+        self.wait_for(lambda:(self.base/"active").exists())
+        # 当回の隔離サーバが所有する子だけを捕捉し、強制終了後の試験後片付けに使う。
+        children=Path(f"/proc/{proc.pid}/task/{proc.pid}/children").read_text().split()
+        owned=[]
+        for value in children:
+            pid=int(value)
+            try:
+                args=Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                if str(SCRIPT).encode() in args:owned.append(pid)
+            except FileNotFoundError:pass
+        self.assertTrue(owned)
+        watches=[]
+        for pid in owned:
+            try:watches.append(os.pidfd_open(pid))
+            except ProcessLookupError:pass
+        proc.kill();proc.wait(timeout=5)
+        for pid in owned:
+            try:os.kill(pid,signal.SIGTERM)
+            except ProcessLookupError:pass
+        try:
+            import select
+            ready,_,_=select.select(watches,[],[],8)
+            self.assertEqual(len(ready),len(watches))
+        finally:
+            for descriptor in watches:os.close(descriptor)
+        new,log=self.start_server();self.submit(server_request_row(2),identifier=2000)
+        self.wait_for(lambda:"previous execution UNKNOWN" in self.output(log));self.stop_server(new,log)
+        self.assertEqual(len(self.states("prepared")),1)
+
+
 if __name__ == "__main__":
     unittest.main()

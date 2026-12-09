@@ -10,6 +10,7 @@
     issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
                 [--accept-updates | --no-accept-updates | --notify]
                 [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [-- 表示引数]
+    issue --server --repo owner/repo [--max-running 2] [--poll-interval 60]
     issue --help       使用法と引数
     issue --version    導入版
 
@@ -39,6 +40,10 @@
     子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
+    サーバは既定60秒・最小30秒の間隔で新しい構造化要求を取得する。Ctrl+Cで受付を止め、子の終端を待つ。
+    サーバ運用中は新規の手動実行を行わない。UNKNOWNは実終端確認後のresolved記録で解除する。
+    start／resumeのexclusive_withで同じrepo内のIssue間を排他する。作業の成功を待つ条件ではない。
+    対応TTYでは最下段に開始・終了イベントを固定し、非対応・非TTY・狭い端末では通常ログを使う。
 """
 import argparse
 import errno
@@ -49,7 +54,8 @@ import struct
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import math
 import os
@@ -65,8 +71,9 @@ import threading
 import time
 import unicodedata
 import uuid
+from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.1.48"
+VERSION = "0.2.0"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1011,7 +1018,10 @@ def parse_args(argv):
                     formatter_class=argparse.RawDescriptionHelpFormatter,
                     usage="%(prog)s ISSUE [--cli {codex,claude}] [--mode {review,implement}]\n"
                           "             [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]\n"
-                          "             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n       %(prog)s -h | --help | --version",
+                          "             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
+                          "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
+                          "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
+                          "       %(prog)s -h | --help | --version",
                     epilog="Place display arguments after Runner arguments (the -- separator is optional).\n"
                            "  Codex: --color auto|always|never    Claude Code: --name NAME\n"
                            "Example: issue 'owner/repo#123' --cli claude --mode implement -- --name 'Implementation'\n"
@@ -1022,8 +1032,32 @@ def parse_args(argv):
                            "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
                            "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"
                            "Subagent messages do not acknowledge Runner input or supply the parent run's final report.\n"
-                           "If posting is uncertain, check the Issue before resending.")
-    parser.add_argument("issue", metavar="ISSUE", help="number, OWNER/REPO#NUMBER or GitHub Issue URL")
+                           "If posting is uncertain, check the Issue before resending.\n"
+                           "Server: Linux, one OS user/repository, foreground; interval minimum 30 seconds, default 60 seconds.\n"
+                           "Requests and state records must be posted by the authenticated gh user.\n"
+                           "Submit single-line ISSUE_RUNNER_REQUEST: {...} comments after server acceptance starts.\n"
+                           "Actions: start, resume (explicit UUID), notify (managed target_request_id); body_sha256 required.\n"
+                           "start/resume may set exclusive_with: [ISSUE_NUMBERS]; either side's list prevents overlap.\n"
+                           "FIFO order is retained; release follows confirmed termination, not work success. Notify does not change exclusions.\n"
+                           "State records use single-line ISSUE_RUNNER_STATE: {...} comments.\n"
+                           "Stop manual runs before server startup; do not start manual runs while serving.\n"
+                           "Ctrl+C stops acceptance and drains workers; another interrupt requests native cleanup.\n"
+                           "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show a fixed bottom event row.\n"
+                           "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
+                           "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
+                           "Fixed events show local time, #ISSUE, Started/Ended and result; old events drop by whole entries.\n"
+                           "Prepared requests are never replayed. For UNKNOWN, confirm actual termination before a resolved state record.\n"
+                           "No local persistent server state, model calls, automatic retries or work evaluation.")
+    parser.add_argument("issue", metavar="ISSUE", nargs="?", help="number, OWNER/REPO#NUMBER or GitHub Issue URL")
+    parser.add_argument("--server", action="store_true", help="poll explicit GitHub requests in the foreground (Linux)")
+    parser.add_argument("--repo", help="server repository OWNER/REPO")
+    parser.add_argument("--work-root", help="server working directory (default: current directory)")
+    parser.add_argument("--max-running", type=int, default=1, help="server execution slots (default: 1)")
+    parser.add_argument("--poll-interval", type=int, default=60, help="server polling seconds (minimum: 30, default: 60)")
+    parser.add_argument("--exclude-issue", type=int, action="append", default=[], help="server Issue exclusion; repeat as needed")
+    parser.add_argument("--request-id", help="request UUID added to server worker reports")
+    parser.add_argument("--body-sha256", help="expected SHA-256 of the exact Issue body before forwarding")
+    parser.add_argument("--server-event-fd", type=int, help=argparse.SUPPRESS)
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument("--last", action="store_true", help="resume the native CLI's latest conversation (default: new)")
     operation.add_argument("--resume", metavar="SESSION_ID", help="resume an explicit native CLI UUID")
@@ -1038,6 +1072,32 @@ def parse_args(argv):
     parser.add_argument("--version", action="version", version="Issue Runner " + VERSION)
     runner, native = split_cli_options(list(sys.argv[1:] if argv is None else argv), parser._option_string_actions)
     options = parser.parse_args(runner)
+    if options.server:
+        if (options.issue or not options.repo or native or options.last or options.resume
+                or options.model or options.effort or options.accept_updates is not None or options.no_accept_updates
+                or options.notify or options.request_id or options.body_sha256 or options.server_event_fd is not None
+                or options.max_running < 1 or options.poll_interval < 30
+                or any(n < 1 or n > 99999999 for n in options.exclude_issue)):
+            raise Refused("Invalid server arguments; poll interval must be at least 30 seconds")
+        if any(t.partition("=")[0] in ("--cli", "--mode") for t in runner):
+            raise Refused("Specify CLI and mode in execution requests, not server arguments")
+        match = re.fullmatch(REPO, options.repo)
+        if not match:
+            raise Refused("Invalid server repository")
+        options.repo = repo_name(*match.groups())
+        update_address(Workspace(options.repo, "", False), 1)
+        return options
+    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue"}
+    if not options.issue or any(t.partition("=")[0] in server_flags for t in runner):
+        raise Refused("Server arguments require --server; manual execution requires ISSUE")
+    if bool(options.request_id) != bool(options.body_sha256):
+        raise Refused("Request ID and body SHA-256 must be specified together")
+    if options.server_event_fd is not None and (not options.request_id or options.server_event_fd < 3):
+        raise Refused("Server display channel requires a managed request and a dedicated descriptor")
+    if options.request_id:
+        options.request_id = session_id(options.request_id)
+        if not re.fullmatch(r"[0-9a-f]{64}", options.body_sha256):
+            raise Refused("Invalid expected body SHA-256")
     options.repo, options.number = issue_ref(options.issue)
     if options.resume is not None:
         try:
@@ -1231,6 +1291,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
             proc = subprocess.Popen(args, cwd=target.root, env=cli_env(), stdin=stdin,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     start_new_session=True)
+            server_display_event(options, "started")
             reader = threading.Thread(target=consume_stderr, args=(proc.stderr,), daemon=True)
             reader.start()
             emit("Started: Runner (" + LABELS[options.cli] + " / " + options.mode + ")", icon="🚀", issue=issue)
@@ -1359,7 +1420,7 @@ def wire_read(stream):
     return value
 
 
-def notify_update(options, target):
+def notify_update(options, target, *, expected_pid=None, expected_sha=None, result=None, fetch_body=None):
     """新しいCLIを起動せず、同じ作業ルートのRunnerに本文更新を一度通知する。"""
     issue = f"{target.repo}#{options.number}"
     with socket.socket(socket.AF_UNIX) as connection:
@@ -1369,10 +1430,16 @@ def notify_update(options, target):
         except OSError:
             raise Refused("No update receiver in this workspace. Check the working directory and Issue") from None
         check_peer(connection)
+        if expected_pid is not None:
+            pid, _, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if pid != expected_pid:
+                raise Refused("Update receiver does not match the managed Runner")
         with connection.makefile("rwb", buffering=0) as stream:
             hello = wire_read(stream)
             run_id = session_id(hello.get("run"))
-            body = read_issue(target, options.number).decode("utf-8")
+            body = (fetch_body or read_issue)(target, options.number).decode("utf-8")
+            if expected_sha is not None and hashlib.sha256(body.encode()).hexdigest() != expected_sha:
+                raise Refused("Issue body SHA-256 mismatch; update was not delivered")
             try:
                 wire_send(stream, dict(run=run_id, ticket=hello.get("ticket"), root=target.root, repo=target.repo,
                                        number=options.number, body=body))
@@ -1387,6 +1454,8 @@ def notify_update(options, target):
     status = reply.get("status")
     if status not in states or reply.get("run") != run_id:
         raise Refused("Cannot verify update execution identity")
+    if result is not None:
+        result.update(status=status)
     runner_line(states[status], {"received": "📥", "ack": "📨", "duplicate": "ℹ️",
                                "rejected": "❌", "stale": "⚠️", "unknown": "⚠️"}[status], issue=issue)
     runner_line("Body SHA-256: " + hashlib.sha256(body.encode()).hexdigest(), issue=issue)
@@ -1619,6 +1688,7 @@ def execute_updates(options, item, target, executable, source):
         item["launch_started"] = True
         proc = subprocess.Popen(args, cwd=target.root, env=cli_env(), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        server_display_event(options, "started")
         reader = threading.Thread(target=consume_stderr, daemon=True)
         reader.start()
         os.set_blocking(proc.stdin.fileno(), False)
@@ -1977,6 +2047,8 @@ def markdown_comment(options, item, target):
     lines = [f"{LABELS[options.cli]} CLI execution report (Issue #{options.number})",
              f"- Issue: {target.repo}#{options.number}", "- " + cli, "- " + work,
              f"- Elapsed: {item['seconds']:.1f}s"]
+    if getattr(options, "request_id", None):
+        lines.append("- Runner request: " + options.request_id)
     if item.get("session_id"):
         lines.append("- Native CLI session: " + item["session_id"])
     for key, label in (("model", "Requested model"), ("effort", "Requested effort"), ("used_model", "Observed model")):
@@ -1985,17 +2057,18 @@ def markdown_comment(options, item, target):
     return "\n".join(lines) + "\n\n" + item["final"]
 
 
-def read_posted_comment(target, number, url, body):
+def read_posted_comment(target, number, url, body, *, fetch=None):
     """受領URLの一コメントだけを読み戻し、対象・識別子・本文を照合する。"""
     if not valid_comment_url(url, target, number):
         raise Refused("Invalid receipt URL")
     identifier = int(url.rsplit("-", 1)[1])
-    row, result = gh_json("api", "--hostname", "github.com", "--method", "GET",
-                          f"repos/{target.repo}/issues/comments/{identifier}")
-    if (type(row.get("id")) is not int or row["id"] != identifier or row.get("html_url") != url
+    row, result = ((fetch(identifier), None) if fetch else gh_json(
+        "api", "--hostname", "github.com", "--method", "GET", f"repos/{target.repo}/issues/comments/{identifier}"))
+    if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != identifier or row.get("html_url") != url
             or row.get("body") != body or not isinstance(row.get("issue_url"), str)
             or row["issue_url"].lower() != f"https://api.github.com/repos/{target.repo}/issues/{number}"):
-        raise Refused(gh_failure(result, "Received comment destination or body mismatch"))
+        detail = "Received comment destination or body mismatch"
+        raise Refused(gh_failure(result, detail) if result is not None else detail)
     return True
 
 
@@ -2137,6 +2210,755 @@ def terminal_finish(options, item, outcome):
     print(SUMMARY_RULE)
 
 
+REQUEST_PREFIX = "ISSUE_RUNNER_REQUEST:"
+STATE_PREFIX = "ISSUE_RUNNER_STATE:"
+
+
+def server_display_event(options, event, item=None, outcome=None):
+    """表示専用の固定値だけを匿名パイプへ渡し、失敗を実行結果へ反映しない。"""
+    descriptor = getattr(options, "server_event_fd", None)
+    if descriptor is None:
+        return
+    row = dict(event=event, at=time.monotonic_ns(), time=datetime.now().astimezone().strftime("%H:%M"))
+    if item is not None:
+        work = item.get("work_result")
+        posting = item.get("posting")
+        row.update(work=work if isinstance(work, str) and work in RESULTS and not item.get("report_error") else UNKNOWN,
+                   cli="PASS" if item.get("execution_result") == "PASS" else "FAIL",
+                   posting=posting if posting in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN) else UNKNOWN,
+                   launched=bool(item.get("launch_started")), valid=not bool(item.get("report_error")), exit=outcome)
+    try:
+        os.write(descriptor, json.dumps(row, ensure_ascii=True).encode() + b"\n")
+    except OSError:
+        pass
+    if event == "ended":
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+class ServerConsole:
+    """通常ログと最下段の有限イベント行を、サーバの一出力経路で直列化する。"""
+    def __init__(self, stream):
+        self.stream = stream
+        self.events = deque(maxlen=64)
+        self.size = None
+        self.active = False
+        self.line_open = False
+        self.dirty = False
+        term = os.environ.get("TERM", "")
+        program = os.environ.get("TERM_PROGRAM", "")
+        multiplexer = bool(os.environ.get("TMUX") or os.environ.get("STY") or program == "tmux")
+        native = program == "vscode" and term in ("xterm", "xterm-256color") and not multiplexer
+        # byobuも実バックエンドの端末識別を使う。設定変数だけで起動中とは判断しない。
+        known_mux = multiplexer and re.fullmatch(r"(?:screen|tmux)(?:[-.][A-Za-z0-9_+]+)*", term)
+        self.enabled = bool(stream.isatty() and (native or known_mux))
+
+    def isatty(self):
+        return self.stream.isatty()
+
+    def _output(self, text):
+        """通常ログと端末制御を同じ出力先へ送り、表示を確定する。"""
+        count = self.stream.write(text)
+        self.stream.flush()
+        return count
+
+    def flush(self):
+        self._output("")
+
+    def line(self, columns):
+        """ASCIIだけのイベントを単位ごと落とし、折返し用の最後の一桁を使わない。"""
+        values = [value for _, value in self.events]
+        while values and len(" -> ".join(values)) > columns - 1:
+            values.pop(0)
+        return " -> ".join(values)
+
+    def restore(self):
+        """変更したスクロール領域と装飾を戻す。端末失敗は表示だけの問題とする。"""
+        if self.active:
+            self.active = False
+            try:
+                if self.line_open:
+                    self.line_open = False
+                    self._output("\n")
+                self._output("\x1b[J\x1b7\x1b[r\x1b8\x1b[0m")
+            except (OSError, ValueError):
+                pass
+
+    def resize(self):
+        """実サイズが変わった場合だけ領域を更新し、狭い端末では通常ログへ戻す。"""
+        if not self.enabled or self.line_open:
+            return
+        try:
+            size = os.get_terminal_size(self.stream.fileno())
+            if size == self.size:
+                return
+            previous = self.size
+            self.size = size
+            control = ""
+            if self.active:
+                # 通常出力の末尾より後ろだけを消し、再配置された固定行を除去する。
+                # カーソルはdrawで保存した通常出力側にあり、直前までの本文は消さない。
+                control = "\x1b[J\x1b7\x1b[r\x1b8"
+                self.active = False
+            if size.columns < 64 or size.lines < 4:
+                self._output(control)
+                return
+            # 全画面の上端から一行だけ送り、本文を履歴へ残して最下段を空ける。
+            # 領域設定はカーソルを移動するため、本文末尾の位置を保存して戻す。
+            if previous is None:
+                control += f"\x1b[{size.lines};1H\n\n\x1b[{size.lines - 1};1H"
+            else:
+                control += "\x1b[S\x1b[1A"
+            control += f"\x1b7\x1b[1;{size.lines - 1}r\x1b8"
+            self.active = True
+            self._output(control)
+            self.draw()
+        except (OSError, ValueError):
+            self.restore()
+            self.enabled = False
+
+    def draw(self):
+        if self.active and not self.line_open:
+            try:
+                self.dirty = False
+                self._output(f"\x1b7\x1b[{self.size.lines};1H\x1b[0m\x1b[2K" + self.line(self.size.columns) + "\x1b8")
+            except (OSError, ValueError):
+                self.restore()
+                self.enabled = False
+
+    def event(self, number, label, stamp, when):
+        values = sorted([*self.events, (when, f"{stamp} #{number} {label}")], key=lambda value: value[0])[-64:]
+        self.events = deque(values, maxlen=64)
+        self.dirty = True
+        before = self.size
+        self.resize()
+        if before == self.size:
+            self.draw()
+
+    def write(self, text):
+        self.resize()
+        if text:
+            self.line_open = not text.endswith("\n")
+        count = self._output(text)
+        if not self.line_open:
+            self.resize()
+            if self.dirty:
+                self.draw()
+        return count
+
+
+def server_json(text, prefix):
+    """コメント全体を一つのJSONとして読み、重複キーと不正定数を拒否する。"""
+    if not isinstance(text, str) or not text.startswith(prefix):
+        raise ValueError()
+    row = json.loads(text[len(prefix):], object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
+    if not isinstance(row, dict) or type(row.get("schema_version")) is not int or row["schema_version"] != 1:
+        raise ValueError()
+    return row
+
+
+def exclusive_issues(row):
+    """同一repo内で排他するIssue番号だけを受け付ける。"""
+    values = row.get("exclusive_with", [])
+    if not isinstance(values, list) or any(type(n) is not int or not 1 <= n <= 99999999 for n in values):
+        raise ValueError()
+    return values
+
+
+def exclusive_conflict(left, right):
+    """片側の指定でも双方を排他し、同じIssueは常に競合とする。"""
+    left_repo, left_number = issue_ref(left["issue"])
+    right_repo, right_number = issue_ref(right["issue"])
+    return left_repo == right_repo and (left_number == right_number
+                                       or right_number in left.get("exclusive_with", [])
+                                       or left_number in right.get("exclusive_with", []))
+
+
+def server_request(text, repo, number):
+    """許可された操作と固定型の引数だけを受け付け、シェル文字列を解釈しない。"""
+    row = server_json(text, REQUEST_PREFIX)
+    common = {"schema_version", "request_id", "issue", "action", "body_sha256"}
+    action = row.get("action")
+    if action in ("start", "resume"):
+        required = common | {"cli", "mode"} | ({"session_id"} if action == "resume" else set())
+        allowed = required | {"model", "effort", "exclusive_with"}
+        exclusive_issues(row)
+        if row.get("cli") not in LABELS or row.get("mode") not in ("review", "implement"):
+            raise ValueError()
+        for key in ("model", "effort"):
+            if key in row and not valid_cli_value(row[key]):
+                raise ValueError()
+        if action == "resume":
+            row["session_id"] = session_id(row.get("session_id"))
+    elif action == "notify":
+        required = allowed = common | {"target_request_id"}
+        row["target_request_id"] = session_id(row.get("target_request_id"))
+    else:
+        raise ValueError()
+    if (not required <= row.keys() or row.keys() - allowed or row.get("issue") != f"{repo}#{number}"
+            or not isinstance(row.get("body_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"])):
+        raise ValueError()
+    row["request_id"] = session_id(row.get("request_id"))
+    return row
+
+
+def comment_identity(row, repo):
+    """GitHubのコメント識別子・投稿先・実投稿者・時刻を検査する。"""
+    if (type(row.get("id")) is not int or row["id"] < 1 or not isinstance(row.get("body"), str)
+            or not isinstance(row.get("user"), dict) or type(row["user"].get("id")) is not int
+            or row["user"]["id"] < 1):
+        raise Refused("Invalid GitHub comment identity")
+    match = re.fullmatch(rf"https://api.github.com/repos/{re.escape(repo)}/issues/({NUMBER})", row.get("issue_url", ""), re.I)
+    if not match or not valid_comment_url(row.get("html_url"), Workspace(repo, "", False), int(match[1])):
+        raise Refused("GitHub comment destination mismatch")
+    for key in ("created_at", "updated_at"):
+        if not isinstance(row.get(key), str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", row[key]):
+            raise Refused("Invalid GitHub comment timestamp")
+        datetime.strptime(row[key], "%Y-%m-%dT%H:%M:%SZ")
+    return int(match[1])
+
+
+class ServerAPI:
+    """既存ghで取得・記録し、失敗時の待機だけをメモリに保持する。"""
+    def __init__(self, target):
+        self.target = target
+        self.retry_at = 0
+        self.failures = 0
+        self.last_comment_date = 0
+        self.repository_id = None
+        self.pump = None
+        self.cancelled = None
+
+    def call(self, function):
+        """gh待機中もコンソールだけを排出し、記録や実行の状態遷移は親に残す。"""
+        if self.pump is None:
+            return function()
+        result, errors = [], []
+        def invoke():
+            try:
+                result.append(function())
+            except BaseException as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=invoke, daemon=True)
+        thread.start()
+        while thread.is_alive():
+            thread.join(0.05)
+            self.pump()
+        if errors:
+            raise errors[0]
+        return result[0]
+
+    def request(self, path, *, body=None):
+        """HTTPヘッダを受け取り、書込みは一度だけ送信する。"""
+        if time.monotonic() < self.retry_at:
+            raise Refused("GitHub requests paused after a communication or rate limit failure")
+        args = ["api", "--hostname", "github.com", "--include", "--method", "GET" if body is None else "POST", path]
+        raw = None
+        if body is not None:
+            args += ["--input", "-"]
+            raw = json.dumps(dict(body=publication_bytes(body).decode()), ensure_ascii=True).encode()
+        try:
+            response = self.call(lambda: gh(*args, data=raw))
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.retry_at = time.monotonic() + 60
+            raise Refused(gh_failure(exc)) from None
+        # JSON本文の改行表現は変換せず、HTTPヘッダだけを分離する。
+        boundary = re.search(rb"\r?\n\r?\n", response.stdout)
+        head = response.stdout[:boundary.start()] if boundary else b""
+        payload = response.stdout[boundary.end():] if boundary else b""
+        match = re.match(rb"HTTP/\S+\s+(\d{3})\b", head)
+        headers = {}
+        for line in head.splitlines()[1:]:
+            name, colon, value = line.partition(b":")
+            if colon:
+                headers[name.decode("ascii", "replace").lower()] = value.decode("ascii", "replace").strip()
+        status = int(match[1]) if match else 0
+        if response.returncode or boundary is None or not 200 <= status < 300:
+            self.failures += 1
+            wait = min(900, 60 * 2 ** min(self.failures - 1, 4))
+            try:
+                after = headers.get("retry-after", "")
+                if after:
+                    wait = max(wait, float(after) if after.isdecimal() else parsedate_to_datetime(after).timestamp() - time.time())
+                if headers.get("x-ratelimit-remaining") == "0":
+                    wait = max(wait, float(headers["x-ratelimit-reset"]) - time.time())
+            except (ValueError, TypeError, KeyError, OverflowError):
+                pass
+            if not math.isfinite(wait):
+                wait = 900
+            self.retry_at = time.monotonic() + wait
+            raise Refused(gh_failure(response, f"GitHub HTTP {status or 'unconfirmed'}; waiting at least {math.ceil(wait)} seconds"))
+        try:
+            value = json.loads(payload, object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
+        except (ValueError, RecursionError):
+            self.retry_at = time.monotonic() + 60
+            raise Refused("Invalid GitHub response JSON; no automatic write retry") from None
+        self.failures = 0
+        return value, headers
+
+    def comments(self, since=None):
+        """全ページの取得が終わるまで、取得位置や要求索引を確定しない。"""
+        base = f"/repos/{self.target.repo}/issues/comments"
+        query = dict(per_page=100, sort="created", direction="asc")
+        if since:
+            query["since"] = since
+        path = base + "?" + urlencode(query)
+        seen, rows, stamp = set(), [], None
+        while path:
+            if self.cancelled and self.cancelled():
+                raise Refused("Server stopping; partial comment scan was not committed")
+            if path in seen:
+                raise Refused("GitHub pagination repeated a page")
+            seen.add(path)
+            page, headers = self.request(path)
+            if not isinstance(page, list):
+                raise Refused("Invalid GitHub comment page")
+            for row in page:
+                if not isinstance(row, dict):
+                    raise Refused("Invalid GitHub comment row")
+                if isinstance(row.get("body"), str) and row["body"].startswith((REQUEST_PREFIX, STATE_PREFIX)):
+                    comment_identity(row, self.target.repo)
+                    rows.append(row)
+            try:
+                date = parsedate_to_datetime(headers["date"])
+                if date.tzinfo is None:
+                    raise ValueError()
+                stamp = date.timestamp() if stamp is None else min(stamp, date.timestamp())
+                self.last_comment_date = max(self.last_comment_date, date.timestamp())
+            except (KeyError, ValueError, TypeError, OverflowError):
+                raise Refused("GitHub response Date is required for the acceptance boundary") from None
+            next_page = re.search(r'<([^>]+)>;\s*rel="next"', headers.get("link", ""))
+            path = None
+            if next_page:
+                parsed = urlsplit(next_page[1])
+                if parsed.scheme != "https" or parsed.netloc != "api.github.com" or parsed.fragment:
+                    raise Refused("GitHub pagination destination mismatch")
+                if parsed.path != base:
+                    numeric = re.fullmatch(r"/repositories/([1-9][0-9]*)/issues/comments", parsed.path)
+                    if not numeric:
+                        raise Refused("GitHub pagination destination mismatch")
+                    if self.repository_id is None:
+                        repo, _ = self.request(f"/repos/{self.target.repo}")
+                        if (not isinstance(repo, dict) or type(repo.get("id")) is not int or repo["id"] < 1
+                                or not isinstance(repo.get("full_name"), str)
+                                or repo["full_name"].lower() != self.target.repo):
+                            raise Refused("Cannot verify the GitHub pagination repository")
+                        self.repository_id = repo["id"]
+                    if numeric[1] != str(self.repository_id):
+                        raise Refused("GitHub pagination destination mismatch")
+                # 数値IDとrepo名を同じ取得先にそろえ、別表記による循環も検出する。
+                path = base + "?" + parsed.query
+        return rows, stamp
+
+    def record(self, row):
+        """最小の状態コメントを一度投稿し、既存の完全読戻しで確認する。"""
+        repo, number = issue_ref(row["issue"])
+        if repo != self.target.repo:
+            raise Refused("Server record destination mismatch")
+        text = STATE_PREFIX + " " + json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        value, _ = self.request(f"/repos/{repo}/issues/{number}/comments", body=text)
+        if not isinstance(value, dict) or type(value.get("id")) is not int or not valid_comment_url(value.get("html_url"), self.target, number):
+            raise Refused("Server record receipt unconfirmed; no automatic repost")
+        if int(value["html_url"].rsplit("-", 1)[1]) != value["id"]:
+            raise Refused("Server record receipt ID mismatch")
+        try:
+            read_posted_comment(self.target, number, value["html_url"], text,
+                                fetch=lambda identifier: self.request(f"/repos/{repo}/issues/comments/{identifier}")[0])
+        except Refused:
+            self.retry_at = max(self.retry_at, time.monotonic() + 60)
+            raise
+
+
+class ServerIndex:
+    """追記専用の要求IDと開始・終端だけを保持し、会話や作業内容を管理しない。"""
+    def __init__(self, repo, author_id):
+        self.repo, self.author_id = repo, author_id
+        self.seen = set()
+        self.requests = set()
+        self.prepared = {}
+        self.ended = set()
+
+    def blocked(self, request):
+        """終端未確認の競合開始記録を返し、UNKNOWNによる起動拒否に使う。"""
+        return next((value for rid, value in self.prepared.items()
+                     if value["action"] != "notify" and rid not in self.ended
+                     and exclusive_conflict(request, value)), None)
+
+    def state(self, row):
+        """原要求は再使用せず、明示的な終端確認でIssueの保留だけを解除する。"""
+        common = {"schema_version", "request_id", "issue", "state"}
+        rid = session_id(row.get("request_id"))
+        repo, number = issue_ref(row.get("issue", ""))
+        state = row.get("state")
+        extra = ({"action", "body_sha256", "target_request_id", "exclusive_with"} if state == "prepared" else
+                 {"runner_exit", "notification"} if state == "finished" else set())
+        if (row.keys() - common - extra or not common <= row.keys() or repo != self.repo
+                or row["issue"] != f"{repo}#{number}" or type(row.get("schema_version")) is not int or row["schema_version"] != 1):
+            raise ValueError()
+        if state == "prepared":
+            if row.get("action") not in ("start", "resume", "notify") or not isinstance(row.get("body_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"]):
+                raise ValueError()
+            if row["action"] == "notify":
+                session_id(row.get("target_request_id"))
+                if "exclusive_with" in row:
+                    raise ValueError()
+            else:
+                if "target_request_id" in row:
+                    raise ValueError()
+                exclusive_issues(row)
+            if rid in self.prepared and self.prepared[rid] != row:
+                raise ValueError()
+            self.prepared[rid] = row
+            self.requests.add(rid)
+        elif state in ("finished", "resolved"):
+            if rid not in self.prepared or row["issue"] != self.prepared[rid]["issue"]:
+                raise ValueError()
+            if state == "finished":
+                if self.prepared[rid]["action"] == "notify":
+                    if set(row) != common | {"notification"} or row["notification"] not in ("received", "ack", "duplicate", "rejected", "stale", "unknown", "not_delivered"):
+                        raise ValueError()
+                elif set(row) != common | {"runner_exit"} or type(row["runner_exit"]) is not int:
+                    raise ValueError()
+            self.ended.add(rid)
+        else:
+            raise ValueError()
+
+    def ingest(self, rows, cutoff):
+        """既存要求を索引化し、受付開始後の未編集の新着要求だけを返す。"""
+        pending = []
+        for row in sorted(rows, key=lambda r: (r["created_at"], r["id"])):
+            identifier = row["id"]
+            if identifier in self.seen:
+                continue
+            number = comment_identity(row, self.repo)
+            if row["user"]["id"] != self.author_id:
+                self.seen.add(identifier)
+                continue
+            if row["body"].startswith(STATE_PREFIX):
+                try:
+                    if row["updated_at"] != row["created_at"]:
+                        raise ValueError()
+                    self.state(server_json(row["body"], STATE_PREFIX))
+                except (ValueError, TypeError, RecursionError):
+                    raise Refused(f"Invalid server state record at comment {identifier}; reconcile before starting") from None
+            else:
+                try:
+                    request = server_request(row["body"], self.repo, number)
+                    rid = request["request_id"]
+                    if rid in self.requests:
+                        raise ValueError()
+                    self.requests.add(rid)
+                    if row["updated_at"] != row["created_at"]:
+                        raise ValueError()
+                    if row["created_at"] > cutoff:
+                        pending.append(request)
+                except (ValueError, TypeError, RecursionError):
+                    runner_line(f"Request rejected: invalid, edited or duplicate request (comment {identifier})", "❌", issue=f"{self.repo}#{number}")
+            self.seen.add(identifier)
+        return pending
+
+
+class IssueServer:
+    """既存Runnerを独立子プロセスで起動し、待機枠と終端だけを管理する。"""
+    def __init__(self, options, target, api, index):
+        self.options, self.target, self.api, self.index = options, target, api, index
+        self.waiting = deque()
+        self.running = {}
+        self.stopping = False
+        self.stop_requests = 0
+        self.stop_reported = 0
+        self.selector = selectors.DefaultSelector()
+        self.console = None
+
+    def stop(self, _signal=None, _frame=None):
+        """初回は正常終端を待ち、追加の中断では既存Runnerへ協調停止を依頼する。"""
+        self.stop_requests += 1
+        if self.stopping:
+            for worker in self.running.values():
+                if worker["proc"].poll() is None:
+                    try:
+                        worker["proc"].send_signal(signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+        else:
+            self.stopping = True
+            self.waiting.clear()
+
+    def show_stop(self):
+        """停止ハンドラでは出力せず、通常の出力処理で通知を一度表示する。"""
+        count = self.stop_requests
+        if count > self.stop_reported:
+            self.stop_reported = count
+            if count == 1:
+                runner_line("Stopping: new requests disabled; waiting for running Runners and reports", "⏹️", issue="runner")
+            else:
+                runner_line("Stopping: cooperative termination requested; check run and publication outcomes", "⚠️", issue="runner")
+
+    def record(self, request, state, **fields):
+        row = dict(schema_version=1, request_id=request["request_id"], issue=request["issue"], state=state, **fields)
+        if state == "prepared":
+            self.index.state(row)
+        self.api.record(row)
+        if state != "prepared":
+            self.index.state(row)
+
+    def eligible(self, request):
+        repo, number = issue_ref(request["issue"])
+        if number in self.options.exclude_issue:
+            return False
+        row, _ = self.api.request(f"/repos/{repo}/issues/{number}")
+        if (not isinstance(row, dict) or type(row.get("number")) is not int or row["number"] != number
+                or row.get("state") != "open" or "pull_request" in row
+                or row.get("html_url", "").lower() != f"https://github.com/{repo}/issues/{number}"):
+            raise Refused("Request rejected: target must be the matching OPEN Issue, not a PR")
+        return True
+
+    def dispatch(self):
+        """通知は実行枠と分離し、競合するIssueの実行は終端後まで待つ。"""
+        deferred = deque()
+        while self.waiting and not self.stopping and time.monotonic() >= self.api.retry_at:
+            request = self.waiting.popleft()
+            rid = request["request_id"]
+            repo, number = issue_ref(request["issue"])
+            if request["action"] != "notify":
+                busy = any(exclusive_conflict(request, w["request"]) for w in self.running.values())
+                if deferred or busy or len(self.running) >= self.options.max_running:
+                    deferred.append(request)
+                    continue
+                if blocked := self.index.blocked(request):
+                    runner_line(f"Request rejected: previous execution UNKNOWN ({blocked['issue']}; request {blocked['request_id']}); confirm termination and append a resolved record", "❌", issue=request["issue"])
+                    continue
+            try:
+                if not self.eligible(request) or self.stopping:
+                    continue
+                fields = dict(action=request["action"], body_sha256=request["body_sha256"])
+                if request["action"] == "notify":
+                    worker = self.running.get(request["target_request_id"])
+                    if worker is None or worker["request"]["issue"] != request["issue"] or worker["proc"].poll() is not None:
+                        raise Refused("Request rejected: notification target is not a running managed Runner")
+                    fields["target_request_id"] = request["target_request_id"]
+                elif "exclusive_with" in request:
+                    fields["exclusive_with"] = request["exclusive_with"]
+                self.record(request, "prepared", **fields)
+                if self.stopping:
+                    continue
+                if request["action"] == "notify":
+                    result = {}
+                    try:
+                        notify_update(argparse.Namespace(number=number), self.target, expected_pid=worker["proc"].pid,
+                                      expected_sha=request["body_sha256"], result=result,
+                                      fetch_body=lambda target, number: self.api.call(lambda: read_issue(target, number)))
+                    except (Refused, OSError, ValueError) as exc:
+                        runner_line(error_text(exc), "⚠️", issue=request["issue"])
+                    self.record(request, "finished", notification=result.get("status", "unknown"))
+                    continue
+                args = [sys.executable, "-B", str(Path(__file__).resolve()), request["issue"],
+                        "--cli", request["cli"], "--mode", request["mode"], "--request-id", rid,
+                        "--body-sha256", request["body_sha256"]]
+                for key in ("model", "effort"):
+                    if key in request:
+                        args.append("--" + key + "=" + request[key])
+                if request["action"] == "resume":
+                    args += ["--resume", request["session_id"]]
+                event_read, event_write = os.pipe()
+                args += ["--server-event-fd", str(event_write)]
+                # 停止受付と起動・管理登録を一単位にし、子では元のシグナルマスクへ戻す。
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+                try:
+                    if self.stopping:
+                        continue
+                    try:
+                        proc = subprocess.Popen(args, cwd=self.target.root, stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                                                pass_fds=(event_write,),
+                                                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
+                    except OSError:
+                        self.record(request, "finished", runner_exit=2)
+                        raise Refused("Cannot start the Runner worker") from None
+                    channel = os.fdopen(event_read, "rb", buffering=0)
+                    self.running[rid] = dict(proc=proc, request=request, buffer=b"", channel=channel,
+                                             event_buffer=b"", started=False, end=None, event_invalid=False)
+                finally:
+                    os.close(event_write)
+                    if rid not in self.running:
+                        os.close(event_read)
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                os.set_blocking(proc.stdout.fileno(), False)
+                os.set_blocking(channel.fileno(), False)
+                self.selector.register(proc.stdout, selectors.EVENT_READ, (rid, "log"))
+                self.selector.register(channel, selectors.EVENT_READ, (rid, "event"))
+            except (Refused, OSError, ValueError, TypeError) as exc:
+                runner_line("Request " + rid + ": " + error_text(exc) + "; no automatic execution or write retry", "⚠️", issue=request["issue"])
+        deferred.extend(self.waiting)
+        self.waiting = deferred
+
+    def relay(self, worker, data, *, eof=False):
+        """検査済みの子Runner表示を中継し、識別のない本文行だけにIssueを補う。"""
+        data = worker["buffer"] + data
+        lines = data.split(b"\n")
+        worker["buffer"] = b"" if eof else lines.pop()
+        for line in lines:
+            if not line:
+                print(flush=True)
+                continue
+            try:
+                text = line.decode("utf-8")
+            except UnicodeDecodeError:
+                text = HIDDEN_LINE
+            if not text.startswith("🔗 "):
+                text = f"🔗 ℹ️ [{worker['request']['issue']}] " + text
+            print(text, flush=True)
+
+    def pump_output(self, timeout=0):
+        """API待機中も一つの親出力経路で表示だけを処理する。"""
+        self.show_stop()
+        if self.console:
+            self.console.resize()
+        for key, _ in self.selector.select(timeout):
+            rid, kind = key.data
+            worker = self.running[rid]
+            chunk = os.read(key.fileobj.fileno(), 65536)
+            if kind == "log":
+                self.relay(worker, chunk, eof=not chunk)
+            else:
+                self.display_events(worker, chunk, eof=not chunk)
+            if not chunk:
+                self.selector.unregister(key.fileobj)
+                key.fileobj.close()
+
+    def collect(self, timeout):
+        """コンソールは判定に使わず、子の実終了値を回収して終了記録を残す。"""
+        self.pump_output(timeout)
+        for rid, worker in list(self.running.items()):
+            proc = worker["proc"]
+            code = proc.poll()
+            if code is None or not proc.stdout.closed or not worker["channel"].closed:
+                continue
+            del self.running[rid]
+            if self.console:
+                row = worker["end"]
+                label = "UNKNOWN"
+                stamp = datetime.now().astimezone().strftime("%H:%M")
+                when = time.monotonic_ns()
+                if row and not worker["event_invalid"] and row["exit"] == code:
+                    stamp, when = row["time"], row["at"]
+                    work = "NOT_ACCEPTED" if row["work"] == "未受入" else row["work"] if row["work"] in RESULTS else "UNKNOWN"
+                    label = ("NOT_STARTED" if not row["launched"] else work + ":CLI_ERR" if row["cli"] != "PASS" else
+                             work + ":REPORT_ERR" if row["posting"] != "SUCCESS" else
+                             "UNKNOWN:INVALID_REPORT" if not row["valid"] else work)
+                self.console.event(issue_ref(worker["request"]["issue"])[1], "Ended " + label, stamp, when)
+            try:
+                self.record(worker["request"], "finished", runner_exit=code)
+            except (Refused, OSError, ValueError) as exc:
+                runner_line("Execution ended; state record UNKNOWN: " + error_text(exc) + "; no automatic repost", "⚠️", issue=worker["request"]["issue"])
+
+    def display_events(self, worker, chunk, *, eof=False):
+        """表示通知は検査済み固定項目だけを採用し、実行や投稿の判定には使わない。"""
+        data = worker["event_buffer"] + chunk
+        if len(data) > 4096:
+            worker["event_invalid"] = True
+            worker["event_buffer"] = b""
+            return
+        lines = data.split(b"\n")
+        worker["event_buffer"] = lines.pop()
+        if eof and worker["event_buffer"]:
+            worker["event_invalid"] = True
+        for raw in lines:
+            try:
+                row = json.loads(raw, object_pairs_hook=unique_json)
+                basic = {"event", "at", "time"}
+                if (not isinstance(row, dict) or type(row.get("at")) is not int or row["at"] < 1
+                        or not isinstance(row.get("time"), str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", row["time"])):
+                    raise ValueError()
+                if row.get("event") == "started" and set(row) == basic:
+                    if not worker["started"] and self.console:
+                        self.console.event(issue_ref(worker["request"]["issue"])[1], "Started", row["time"], row["at"])
+                    worker["started"] = True
+                elif (row.get("event") == "ended" and set(row) == basic | {"work", "cli", "posting", "launched", "valid", "exit"}
+                      and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
+                      and row["cli"] in ("PASS", "FAIL") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
+                      and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
+                    if worker["end"] is not None and worker["end"] != row:
+                        raise ValueError()
+                    worker["end"] = row
+                else:
+                    raise ValueError()
+            except (ValueError, TypeError, RecursionError):
+                worker["event_invalid"] = True
+
+
+def run_server(options):
+    """一つの利用者・repoを排他し、受付停止後は管理下のRunnerだけを待つ。"""
+    target = workspace(Path(options.work_root or Path.cwd()).resolve(strict=True), options.repo)
+    lock = socket.socket(socket.AF_UNIX)
+    identity = json.dumps([os.getuid(), target.repo]).encode()
+    try:
+        lock.bind(b"\0issue-runner-server-" + hashlib.sha256(identity).hexdigest().encode())
+    except OSError as exc:
+        lock.close()
+        raise Refused("A server already owns this OS user and repository" if exc.errno == errno.EADDRINUSE
+                      else "Cannot bind the server ownership socket") from None
+    api = ServerAPI(target)
+    server = None
+    console = None
+    previous = {}
+    try:
+        own, _ = api.request("/user")
+        if not isinstance(own, dict) or type(own.get("id")) is not int or own["id"] < 1:
+            raise Refused("Cannot verify the authenticated GitHub user")
+        index = ServerIndex(target.repo, own["id"])
+        server = IssueServer(options, target, api, index)
+        api.pump = server.pump_output
+        api.cancelled = lambda: server.stopping
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, server.stop)
+        try:
+            rows, stamp = api.comments()
+        except Refused:
+            if server.stopping:
+                server.show_stop()
+                runner_line("Finished: server | ✅ Stopped before request acceptance", "🏁", issue="runner")
+                return 0
+            raise
+        cutoff = datetime.fromtimestamp(api.last_comment_date, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        index.ingest(rows, cutoff)
+        console = ServerConsole(sys.stdout)
+        server.console = console
+        sys.stdout = console
+        runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; submit new requests after {cutoff}", "🚀", issue="runner")
+        next_poll = time.monotonic() + options.poll_interval
+        since = datetime.fromtimestamp(stamp - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        while not server.stopping or server.running:
+            if not server.stopping and time.monotonic() >= max(next_poll, api.retry_at):
+                try:
+                    rows, stamp = api.comments(since)
+                    if not server.stopping:
+                        server.waiting.extend(index.ingest(rows, cutoff))
+                    since = datetime.fromtimestamp(stamp - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except (Refused, OSError, ValueError, TypeError) as exc:
+                    if not server.stopping:
+                        api.retry_at = max(api.retry_at, time.monotonic() + 60)
+                        runner_line("Polling paused: " + error_text(exc), "⚠️", issue="runner")
+                next_poll = time.monotonic() + options.poll_interval
+            if not server.stopping:
+                server.dispatch()
+            server.collect(0.2)
+        server.show_stop()
+        runner_line("Finished: server | ✅ Stopped; check UNKNOWN records before manual operation", "🏁", issue="runner")
+        return 0
+    finally:
+        if console:
+            sys.stdout = console.stream
+            console.restore()
+        if server:
+            server.selector.close()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        lock.close()
+
+
 def main(argv=None):
     """当回の対象・指示を照合し、標準CLIの実行と一度の投稿を行う。"""
     issue = "unresolved"
@@ -2146,6 +2968,9 @@ def main(argv=None):
                 response_valid=True, execution_result="FAIL", stage="Argument validation")
     try:
         options = parse_args(argv)
+        if options.server:
+            item["stage"] = "Server startup"
+            return run_server(options)
         item["stage"] = "Workspace and prerequisites"
         target = workspace(Path.cwd().resolve(strict=True), options.repo)
         item.update(issue_ref=f"{target.repo}#{options.number}",
@@ -2161,6 +2986,8 @@ def main(argv=None):
             raise Refused("Native CLI executable not found")
         item["stage"] = "Issue fetch"
         source = read_issue(target, options.number)
+        if options.body_sha256 and hashlib.sha256(source).hexdigest() != options.body_sha256:
+            raise Refused("Issue body SHA-256 mismatch; native CLI was not started")
         temporary = tempfile.TemporaryDirectory(prefix="issue-runner-") if options.cli == "codex" else nullcontext()
         with temporary as directory:
             final_path = Path(directory) / "final.txt" if directory is not None else None
@@ -2200,8 +3027,13 @@ def main(argv=None):
             subprocess.SubprocessError) as exc:
         item["error"] = error_text(exc)
         outcome = 3 if item["launch_started"] else 2
+    if options and options.server:
+        runner_line("Finished: server | ❌ Stopped with error (exit 3): " + item.get("error", "unknown")
+                    + "; check prepared records and remaining processes before restarting", "🏁", issue="runner")
+        return 3
     item["seconds"] = time.monotonic() - clock
     terminal_finish(options, item, outcome)
+    server_display_event(options, "ended", item, outcome)
     return outcome
 
 
