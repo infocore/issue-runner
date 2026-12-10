@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.2のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.3のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -201,6 +201,8 @@ issue --server --repo owner/repo --max-running 2 --poll-interval 60
 作業場所の既定は現在ディレクトリです。必要なら`--work-root /absolute/worktree`を指定します。Git管理下ではoriginとrepoを照合し、Git管理外では指定repoを使います。OS利用者・repoごとの抽象UNIXソケットで二重サーバを拒否します。同じrepoを別作業コピーのサーバから同時管理することもできません。`--exclude-issue NUMBER`は繰り返し指定できます。除外番号には管理用Issue等を指定します。要求と状態記録の投稿者には、既存の`gh`認証ユーザーを自動で使用します。利用者とChatGPTのGitHub連携が同じユーザーとして投稿する単独利用が対象で、投稿者を指定する引数や許可リストの設定はありません。
 
 監視間隔は既定60秒、最小30秒です。`--poll-interval 30`で30秒間隔を指定できます。起動時に必要な全ページの要求IDと開始・終了記録を照合します。`Started: server`の受付境界時刻より後に、新しい要求コメントを投稿してください。同秒の要求、起動前の未実行要求、編集された要求は実行しません。古い待機要求を使う場合も、内容を確認して新しい要求IDで再要求します。
+
+監視の取得下限は起動時の受付境界に固定します。毎回、その境界より後に最終更新されたコメントを全ページ取得し、取得済みコメントIDと要求IDで重複を除外します。応答時刻や新しいコメントの時刻へ取得下限を進めないため、受付開始後に投稿された要求が遅れてAPIに現れても、以降の監視で取得対象に残ります。取得ページ途中の失敗では索引を確定しません。起動後のコメントが増えるとページ数とAPI呼出し量も増えます。監視間隔とrate limit時の待機はそのまま適用します。取得対象の`since`は、[GitHubのコメントAPI](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)の最終更新時刻による絞込みです。
 
 #### 5.3.1 実行要求
 
@@ -415,7 +417,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.2の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.3の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -496,7 +498,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.2
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.3
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)

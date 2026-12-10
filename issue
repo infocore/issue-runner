@@ -41,11 +41,13 @@
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
     サーバは既定60秒・最小30秒の間隔で新しい構造化要求を取得する。Ctrl+Cで受付を止め、子の終端を待つ。
+    取得下限は起動時の受付境界に固定し、取得済みコメントIDと要求IDで重複を防ぐ。
     サーバ運用中は新規の手動実行を行わない。UNKNOWNは実終端確認後のresolved記録で解除する。
     start／resumeのexclusive_withで同じrepo内のIssue間を排他する。作業の成功を待つ条件ではない。
     未起動の待機要求はupdateで同じ順番の新IDへ置換し、cancelで取り消す。稼働中の要求は変更しない。
     通知のreceivedはRunner受付、receiptのackはCLI受領であり、作業反映・完了を保証しない。
     対応TTYでは最下段に開始・終了・通知・待機変更・取消を固定し、非対応・非TTY・狭い端末では通常ログを使う。
+    受付済みの処理と終端未確認記録がなくなると固定行にIdleを表示する。
 """
 import argparse
 import copy
@@ -76,7 +78,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1039,6 +1041,7 @@ def parse_args(argv):
                            "Server: Linux, one OS user/repository, foreground; interval minimum 30 seconds, default 60 seconds.\n"
                            "Requests and state records must be posted by the authenticated gh user.\n"
                            "Submit single-line ISSUE_RUNNER_REQUEST: {...} comments after server acceptance starts.\n"
+                           "Each poll rescans comments updated after the fixed acceptance boundary; known comment and request IDs prevent repeated execution.\n"
                            "Actions: start, resume (explicit UUID), notify, update, cancel; each request uses a new UUID.\n"
                            "notify/update/cancel require target_request_id on the same Issue; cancel has no body_sha256.\n"
                            "update replaces pending body_sha256, exclusive_with (required array), model and effort; omissions reset CLI defaults.\n"
@@ -1057,7 +1060,7 @@ def parse_args(argv):
                            "The fixed row shows Idle only when accepted processing and unconfirmed prepared records are empty.\n"
                            "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
                            "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
-                           "Fixed events show local time, #ISSUE, Started/Ended and result; old events drop by whole entries.\n"
+                           "Fixed events show local time, #ISSUE and event/status; old events drop by whole entries.\n"
                            "Prepared requests are never replayed. For UNKNOWN, confirm actual termination before a resolved state record.\n"
                            "No local persistent server state, model calls, automatic retries or work evaluation.")
     parser.add_argument("issue", metavar="ISSUE", nargs="?", help="number, OWNER/REPO#NUMBER or GitHub Issue URL")
@@ -2587,7 +2590,7 @@ class ServerAPI:
         return value, headers
 
     def comments(self, since=None, *, number=None):
-        """全ページの取得が終わるまで、取得位置や要求索引を確定しない。"""
+        """指定された更新時刻の下限で全ページを取得し、完全な結果だけを返す。"""
         suffix = f"/issues/{number}/comments" if number is not None else "/issues/comments"
         base = f"/repos/{self.target.repo}" + suffix
         query = dict(per_page=100, sort="created", direction="asc")
@@ -2663,7 +2666,7 @@ class ServerAPI:
 
 
 class ServerIndex:
-    """追記専用の要求IDと開始・終端だけを保持し、会話や作業内容を管理しない。"""
+    """要求ID・待機管理結果・実行終端・通知受領を索引化し、会話や作業内容を管理しない。"""
     def __init__(self, repo, author_id):
         self.repo, self.author_id = repo, author_id
         self.seen = set()
@@ -2833,7 +2836,7 @@ class ServerIndex:
 
 
 class IssueServer:
-    """既存Runnerを独立子プロセスで起動し、待機枠と終端だけを管理する。"""
+    """既存Runnerを独立子プロセスで起動し、待機要求・通知受領・実行終端を管理する。"""
     def __init__(self, options, target, api, index):
         self.options, self.target, self.api, self.index = options, target, api, index
         self.waiting = deque()
@@ -3223,7 +3226,7 @@ class IssueServer:
                 runner_line("Execution ended; state record UNKNOWN: " + error_text(exc) + "; no automatic repost", "⚠️", issue=worker["request"]["issue"])
 
     def display_events(self, worker, chunk, *, eof=False):
-        """表示通知は検査済み固定項目だけを採用し、実行や投稿の判定には使わない。"""
+        """固定イベントと受領の識別情報を検査し、表示と通知結果記録へ渡す。"""
         data = worker["event_buffer"] + chunk
         lines = data.split(b"\n")
         worker["event_buffer"] = lines.pop()
@@ -3295,7 +3298,7 @@ def run_server(options):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, server.stop)
         try:
-            rows, stamp = api.comments()
+            rows, _ = api.comments()
         except Refused:
             if server.stopping:
                 server.show_stop()
@@ -3309,14 +3312,14 @@ def run_server(options):
         sys.stdout = console
         runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; submit new requests after {cutoff}", "🚀", issue="runner")
         next_poll = time.monotonic() + options.poll_interval
-        since = datetime.fromtimestamp(stamp - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # 受付境界を固定し、遅れて取得可能になったコメントも次回以降に照合する。
+        since = cutoff
         while not server.stopping or server.running:
             if not server.stopping and time.monotonic() >= max(next_poll, api.retry_at):
                 try:
-                    rows, stamp = api.comments(since)
+                    rows, _ = api.comments(since)
                     if not server.stopping:
                         server.waiting.extend(index.ingest(rows, cutoff))
-                    since = datetime.fromtimestamp(stamp - 2, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 except (Refused, OSError, ValueError, TypeError) as exc:
                     if not server.stopping:
                         api.retry_at = max(api.retry_at, time.monotonic() + 60)

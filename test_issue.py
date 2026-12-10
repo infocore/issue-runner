@@ -2954,6 +2954,13 @@ with (p/"server-lock").open("a") as lock:
  elif path=="repos/fixture/one":value=dict(id=42,full_name="fixture/one")
  elif path=="repos/fixture/one/issues/comments":
   value=data["comments"]
+  if data.get("advance_comment_clock"):
+   from datetime import datetime,timedelta,timezone
+   from email.utils import format_datetime
+   scan=data.get("comment_scans",0)+1;data["comment_scans"]=scan;save()
+   headers["Date"]=format_datetime(datetime(2026,12,9,tzinfo=timezone.utc)+timedelta(seconds=(scan-1)*20),usegmt=True)
+   since=parse_qs(parsed.query).get("since",[""])[0]
+   value=[r for r in value if r["updated_at"]>since and scan>=data.get("visible_after_scan",{}).get(str(r["id"]),0)]
   if data.get("paged_comments"):
    query=parse_qs(parsed.query);page=int(query.get("page",["1"])[0]);value=value[page-1:page]
    if page<len(data["comments"]):
@@ -3820,6 +3827,51 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         proc.send_signal(signal.SIGINT);proc.wait(timeout=10)
         self.assertEqual(proc.returncode,0,self.output(output))
         self.assertNotIn("Traceback",self.output(output))
+
+    def test_delayed_requests_survive_poll_clock_advances_without_reexecution(self):
+        self.data(lambda row:row.update(advance_comment_clock=True,visible_after_scan={"129":8,"130":8}))
+        proc,out=self.start_server("--max-running","2")
+        requests=[server_request_row(1,129),server_request_row(2,130,cli="claude",action="resume",session_id=SID)]
+        self.data(lambda row:row["comments"].extend(server_comment(request,identifier) for request,identifier in zip(requests,(129,130))))
+        self.wait_for(lambda:len(self.states("finished"))==2)
+        scans=self.data()["comment_scans"]
+        self.wait_for(lambda:self.data()["comment_scans"]>=scans+3)
+        self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[r["request_id"] for r in requests])
+        self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),2)
+        from urllib.parse import parse_qs,urlsplit
+        queries=[parse_qs(urlsplit(a).query) for r in self.calls() if r["tool"]=="gh" for a in r["args"]
+                 if a.startswith(f"/repos/{REPO}/issues/comments?")]
+        self.assertGreaterEqual(len(queries),8)
+        self.assertTrue(all(q["since"]==["2026-12-09T00:00:00Z"] for q in queries[1:]))
+
+    def test_delayed_update_cancel_and_notify_keep_order_and_single_receipt(self):
+        path=self.bin/"codex"
+        path.write_text(path.read_text().replace("deadline=time.monotonic()+1.8","deadline=time.monotonic()+5"))
+        self.data(lambda row:row.update(advance_comment_clock=True))
+        proc,out=self.start_server()
+        first=server_request_row(1,108);self.submit(first)
+        self.wait_for(lambda:(self.base/"active").exists())
+        waiting=server_request_row(2,129,cli="claude")
+        update=management_request(3,waiting,model="fixture")
+        cancel=management_request(4,{**waiting,"request_id":update["request_id"]},action="cancel")
+        body="遅れて取得できる追加指示"
+        notice=server_request_row(5,108,action="notify",target_request_id=first["request_id"],body_sha256=hashlib.sha256(body.encode()).hexdigest())
+        del notice["cli"];del notice["mode"]
+        def publish(row):
+            row["bodies"]={"108":body}
+            row["visible_after_scan"]={str(i):row["comment_scans"]+3 for i in (201,202,203,204)}
+            row["comments"].extend(server_comment(r,i) for r,i in zip((waiting,update,cancel,notice),(201,202,203,204)))
+        self.data(publish)
+        self.wait_for(lambda:len(self.states("receipt"))==1)
+        self.wait_for(lambda:len(self.states("finished"))==2)
+        self.stop_server(proc,out)
+        self.assertEqual(len(self.states("updated")),1);self.assertEqual(len(self.states("cancelled")),1)
+        self.assertEqual(self.states("receipt")[0]["notification"],"ack")
+        self.assertEqual(self.states("receipt")[0]["request_id"],notice["request_id"])
+        self.assertEqual([r["tool"] for r in self.calls() if r["tool"] in ("codex","claude")],["codex"])
+        records=self.states()
+        self.assertLess(records.index(self.states("updated")[0]),records.index(self.states("cancelled")[0]))
 
 
     def test_same_scan_update_then_cancel_happens_before_any_launch(self):
