@@ -36,12 +36,14 @@
     コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
     Runnerの表示は🔗・種別絵文字・[owner/repo#番号]・英語で識別する。CLI出力は罫線内で原文の言語を保つ。
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
+    親CLIの正規イベントでモデル混雑を確認すると当回のRunnerだけを停止する。モデル切替や再実行は行わない。
     利用枠通知が届くと残量とリセット予定を表示し、残量20%・10%・0%で警告する。
     子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
     サーバは既定60秒・最小30秒の間隔で新しい構造化要求を取得する。Ctrl+Cで受付を止め、子の終端を待つ。
     取得下限は起動時の受付境界に固定し、取得済みコメントIDと要求IDで重複を防ぐ。
+    終了STATEの初回未送信はGitHubの待機後に送信し、送信結果不明は同IDの読取照合だけで確認する。
     サーバ運用中は新規の手動実行を行わない。UNKNOWNは実終端確認後のresolved記録で解除する。
     start／resumeのexclusive_withで同じrepo内のIssue間を排他する。作業の成功を待つ条件ではない。
     未起動の待機要求はupdateで同じ順番の新IDへ置換し、cancelで取り消す。稼働中の要求は変更しない。
@@ -78,7 +80,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1256,6 +1258,37 @@ def handle_event(item, event, options):
         history = item.setdefault("event_diagnostics", deque(maxlen=4))
         if diagnostic not in history:
             history.append(diagnostic)
+    stop_for_capacity(item, event, options.cli, issue=issue)
+
+
+def model_capacity_error(cli, event):
+    """親CLIの正規エラーからモデル混雑だけを判別し、利用枠やツール本文は判定しない。"""
+    if cli == "codex":
+        if event.get("type") != "error":
+            return False
+        error = event.get("error", event)
+        if not isinstance(error, dict):
+            return False
+        info = error.get("codexErrorInfo")
+        if info is not None:
+            return info == "serverOverloaded"
+        # execのJSONエラーは分類コードを持たないため、標準の容量不足説明だけを使う。
+        message = error.get("message")
+        return isinstance(message, str) and "Selected model is at capacity. Please try a different model." in message
+    if event.get("parent_tool_use_id") is not None or event.get("agent_id") or event.get("subagent_retry"):
+        return False
+    return (event.get("type") == "system" and event.get("subtype") == "api_retry"
+            and (event.get("error") == "overloaded" or type(event.get("error_status")) is int and event["error_status"] == 529))
+
+
+def stop_for_capacity(item, event, cli, *, issue):
+    """当回のモデル混雑で終了し、別モデルへの切替や作業の再実行は行わない。"""
+    if not item.get("session_id") or not model_capacity_error(cli, event):
+        return
+    if cli == "claude" and event.get("session_id") != item["session_id"]:
+        return
+    item["event_failure"] = "Model capacity unavailable"
+    raise Refused("Model capacity unavailable; stopping this native CLI run; no automatic model switch or rerun")
 
 
 def stop_child(proc):
@@ -1968,8 +2001,10 @@ def execute_updates(options, item, target, executable, source):
                                     or params.get("threadId") != sid or params.get("turnId") != turn_id):
                                 raise Refused("Codex error notification does not match the active turn ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
-                            codex_error_diagnostic(item, "Codex native retry" if retry else "Codex error",
+                            capacity = model_capacity_error("codex", dict(type="error", error=params.get("error")))
+                            codex_error_diagnostic(item, "Codex capacity unavailable" if capacity else "Codex native retry" if retry else "Codex error",
                                                    params.get("error"), issue=issue, icon="⚠️" if retry else "❌")
+                            stop_for_capacity(item, dict(type="error", error=params.get("error")), "codex", issue=issue)
                             if not retry:
                                 raise Refused("Codex error notification ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
@@ -1995,6 +2030,11 @@ def execute_updates(options, item, target, executable, source):
                             elif reported != sid:
                                 raise Refused("Claude Code event and start session ID mismatch")
                         kind = event.get("type")
+                        if model_capacity_error("claude", event) and event.get("session_id") == sid:
+                            diagnostic = claude_event(event, issue=issue)
+                            if diagnostic:
+                                item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
+                            stop_for_capacity(item, event, "claude", issue=issue)
                         if kind == "rate_limit_event":
                             display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
                         message = event.get("message")
@@ -2646,18 +2686,22 @@ class ServerAPI:
                 path = base + "?" + parsed.query
         return rows, stamp
 
-    def record(self, row):
+    def record(self, row, *, progress=None):
         """最小の状態コメントを一度投稿し、既存の完全読戻しで確認する。"""
         repo, number = issue_ref(row["issue"])
         if repo != self.target.repo:
             raise Refused("Server record destination mismatch")
         text = STATE_PREFIX + " " + json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+        if progress is not None:
+            progress["phase"] = "post"
         value, _ = self.request(f"/repos/{repo}/issues/{number}/comments", body=text)
         if not isinstance(value, dict) or type(value.get("id")) is not int or not valid_comment_url(value.get("html_url"), self.target, number):
             raise Refused("Server record receipt unconfirmed; no automatic repost")
         if int(value["html_url"].rsplit("-", 1)[1]) != value["id"]:
             raise Refused("Server record receipt ID mismatch")
         try:
+            if progress is not None:
+                progress["phase"] = "readback"
             read_posted_comment(self.target, number, value["html_url"], text,
                                 fetch=lambda identifier: self.request(f"/repos/{repo}/issues/comments/{identifier}")[0])
         except Refused:
@@ -2842,6 +2886,7 @@ class IssueServer:
         self.waiting = deque()
         self.pending_control = None
         self.notifications = {}
+        self.pending_ends = {}
         self.running = {}
         self.stopping = False
         self.stop_requests = 0
@@ -2854,7 +2899,7 @@ class IssueServer:
         """受付済み処理と終端未確認記録がなくなった場合だけ待機表示にする。"""
         if self.console is not None and self.index is not None:
             self.console.set_idle(not (self.stopping or self.dispatching or self.waiting or self.running
-                                       or self.pending_control or self.notifications
+                                       or self.pending_control or self.notifications or self.pending_ends
                                        or any(rid not in self.index.ended for rid in self.index.prepared)))
 
     def stop(self, _signal=None, _frame=None):
@@ -2881,11 +2926,14 @@ class IssueServer:
             else:
                 runner_line("Stopping: cooperative termination requested; check run and publication outcomes", "⚠️", issue="runner")
 
-    def record(self, request, state, **fields):
+    def record(self, request, state, *, progress=None, **fields):
         row = dict(schema_version=1, request_id=request["request_id"], issue=request["issue"], state=state, **fields)
         if state == "prepared":
             self.index.state(row)
-        self.api.record(row)
+        if progress is None:
+            self.api.record(row)
+        else:
+            self.api.record(row, progress=progress)
         if state != "prepared":
             self.index.state(row)
 
@@ -3220,10 +3268,48 @@ class IssueServer:
                              work + ":REPORT_ERR" if row["posting"] != "SUCCESS" else
                              "UNKNOWN:INVALID_REPORT" if not row["valid"] else work)
                 self.console.event(issue_ref(worker["request"]["issue"])[1], "Ended " + label, stamp, when)
+            row = dict(schema_version=1, request_id=rid, issue=worker["request"]["issue"], state="finished", runner_exit=code)
+            self.pending_ends[rid] = dict(request=worker["request"], row=row, attempted=False, progress={}, check_at=0)
+        self.record_ends()
+
+    def validate_end_records(self, rows):
+        """把握している実終了と矛盾する記録ではUNKNOWNを解除しない。"""
+        for entry in self.pending_ends.values():
+            rid = entry["row"]["request_id"]
+            if any(row["user"]["id"] == self.index.author_id and row["body"].startswith(STATE_PREFIX)
+                   and (state := server_json(row["body"], STATE_PREFIX)).get("request_id") == rid
+                   and state.get("state") == "finished" for row in rows):
+                if not matching_state(rows, entry["row"], self.target.repo, self.index.author_id):
+                    raise Refused("Conflicting or unverified execution end state; request=" + rid)
+
+    def record_ends(self):
+        """未送信の終了記録は初回送信し、送信結果不明は同IDの完全照合だけを行う。"""
+        for rid, entry in list(self.pending_ends.items()):
+            if self.index is not None and rid in self.index.ended:
+                del self.pending_ends[rid]
+                continue
+            if self.api is not None and time.monotonic() < max(self.api.retry_at, entry["check_at"]):
+                if not entry["attempted"] and not entry.get("waiting_shown"):
+                    runner_line(f"Execution ended; state record pending (not sent): request={rid}; runner_exit={entry['row']['runner_exit']}; waiting for GitHub access", "⚠️", issue=entry["row"]["issue"])
+                    entry["waiting_shown"] = True
+                continue
+            row, progress = entry["row"], entry["progress"]
             try:
-                self.record(worker["request"], "finished", runner_exit=code)
-            except (Refused, OSError, ValueError) as exc:
-                runner_line("Execution ended; state record UNKNOWN: " + error_text(exc) + "; no automatic repost", "⚠️", issue=worker["request"]["issue"])
+                if entry["attempted"]:
+                    progress["phase"] = "reconcile"
+                    rows, _ = self.api.comments(number=issue_ref(row["issue"])[1])
+                    if not matching_state(rows, row, self.target.repo, self.index.author_id):
+                        entry["check_at"] = time.monotonic() + getattr(self.options, "poll_interval", 60)
+                        continue
+                    self.index.state(row)
+                else:
+                    entry["attempted"] = True
+                    self.record(entry["request"], "finished", runner_exit=row["runner_exit"], progress=progress)
+                del self.pending_ends[rid]
+            except (Refused, OSError, ValueError, TypeError) as exc:
+                entry["check_at"] = time.monotonic() + getattr(self.options, "poll_interval", 60)
+                runner_line(f"Execution ended; state record UNKNOWN: request={rid}; runner_exit={row['runner_exit']}; phase={progress.get('phase', 'post')} / "
+                            + error_text(exc) + "; no automatic repost", "⚠️", issue=row["issue"])
 
     def display_events(self, worker, chunk, *, eof=False):
         """固定イベントと受領の識別情報を検査し、表示と通知結果記録へ渡す。"""
@@ -3314,11 +3400,13 @@ def run_server(options):
         next_poll = time.monotonic() + options.poll_interval
         # 受付境界を固定し、遅れて取得可能になったコメントも次回以降に照合する。
         since = cutoff
-        while not server.stopping or server.running:
+        while (not server.stopping or server.running
+               or server.stop_requests < 2 and any(not entry["attempted"] for entry in server.pending_ends.values())):
             if not server.stopping and time.monotonic() >= max(next_poll, api.retry_at):
                 try:
                     rows, _ = api.comments(since)
                     if not server.stopping:
+                        server.validate_end_records(rows)
                         server.waiting.extend(index.ingest(rows, cutoff))
                 except (Refused, OSError, ValueError, TypeError) as exc:
                     if not server.stopping:
@@ -3330,6 +3418,9 @@ def run_server(options):
             server.collect(0.2)
             server.notification_records()
             server.refresh_status()
+        for rid, entry in server.pending_ends.items():
+            runner_line(f"Execution state unconfirmed: request={rid}; runner_exit={entry['row']['runner_exit']}; phase="
+                        + entry["progress"].get("phase", "not_sent") + "; check STATE records before restarting", "⚠️", issue=entry["row"]["issue"])
         for entry in server.notifications.values():
             runner_line("Notification receipt record unconfirmed; check STATE records and saved conversation; no automatic resend", "⚠️", issue=entry["request"]["issue"])
         server.show_stop()

@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.3のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.4のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -355,6 +355,10 @@ GitHubには`ISSUE_RUNNER_STATE: {...}`の1行コメントで開始準備と終�
 ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0}
 ```
 
+実終了を回収した子の終了STATEは、未確認の間メモリに保持します。GitHubの通信・rate limit待機によってまだ初回送信していない記録は、待機解除後に一度送信します。複数の子が同時に終わった場合も未送信の記録を破棄しません。送信または読戻しが不明な場合は、同じ要求ID・投稿先・投稿者・未編集・原文全体・一意性を既存コメントの全ページで照合し、自動再投稿しません。存在しない記録を成功とみなさず、不一致・重複した終了記録ではUNKNOWNを解除しません。確定するとIdle・排他の状態を再評価します。
+
+診断には`request`、実際の`runner_exit`、失敗段階`phase=post`（投稿）・`readback`（読戻し）・`reconcile`（既存記録照合）を表示します。未送信は`state record pending (not sent)`、送信後の未確定は`state record UNKNOWN`として区別します。Agentの報告投稿・作業結果とは別の管理記録であり、終了STATEの失敗だけから報告未投稿や作業失敗を推測しません。未確定記録が残る間はIdleを表示しません。
+
 開始準備があり終了確認のないstart／resumeはUNKNOWNです。同じ要求IDは再実行せず、そのIssueや排他で関係するIssueの新しいIDの要求も起動しません。UNKNOWNにより拒否された要求は自動再試行しません。拒否理由には未確定の元Issueと要求IDを表示します。通知の結果不明も再送しません。利用者が元のコンソール・標準CLI保存済み会話・OS上の実行残留・GitHub報告を照合し、子Runnerと関連CLIが実際に終端したことを確認した場合だけ、UNKNOWNとなった元実行のIssueへ、次の確認記録を新しいコメントで追記します。
 
 ```text
@@ -363,7 +367,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 
 これは`gh`認証ユーザーによる実終端確認であり、元作業のPASS・報告送信成功・未実行を宣言するものではありません。元要求IDは再使用できません。続行するなら、実行済み副作用も確認して新しいIDのstart／resumeを登録します。自動UNKNOWN解消や過去実行への再接続はありません。要求・状態記録は運用上追記専用とし、削除・書換えによる完全復元は保証しません。GitHubへの記録とOS起動の厳密な原子性も保証しません。
 
-Ctrl+Cの初回は新規受付・起動を止め、待機要求を破棄し、実行中のRunnerと報告処理の正常終端を待ちます。子を独立セッションで起動するため、親へのCtrl+CはCLIへ直接伝播しません。もう一度中断すると、管理中の子RunnerへSIGTERMを送り、その既存のCLI後片付けを待ちます。強制終了やホスト停止時は残留・報告成否を確認し、必要ならUNKNOWNとして扱ってください。GitHub経由の個別停止機能はありません。
+Ctrl+Cの初回は新規受付・起動を止め、待機要求を破棄し、実行中のRunnerと報告処理の正常終端を待ち、未送信の終了STATEはGitHubの待機解除後に初回送信します。送信結果不明の記録の確定を無期限には待たず、停止時に要求ID・終了値・段階を警告します。子を独立セッションで起動するため、親へのCtrl+CはCLIへ直接伝播しません。もう一度中断すると、管理中の子RunnerへSIGTERMを送り、その既存のCLI後片付けを待ちます。終了STATEの未送信待機も打ち切り、未確認記録を警告します。強制終了やホスト停止時は残留・報告成否を確認し、必要ならUNKNOWNとして扱ってください。GitHub経由の個別停止機能はありません。
 
 サーバと管理下の実行が終端し、不明状態を照合した後は通常の手動コマンドへ戻れます。待機要求がサーバ停止後に起動することはありません。GitHub通信失敗・rate limitでは受付処理を待機し、取得GETは再開できますが、Agent実行・不明な投稿・通知は自動再試行しません。`Retry-After`・利用枠リセット予定を考慮します。[GitHubのページング](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api)では、repo名形式と数値repo ID形式の次ページリンクに対応し、数値IDは対象repoの実IDと照合します。ページ途中の失敗では要求索引を進めません。
 
@@ -417,7 +421,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.3の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.4の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -498,7 +502,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.3
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.4
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -563,7 +567,11 @@ Claudeが当回の失敗resultを返した場合は、通常経路と同じ診�
 
 Codexの追加通知対応経路では、JSON-RPCの応答IDと通知を区別します。自分が送った要求の整数IDだけを受領証拠とし、未知ID・boolean ID・未対応のサーバー要求を拒否します。Claudeのreplay用UUID分類をCodexへ流用しません。
 
-Codexが当回のthread・turnについて `error` 通知を出しても、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。親スレッド内のターン不一致、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
+Codexが当回のthread・turnについて `error` 通知を出しても、モデル混雑を除き、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。親スレッド内のターン不一致、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
+
+モデル混雑は利用枠の残量とは別です。Codexの当回thread・turnのエラー分類`serverOverloaded`、Claudeの当回sessionの`system/api_retry`で`error: overloaded`またはHTTP 529を確認すると、そのRunnerだけを終了3で停止し、当回の子CLIを後片付けします。Codexの`--no-accept-updates`／`--last`経路はJSONエラーに分類コードがないため、標準の説明`Selected model is at capacity. Please try a different model.`がある場合に限ります。ツール本文や子Agentの説明から親の混雑を推測しません。通常の通信再試行、HTTP 503だけの通知、利用枠の警告はこの停止対象ではありません。利用枠通知は表示だけに使います。ClaudeのHTTP 529と429の区別は[公式APIエラー仕様](https://platform.claude.com/docs/en/api/errors)に従います。
+
+停止時は`Reason: Native CLI execution: Model capacity unavailable`、取得済みsession、CLI実終了値と後片付けの有無を表示します。CLI終了0を作業PASSに変換せず、当回の正常完了・最終報告が確定しなければ未投稿・作業判定不能です。他IssueのRunnerとサーバ受付は継続します。Runnerは別モデルへ切り替えず、作業を再実行せず、通知受付をCLIの割込みとみなしません。利用者が保存済み会話と実終端・実行済み副作用を確認した後、必要ならモデルと新しい要求IDを明示してstart／resumeを登録してください。
 
 仕様は [Codex App Server](https://learn.chatgpt.com/docs/app-server) と [Claude Agent SDKのメッセージ仕様](https://code.claude.com/docs/en/agent-sdk/typescript#message-types) を参照してください。SDKをRunnerの依存関係として追加するものではありません。
 

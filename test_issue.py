@@ -753,11 +753,11 @@ class Integration(Fixture):
             ("codex", [{"type": "error", "message": "接続が切れました"}],
              {"type": "turn.failed", "error": {"message": "応答待ちの期限超過"}}, 3,
              ["接続が切れました", "応答待ちの期限超過"]),
-            ("claude", [{"type": "system", "subtype": "api_retry", "error_status": 503, "error": "overloaded"},
+            ("claude", [{"type": "system", "subtype": "api_retry", "error_status": 503, "error": "server_error"},
                         {"type": "assistant", "error": "authentication_failed",
                          "message": {"content": [{"type": "text", "text": "ログイン期限切れ"}]}}],
              {"is_error": True, "subtype": "error_during_execution", "errors": ["取得できません", "再試行終了"]},
-             3, ["overloaded", "HTTP 503", "ログイン期限切れ", "取得できません", "再試行終了"]),
+             3, ["server_error", "HTTP 503", "ログイン期限切れ", "取得できません", "再試行終了"]),
         ):
             with self.subTest(cli=cli, code=code):
                 self.control(events=events, terminal=terminal)
@@ -771,6 +771,19 @@ class Integration(Fixture):
                 if code == 0:
                     self.assertLess(progress.index(details[0]), progress.index("Started: Codex turn"))
                 self.assertIn("posted and verified", summary)
+
+    def test_native_capacity_stops_before_report_and_keeps_session(self):
+        for cli, event in (
+            ("codex", dict(type="error", message="Reconnecting... 1/5 / Selected model is at capacity. Please try a different model.")),
+            ("claude", dict(type="system", subtype="api_retry", session_id=SID, error="overloaded", error_status=529)),
+        ):
+            with self.subTest(cli=cli):
+                self.control(events=[event])
+                text = self.invoke("1", "--cli", cli, expected=3)
+                self.assertIn("Model capacity unavailable", text)
+                self.assertIn(SID, text)
+                self.assertIn("GitHub report: not sent", text)
+                self.assertFalse(self.posts())
 
     def test_tool_and_api_failures_show_cli_reasons_without_changing_outcome(self):
         for cli, events, expected in (
@@ -1195,6 +1208,29 @@ class Integration(Fixture):
 
 
 class Contracts(unittest.TestCase):
+    def test_capacity_classification_excludes_quota_transport_tools_and_children(self):
+        phrase="Selected model is at capacity. Please try a different model."
+        for cli, event, expected in (
+            ("codex",dict(type="error",error=dict(codexErrorInfo="serverOverloaded",message="fixture")),True),
+            ("codex",dict(type="error",message=phrase),True),
+            ("codex",dict(type="error",error=dict(codexErrorInfo="usageLimitExceeded",message=phrase)),False),
+            ("codex",dict(type="error",message="connection lost; retrying"),False),
+            ("codex",dict(type="item.completed",item=dict(type="command_execution",aggregated_output=phrase)),False),
+            ("claude",dict(type="system",subtype="api_retry",error="overloaded"),True),
+            ("claude",dict(type="system",subtype="api_retry",error_status=529),True),
+            ("claude",dict(type="system",subtype="api_retry",error="rate_limit",error_status=429),False),
+            ("claude",dict(type="system",subtype="api_retry",error="server_error",error_status=503),False),
+            ("claude",dict(type="system",subtype="api_retry",error="overloaded",agent_id="child"),False),
+            ("claude",dict(type="system",subtype="api_retry",error="overloaded",parent_tool_use_id="tool-child"),False),
+            ("claude",dict(type="system",subtype="api_retry",error="overloaded",subagent_retry=True),False),
+            ("claude",dict(type="assistant",message=dict(content=phrase)),False),
+        ):
+            with self.subTest(cli=cli,event=event):self.assertEqual(ISSUE.model_capacity_error(cli,event),expected)
+        event=dict(type="system",subtype="api_retry",error="overloaded",session_id=OTHER)
+        item=dict(session_id=SID)
+        ISSUE.stop_for_capacity(item,event,"claude",issue=f"{REPO}#1")
+        self.assertNotIn("event_failure",item)
+
     def test_codex_auxiliary_notifications_never_select_parent_or_child(self):
         for method in ("warning","mcpServer/oauthLogin/completed","mcpServer/startupStatus/updated"):
             for expected in (None,SID):
@@ -2236,6 +2272,44 @@ class Updates(Fixture):
         self.assertIn("fixture reconnecting", text)
         self.assertNotIn("CLI cleanup:", text)
 
+    def test_parent_model_capacity_stops_only_current_native_child_without_post(self):
+        for cli, event in (
+            ("codex", dict(method="error", params=dict(threadId=SID, turnId="turn-one", willRetry=True,
+                error=dict(codexErrorInfo="serverOverloaded", message="Selected model is at capacity. Please try a different model.")))),
+            ("claude", dict(type="system", subtype="api_retry", session_id=SID, error="overloaded", error_status=529)),
+        ):
+            with self.subTest(cli=cli):
+                self.control(**{cli + "_events": [event]})
+                proc, output = self.start_updates(cli)
+                self.assertEqual(proc.wait(timeout=8), 3)
+                output.seek(0); text = output.read().decode()
+                self.assertIn("Model capacity unavailable", text)
+                self.assertIn("no automatic model switch or rerun", text)
+                self.assertIn(SID, text)
+                self.assertIn("CLI cleanup:", text)
+                self.assertIn("GitHub report: not sent", text)
+                self.assertFalse(self.posts())
+
+    def test_noncapacity_retry_and_child_capacity_do_not_stop_parent(self):
+        for cli, fields in (
+            ("codex", dict(codex_events=[dict(method="error", params=dict(threadId=SID, turnId="turn-one", willRetry=True,
+                error=dict(codexErrorInfo="rateLimitExceeded", message="fixture retry")))])),
+            ("codex", dict(codex_events=[
+                dict(method="thread/started",params=dict(thread=dict(id=OTHER,source=dict(subAgent=dict(thread_spawn=dict(parent_thread_id=SID,depth=1)))))),
+                dict(method="error",params=dict(threadId=OTHER,turnId="child-turn",willRetry=True,
+                    error=dict(codexErrorInfo="serverOverloaded",message="child capacity")))])),
+            ("claude", dict(claude_events=[dict(type="system", subtype="api_retry", session_id=SID,
+                error="server_error", error_status=503)])),
+            ("claude", dict(claude_subagents=[dict(type="assistant", error="server_error",
+                message=dict(content=[dict(type="text", text="Selected model is at capacity. Please try a different model.")]))])),
+        ):
+            with self.subTest(cli=cli, fields=fields):
+                self.control(**fields)
+                proc, output = self.start_updates(cli)
+                text = self.finish_updates(proc, output)
+                self.assertNotIn("Model capacity unavailable", text)
+                (self.base / "calls.jsonl").unlink()
+
     def test_codex_fatal_retry_mismatch_failed_turn_and_rpc_errors_never_post(self):
         for setting,reason in (("codex_fatal","Codex error notification"),
                                ("codex_wrong_turn_retry","does not match the active turn"),
@@ -3056,7 +3130,7 @@ class ServerDisplay(unittest.TestCase):
         self.assertNotIn("Idle",console.line(100))
         server.running.clear()
         for field,value in (("waiting",ISSUE.deque([server_request_row()])),("pending_control",dict(row={})),
-                            ("notifications",{SID:dict()}),("dispatching",True),("stopping",True)):
+                            ("notifications",{SID:dict()}),("pending_ends",{SID:dict()}),("dispatching",True),("stopping",True)):
             previous=getattr(server,field);setattr(server,field,value)
             server.refresh_status();self.assertFalse(console.no_pending_work,field)
             setattr(server,field,previous)
@@ -3068,7 +3142,7 @@ class ServerDisplay(unittest.TestCase):
         self.assertFalse(console.no_pending_work)
 
     def test_idle_follows_last_runner_and_confirmed_end_record_not_work_pass(self):
-        index=ISSUE.ServerIndex(REPO,7);api=mock.Mock()
+        index=ISSUE.ServerIndex(REPO,7);api=mock.Mock(retry_at=0)
         server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),api,index)
         self.addCleanup(server.selector.close)
         console,_=self.console();console.enabled=False;server.console=console
@@ -3077,7 +3151,7 @@ class ServerDisplay(unittest.TestCase):
         proc=mock.Mock();proc.poll.return_value=0;proc.stdout.closed=True
         row=dict(event="ended",at=2,time="21:00",work="PARTIAL",cli="PASS",posting="SUCCESS",launched=True,valid=True,exit=0)
         server.running[request["request_id"]]=dict(request=request,proc=proc,channel=SimpleNamespace(closed=True),end=row,event_invalid=False)
-        def record(_row):
+        def record(_row, **_fields):
             server.refresh_status();self.assertFalse(console.no_pending_work)
         api.record.side_effect=record
         server.collect(0);server.refresh_status()
@@ -3572,6 +3646,123 @@ class PendingControls(unittest.TestCase):
         self.assertTrue(worker["event_invalid"]);self.assertEqual(server.console.event.call_count,6)
 
 
+class ExecutionEndRecords(unittest.TestCase):
+    def server(self, count=1):
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+        index=ISSUE.ServerIndex(REPO,7)
+        server=ISSUE.IssueServer(SimpleNamespace(poll_interval=30),api.target,api,index)
+        self.addCleanup(server.selector.close)
+        for number in range(1,count+1):
+            request=server_request_row(number,number)
+            index.state(dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="prepared",
+                             action="start",body_sha256=request["body_sha256"]))
+            proc=mock.Mock();proc.poll.return_value=0;proc.stdout.closed=True
+            server.running[request["request_id"]]=dict(request=request,proc=proc,channel=SimpleNamespace(closed=True),
+                                                       end=None,event_invalid=False)
+        return server
+
+    def collect(self, server):
+        with redirect_stdout(io.StringIO()) as output,mock.patch.object(server,"pump_output"):
+            server.collect(0)
+        return output.getvalue()
+
+    def test_backoff_preserves_unsent_second_end_and_never_reposts_first_unknown(self):
+        server=self.server(2);calls=[]
+        def record(row,*,progress):
+            calls.append(row);progress["phase"]="post"
+            if len(calls)==1:
+                server.api.retry_at=time.monotonic()+60
+                raise ISSUE.Refused("GitHub HTTP 500")
+        with mock.patch.object(server.api,"record",side_effect=record),mock.patch.object(server.api,"comments",return_value=([],0)):
+            text=self.collect(server)
+            self.assertEqual(len(calls),1)
+            first,second=list(server.pending_ends)
+            self.assertTrue(server.pending_ends[first]["attempted"])
+            self.assertFalse(server.pending_ends[second]["attempted"])
+            self.assertIn("not sent",text)
+            self.assertIn("phase=post",text)
+            self.assertIn("runner_exit=0",text)
+            server.api.retry_at=0;server.pending_ends[first]["check_at"]=0
+            self.collect(server)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(calls[1]["request_id"],second)
+            self.assertIn(second,server.index.ended)
+            self.assertNotIn(first,server.index.ended)
+            server.pending_ends[first]["check_at"]=0
+            self.collect(server)
+            self.assertEqual(len(calls),2)
+            self.assertEqual(set(server.pending_ends),{first})
+
+    def test_unknown_post_and_failed_readback_reconcile_exact_state_once(self):
+        for phase in ("post","readback"):
+            with self.subTest(phase=phase):
+                server=self.server();rid=next(iter(server.running));saved=[]
+                def record(row,*,progress):
+                    saved.append(row);progress["phase"]=phase
+                    raise ISSUE.Refused("response lost")
+                with mock.patch.object(server.api,"record",side_effect=record) as post:
+                    self.assertIn("phase="+phase,self.collect(server))
+                    rows=[server_comment(saved[0],state=True)]
+                    with mock.patch.object(server.api,"comments",return_value=(rows,0)) as get:
+                        server.pending_ends[rid]["check_at"]=0
+                        self.collect(server);self.collect(server)
+                    self.assertEqual(get.call_count,1)
+                    self.assertEqual(post.call_count,1)
+                self.assertEqual(server.pending_ends,{})
+                self.assertIn(rid,server.index.ended)
+                self.assertFalse(server.running)
+
+    def test_conflicting_unverified_and_duplicate_end_never_release_unknown(self):
+        server=self.server()
+        with mock.patch.object(server.api,"record",side_effect=ISSUE.Refused("lost")):self.collect(server)
+        rid=next(iter(server.pending_ends));row=server.pending_ends[rid]["row"]
+        good=server_comment(row,state=True)
+        for rows in (
+            [server_comment({**row,"runner_exit":3},state=True)],
+            [{**good,"updated_at":"2026-12-09T00:00:11Z"}],
+            [good,server_comment(row,2,state=True)],
+            [server_comment({**row,"issue":f"{REPO}#2"},state=True)],
+        ):
+            with self.subTest(rows=rows):
+                with self.assertRaises(ISSUE.Refused):server.validate_end_records(rows)
+                server.pending_ends[rid]["check_at"]=0
+                with mock.patch.object(server.api,"comments",return_value=(rows,0)):self.collect(server)
+                self.assertNotIn(rid,server.index.ended)
+                self.assertIn(rid,server.pending_ends)
+        for rows in ([server_comment(row,state=True,author=8)],
+                     [server_comment({**row,"request_id":OTHER},state=True)]):
+            server.validate_end_records(rows)
+            server.pending_ends[rid]["check_at"]=0
+            with mock.patch.object(server.api,"comments",return_value=(rows,0)):self.collect(server)
+            self.assertNotIn(rid,server.index.ended)
+        server.validate_end_records([good]);server.index.state(row);self.collect(server)
+        self.assertFalse(server.pending_ends)
+
+    def test_stopping_can_flush_unsent_end_without_restarting_worker(self):
+        server=self.server();server.api.retry_at=time.monotonic()+60
+        self.collect(server);rid=next(iter(server.pending_ends))
+        server.stop(signal.SIGINT,None)
+        self.assertFalse(server.pending_ends[rid]["attempted"])
+        server.api.retry_at=0
+        with mock.patch.object(server.api,"record") as post,mock.patch.object(ISSUE.subprocess,"Popen") as launch:
+            self.collect(server)
+            post.assert_called_once();launch.assert_not_called()
+        self.assertIn(rid,server.index.ended)
+        self.assertFalse(server.pending_ends)
+
+    def test_api_diagnostic_distinguishes_post_from_readback(self):
+        server=self.server();request=next(iter(server.running.values()))["request"]
+        row=dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="finished",runner_exit=0)
+        progress={}
+        with mock.patch.object(server.api,"request",side_effect=ISSUE.Refused("lost")):
+            with self.assertRaises(ISSUE.Refused):server.api.record(row,progress=progress)
+        self.assertEqual(progress["phase"],"post")
+        receipt=server_comment(row,123,state=True)
+        with mock.patch.object(server.api,"request",side_effect=[(receipt,{}),ISSUE.Refused("readback lost")]):
+            with self.assertRaises(ISSUE.Refused):server.api.record(row,progress=progress)
+        self.assertEqual(progress["phase"],"readback")
+
+
 class NotificationReceipts(unittest.TestCase):
     server = PendingControls.server
     control = PendingControls.control
@@ -3827,6 +4018,26 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         proc.send_signal(signal.SIGINT);proc.wait(timeout=10)
         self.assertEqual(proc.returncode,0,self.output(output))
         self.assertNotIn("Traceback",self.output(output))
+
+    def test_capacity_failure_preserves_sibling_run_and_records_each_actual_exit(self):
+        for n,capacity_cli in enumerate(("codex","claude")):
+            with self.subTest(capacity_cli=capacity_cli):
+                event=(dict(method="error",params=dict(threadId=SID,turnId="turn-one",willRetry=True,
+                           error=dict(codexErrorInfo="serverOverloaded",message="fixture model at capacity")))
+                       if capacity_cli=="codex" else
+                       dict(type="system",subtype="api_retry",session_id=SID,error="overloaded",error_status=529))
+                self.control(**{capacity_cli+"_events":[event]})
+                proc,out=self.start_server("--max-running","2")
+                bad=server_request_row(n*2+1,n*2+1,cli=capacity_cli)
+                good=server_request_row(n*2+2,n*2+2,cli="claude" if capacity_cli=="codex" else "codex")
+                self.submit(bad);self.submit(good)
+                self.wait_for(lambda:len(self.states("finished"))==(n+1)*2)
+                self.stop_server(proc,out)
+                exits={row["request_id"]:row["runner_exit"] for row in self.states("finished")}
+                self.assertEqual(exits[bad["request_id"]],3)
+                self.assertEqual(exits[good["request_id"]],0)
+                self.assertIn("Model capacity unavailable",self.output(out))
+        self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),4)
 
     def test_delayed_requests_survive_poll_clock_advances_without_reexecution(self):
         self.data(lambda row:row.update(advance_comment_clock=True,visible_after_scan={"129":8,"130":8}))
