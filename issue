@@ -10,7 +10,7 @@
     issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
                 [--accept-updates | --no-accept-updates | --notify]
                 [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [-- 表示引数]
-    issue --server --repo owner/repo [--max-running 2] [--poll-interval 60]
+    issue --server --repo owner/repo [--max-running 2] [--poll-interval 60] [--idle-timeout 1800]
     issue --help       使用法と引数
     issue --version    導入版
 
@@ -50,6 +50,8 @@
     通知のreceivedはRunner受付、receiptのackはCLI受領であり、作業反映・完了を保証しない。
     対応TTYでは最下段に開始・終了・通知・待機変更・取消を固定し、非対応・非TTY・狭い端末では通常ログを使う。
     受付済みの処理と終端未確認記録がなくなると固定行にIdleを表示する。
+    --idle-timeoutを指定すると前半は通常監視、後半は監視間隔を段階的に延長し、連続Idleの期限で正常終了する。
+    0は省通信・自動終了なし。終了直前の要求取得に成功した場合だけ終了する。
 """
 import argparse
 import copy
@@ -80,7 +82,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1028,6 +1030,7 @@ def parse_args(argv):
                           "             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
                           "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
                           "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
+                          "             [--idle-timeout SECONDS]\n"
                           "       %(prog)s -h | --help | --version",
                     epilog="Place display arguments after Runner arguments (the -- separator is optional).\n"
                            "  Codex: --color auto|always|never    Claude Code: --name NAME\n"
@@ -1060,6 +1063,8 @@ def parse_args(argv):
                            "Ctrl+C stops acceptance and drains workers; another interrupt requests native cleanup.\n"
                            "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show Started/Ended, Notify, Updated and Cancelled events.\n"
                            "The fixed row shows Idle only when accepted processing and unconfirmed prepared records are empty.\n"
+                           "--idle-timeout stops the server after continuous Idle seconds (0 disables it); a final successful request scan is required.\n"
+                           "After half the Idle timeout, each successful scan doubles the interval up to 300 seconds or the configured interval, whichever is larger.\n"
                            "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
                            "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
                            "Fixed events show local time, #ISSUE and event/status; old events drop by whole entries.\n"
@@ -1071,6 +1076,7 @@ def parse_args(argv):
     parser.add_argument("--work-root", help="server working directory (default: current directory)")
     parser.add_argument("--max-running", type=int, default=1, help="server execution slots (default: 1)")
     parser.add_argument("--poll-interval", type=int, default=60, help="server polling seconds (minimum: 30, default: 60)")
+    parser.add_argument("--idle-timeout", type=int, default=0, help="reduce polling in the second half of Idle and exit after these seconds (0: disabled, default: 0)")
     parser.add_argument("--exclude-issue", type=int, action="append", default=[], help="server Issue exclusion; repeat as needed")
     parser.add_argument("--request-id", help="request UUID added to server worker reports")
     parser.add_argument("--body-sha256", help="expected SHA-256 of the exact Issue body before forwarding")
@@ -1096,6 +1102,8 @@ def parse_args(argv):
                 or options.max_running < 1 or options.poll_interval < 30
                 or any(n < 1 or n > 99999999 for n in options.exclude_issue)):
             raise Refused("Invalid server arguments; poll interval must be at least 30 seconds")
+        if options.idle_timeout < 0:
+            raise Refused("Idle timeout must be zero or positive seconds")
         if any(t.partition("=")[0] in ("--cli", "--mode") for t in runner):
             raise Refused("Specify CLI and mode in execution requests, not server arguments")
         match = re.fullmatch(REPO, options.repo)
@@ -1104,7 +1112,7 @@ def parse_args(argv):
         options.repo = repo_name(*match.groups())
         update_address(Workspace(options.repo, "", False), 1)
         return options
-    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue"}
+    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue", "--idle-timeout"}
     if not options.issue or any(t.partition("=")[0] in server_flags for t in runner):
         raise Refused("Server arguments require --server; manual execution requires ISSUE")
     if bool(options.request_id) != bool(options.body_sha256):
@@ -2891,18 +2899,50 @@ class IssueServer:
         self.stopping = False
         self.stop_requests = 0
         self.stop_reported = 0
+        self.stop_reason = None
+        self.idle_since = None
+        self.idle_poll_interval = getattr(options, "poll_interval", 60)
         self.selector = selectors.DefaultSelector()
         self.console = None
         self.dispatching = False
 
-    def refresh_status(self):
-        """受付済み処理と終端未確認記録がなくなった場合だけ待機表示にする。"""
-        if self.console is not None and self.index is not None:
-            self.console.set_idle(not (self.stopping or self.dispatching or self.waiting or self.running
-                                       or self.pending_control or self.notifications or self.pending_ends
-                                       or any(rid not in self.index.ended for rid in self.index.prepared)))
+    def is_idle(self):
+        """表示と自動終了で、受付済み処理と終端未確認記録の同じ条件を使う。"""
+        return self.index is not None and not (self.stopping or self.dispatching or self.waiting or self.running
+                                               or self.pending_control or self.notifications or self.pending_ends
+                                               or any(rid not in self.index.ended for rid in self.index.prepared))
 
-    def stop(self, _signal=None, _frame=None):
+    def refresh_status(self):
+        """待機を表示し、通信待機中を除いた連続Idle時間を単調時計で計測する。"""
+        idle = self.is_idle()
+        if self.console is not None and self.index is not None:
+            self.console.set_idle(idle)
+        if getattr(self.options, "idle_timeout", 0):
+            now = time.monotonic()
+            if not idle or self.api is not None and now < self.api.retry_at:
+                self.idle_since = None
+                self.idle_poll_interval = self.options.poll_interval
+            elif self.idle_since is None:
+                self.idle_since = now
+                self.idle_poll_interval = self.options.poll_interval
+
+    def poll_delay(self):
+        """連続Idleの前半は通常間隔を保ち、後半の取得成功時だけ上限まで倍増する。"""
+        base = self.options.poll_interval
+        timeout = getattr(self.options, "idle_timeout", 0)
+        if (timeout > 0 and self.idle_since is not None and self.is_idle()
+                and 2 * (time.monotonic() - self.idle_since) >= timeout):
+            self.idle_poll_interval = min(self.idle_poll_interval * 2, max(base, 300))
+        else:
+            self.idle_poll_interval = base
+        return self.idle_poll_interval
+
+    def idle_expired(self):
+        """処理残件がなく、指定された連続Idle時間が経過したかだけを返す。"""
+        return (getattr(self.options, "idle_timeout", 0) > 0 and self.idle_since is not None
+                and self.is_idle() and time.monotonic() - self.idle_since >= self.options.idle_timeout)
+
+    def stop(self, _signal=None, _frame=None, *, reason=None):
         """初回は正常終端を待ち、追加の中断では既存Runnerへ協調停止を依頼する。"""
         self.stop_requests += 1
         if self.stopping:
@@ -2913,6 +2953,7 @@ class IssueServer:
                     except ProcessLookupError:
                         pass
         else:
+            self.stop_reason = reason
             self.stopping = True
             self.waiting.clear()
 
@@ -2922,7 +2963,7 @@ class IssueServer:
         if count > self.stop_reported:
             self.stop_reported = count
             if count == 1:
-                runner_line("Stopping: new requests disabled; waiting for running Runners and reports", "⏹️", issue="runner")
+                runner_line(self.stop_reason or "Stopping: new requests disabled; waiting for running Runners and reports", "⏹️", issue="runner")
             else:
                 runner_line("Stopping: cooperative termination requested; check run and publication outcomes", "⚠️", issue="runner")
 
@@ -3397,22 +3438,29 @@ def run_server(options):
         server.console = console
         sys.stdout = console
         runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; submit new requests after {cutoff}", "🚀", issue="runner")
+        server.idle_since = None
+        server.refresh_status()
         next_poll = time.monotonic() + options.poll_interval
         # 受付境界を固定し、遅れて取得可能になったコメントも次回以降に照合する。
         since = cutoff
         while (not server.stopping or server.running
                or server.stop_requests < 2 and any(not entry["attempted"] for entry in server.pending_ends.values())):
-            if not server.stopping and time.monotonic() >= max(next_poll, api.retry_at):
+            if (not server.stopping and time.monotonic() >= api.retry_at
+                    and (time.monotonic() >= next_poll or server.idle_expired())):
+                delay = options.poll_interval
                 try:
                     rows, _ = api.comments(since)
                     if not server.stopping:
                         server.validate_end_records(rows)
                         server.waiting.extend(index.ingest(rows, cutoff))
+                        delay = server.poll_delay()
+                        if server.idle_expired():
+                            server.stop(reason=f"Stopping: idle timeout reached ({options.idle_timeout}s)")
                 except (Refused, OSError, ValueError, TypeError) as exc:
                     if not server.stopping:
                         api.retry_at = max(api.retry_at, time.monotonic() + 60)
                         runner_line("Polling paused: " + error_text(exc), "⚠️", issue="runner")
-                next_poll = time.monotonic() + options.poll_interval
+                next_poll = time.monotonic() + delay
             if not server.stopping:
                 server.dispatch()
             server.collect(0.2)

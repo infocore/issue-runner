@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.4のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.5のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -203,6 +203,20 @@ issue --server --repo owner/repo --max-running 2 --poll-interval 60
 監視間隔は既定60秒、最小30秒です。`--poll-interval 30`で30秒間隔を指定できます。起動時に必要な全ページの要求IDと開始・終了記録を照合します。`Started: server`の受付境界時刻より後に、新しい要求コメントを投稿してください。同秒の要求、起動前の未実行要求、編集された要求は実行しません。古い待機要求を使う場合も、内容を確認して新しい要求IDで再要求します。
 
 監視の取得下限は起動時の受付境界に固定します。毎回、その境界より後に最終更新されたコメントを全ページ取得し、取得済みコメントIDと要求IDで重複を除外します。応答時刻や新しいコメントの時刻へ取得下限を進めないため、受付開始後に投稿された要求が遅れてAPIに現れても、以降の監視で取得対象に残ります。取得ページ途中の失敗では索引を確定しません。起動後のコメントが増えるとページ数とAPI呼出し量も増えます。監視間隔とrate limit時の待機はそのまま適用します。取得対象の`since`は、[GitHubのコメントAPI](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)の最終更新時刻による絞込みです。
+
+省通信・自動終了を使う場合は、オプションを一つ追加します。
+
+```sh
+issue --server --repo owner/repo --max-running 2 --idle-timeout 1800
+```
+
+`--idle-timeout SECONDS`は、連続Idleの終了時間を秒単位の非負整数で指定します。上の例は30分です。既定の`0`は省通信・自動終了を無効にし、指定した監視間隔で継続します。正の値では、連続Idleが指定時間の半分に達するまでは通常の監視間隔を維持します。半分経過後の最初の取得成功から、次の監視間隔を取得成功ごとに2倍にし、上限を300秒とします。たとえば`--idle-timeout 1800 --poll-interval 60`なら、最初の900秒は60秒間隔、その後は120→240→300秒へ延長し、1800秒で終了確認します。指定した通常間隔が300秒以上なら、その値を上限とし短縮しません。実行・待機要求等を受け付けると通常間隔へ戻し、すべての処理が終わってからIdle時間を計り直します。省通信中は新しい要求の受付が最大でその監視間隔程度遅れます。
+
+自動終了の条件は固定行のIdleと共通で、実行中・待機中・管理要求・通知結果待ち・未確認の終了STATEやUNKNOWNが残っている間は終了しません。TTYや固定表示がなくても同じ条件を使います。時間は受付開始後から単調時計で計り、通常コメント・既存の報告・処理残件のない取得成功だけではリセットしません。通信待機中はIdle時間を計り直し、監視間隔も通常値へ戻します。
+
+指定時間が経過したら、次の定期監視時刻を待たずに既存の取得経路で全ページを確認します。新しい要求があれば継続し、取得・検証に失敗した場合は終了せず既存の待機処理を使います。確認に成功し、処理残件がなければ`Stopping: idle timeout reached (1800s)`のように一度だけ表示し、正常終了0で端末と二重起動防止ソケットを解放します。通信待ち等があるため、指定秒数ぴったりの終了は保証しません。Agentの中断、モデル呼出し、停止記録のGitHub投稿、ローカルへの永続保存は追加しません。
+
+停止後はGitHubを監視せず、自動で起動しません。取得反映遅延や終了直後の新規投稿まで不存在を保証する機能ではありません。再開する場合はサーバを起動し、新しい受付境界より後に新しい要求IDで登録します。停止中に投稿した要求を自動実行する運用には対応しません。
 
 #### 5.3.1 実行要求
 
@@ -383,6 +397,7 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
              [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
        issue --server --repo OWNER/REPO [--work-root PATH]
              [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]
+             [--idle-timeout SECONDS]
        issue -h | --help | --version
 ```
 
@@ -404,7 +419,8 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
 | `--repo OWNER/REPO` | サーバで必須 | 監視repo。Git管理下ではoriginと一致必須 |
 | `--work-root PATH` | サーバで任意、現在ディレクトリ | すべての子Runnerの作業ルート |
 | `--max-running N` | サーバで任意、1 | 正の整数。2以上の並列実行に対応 |
-| `--poll-interval SECONDS` | サーバで任意、60 | 秒単位、30未満は拒否 |
+| `--poll-interval SECONDS` | サーバで任意、60 | 通常の監視間隔。秒単位、30未満は拒否 |
+| `--idle-timeout SECONDS` | サーバで任意、0 | 正の整数でIdle時間の後半から省通信し、期限で正常終了。0は無効、負数は拒否 |
 | `--exclude-issue NUMBER` | サーバで任意、繰返し可 | 管理用Issue等の明示除外 |
 | `--request-id UUID`, `--body-sha256 HEX` | サーバ子実行で対指定 | 要求対応ヘッダと転送本文SHA照合。通常の手動実行では不要 |
 
@@ -421,7 +437,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.4の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.5の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -502,7 +518,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.4
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.5
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)

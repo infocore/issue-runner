@@ -2702,6 +2702,12 @@ class ServerContracts(unittest.TestCase):
     def test_server_arguments_and_manual_boundaries(self):
         opts = ISSUE.parse_args(["--server", "--repo", REPO, "--max-running", "2"])
         self.assertEqual((opts.poll_interval, opts.max_running, opts.work_root), (60, 2, None))
+        self.assertEqual(opts.idle_timeout,0)
+        for seconds in (0,1,1800):
+            self.assertEqual(ISSUE.parse_args(["--server","--repo",REPO,"--idle-timeout",str(seconds)]).idle_timeout,seconds)
+        for seconds in ("-1","1.5","invalid"):
+            with self.subTest(idle_timeout=seconds),self.assertRaises(ISSUE.Refused):
+                ISSUE.parse_args(["--server","--repo",REPO,"--idle-timeout",seconds])
         self.assertFalse(hasattr(opts,"requester"))
         for seconds in (30,59,60,120):
             self.assertEqual(ISSUE.parse_args(["--server","--repo",REPO,"--poll-interval",str(seconds)]).poll_interval,seconds)
@@ -2709,7 +2715,7 @@ class ServerContracts(unittest.TestCase):
                       ["--resume", SID], ["--notify"], ["--exclude-issue", "0"], ["--repo", "bad/repo/extra"]):
             with self.subTest(extra=extra), self.assertRaises(ISSUE.Refused):
                 ISSUE.parse_args(["--server", "--repo", REPO, *extra])
-        for args in (["--server"], ["1", "--poll-interval", "60"], ["1", "--request-id", SID]):
+        for args in (["--server"], ["1", "--poll-interval", "60"], ["1", "--idle-timeout", "0"], ["1", "--request-id", SID]):
             with self.subTest(args=args), self.assertRaises(ISSUE.Refused): ISSUE.parse_args(args)
         opts = ISSUE.parse_args(["1", "--request-id", SID, "--body-sha256", "a" * 64])
         self.assertEqual(opts.request_id, SID)
@@ -3027,6 +3033,8 @@ with (p/"server-lock").open("a") as lock:
  if path=="user":value=dict(id=data.get("user_id",7),login="tester")
  elif path=="repos/fixture/one":value=dict(id=42,full_name="fixture/one")
  elif path=="repos/fixture/one/issues/comments":
+  if data.get("fail_comment_fetch") and parse_qs(parsed.query).get("since"):
+   print("HTTP/2 500 Internal Server Error\r\nRetry-After: 60\r\n\r\n{}");sys.exit(1)
   value=data["comments"]
   if data.get("advance_comment_clock"):
    from datetime import datetime,timedelta,timezone
@@ -3646,6 +3654,99 @@ class PendingControls(unittest.TestCase):
         self.assertTrue(worker["event_invalid"]);self.assertEqual(server.console.event.call_count,6)
 
 
+class ServerIdle(unittest.TestCase):
+    server = PendingControls.server
+
+    def idle_server(self, timeout=1800, interval=60):
+        server=self.server([])
+        server.options.idle_timeout=timeout;server.options.poll_interval=interval
+        server.idle_poll_interval=interval
+        return server
+
+    def test_idle_time_uses_monotonic_clock_and_does_not_reset_on_refresh(self):
+        server=self.idle_server(timeout=10)
+        with mock.patch.object(ISSUE.time,"monotonic",return_value=100) as clock:
+            server.refresh_status();self.assertEqual(server.idle_since,100)
+            clock.return_value=109
+            with mock.patch.object(ISSUE.time,"time",return_value=-100000):server.refresh_status()
+            self.assertEqual(server.idle_since,100);self.assertFalse(server.idle_expired())
+            clock.return_value=110;self.assertTrue(server.idle_expired())
+        server=self.idle_server(timeout=0)
+        server.refresh_status();self.assertIsNone(server.idle_since)
+        self.assertFalse(server.idle_expired());self.assertEqual(server.poll_delay(),60)
+
+    def test_idle_polling_keeps_first_half_then_doubles_and_resets_after_activity(self):
+        for base,expected in ((60,[120,240,300,300]),(30,[60,120,240,300]),(600,[600,600,600,600])):
+            with self.subTest(base=base),mock.patch.object(ISSUE.time,"monotonic",return_value=100) as clock:
+                server=self.idle_server(interval=base)
+                server.refresh_status()
+                self.assertEqual(server.poll_delay(),base)
+                clock.return_value=999.9
+                self.assertEqual(server.poll_delay(),base)
+                clock.return_value=1000
+                self.assertEqual([server.poll_delay() for _ in range(4)],expected)
+                server.waiting.append(server_request_row());server.refresh_status()
+                self.assertEqual(server.poll_delay(),base)
+                server.waiting.clear();server.refresh_status()
+                self.assertEqual(server.idle_poll_interval,base)
+                self.assertEqual(server.poll_delay(),base)
+
+    def test_idle_polling_matches_adopted_one_and_two_hour_schedules(self):
+        for timeout,tail,count in (
+            (3600,[30,32,36,41,46,51,56,60],38),
+            (7200,[60,62,66,71,76,81,86,91,96,101,106,111,116,120],74),
+        ):
+            with self.subTest(timeout=timeout),mock.patch.object(ISSUE.time,"monotonic",return_value=100) as clock:
+                server=self.idle_server(timeout=timeout)
+                server.refresh_status();elapsed=0;delay=60;scans=[0]
+                while elapsed<timeout:
+                    elapsed=min(elapsed+delay,timeout);clock.return_value=100+elapsed
+                    scans.append(elapsed)
+                    if elapsed<timeout:
+                        self.assertFalse(server.idle_expired());delay=server.poll_delay()
+                self.assertEqual([t for t in scans if t<timeout//2],list(range(0,timeout//2,60)))
+                self.assertEqual([t//60 for t in scans if t>=timeout//2],tail)
+                self.assertEqual(len(scans),count)
+                self.assertTrue(server.idle_expired())
+
+    def test_busy_and_unknown_reset_idle_even_without_a_tty(self):
+        server=self.idle_server(timeout=10);server.console=None
+        with mock.patch.object(ISSUE.time,"monotonic",return_value=100) as clock:
+            for field,value in (("waiting",ISSUE.deque([server_request_row()])),("running",{SID:dict()}),
+                                ("pending_control",dict(row={})),("notifications",{SID:dict()}),
+                                ("pending_ends",{SID:dict()}),("dispatching",True),("stopping",True)):
+                server.refresh_status();self.assertIsNotNone(server.idle_since)
+                previous=getattr(server,field);setattr(server,field,value)
+                clock.return_value+=20;server.refresh_status()
+                self.assertIsNone(server.idle_since,field);self.assertFalse(server.idle_expired())
+                setattr(server,field,previous)
+            request=server_request_row()
+            server.index.state(dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="prepared",
+                                    action="start",body_sha256=request["body_sha256"]))
+            server.refresh_status();self.assertIsNone(server.idle_since)
+            server.index.state(dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="resolved"))
+            server.refresh_status();self.assertEqual(server.idle_since,clock.return_value)
+
+    def test_github_backoff_discards_elapsed_idle_and_restarts_at_base_interval(self):
+        server=self.idle_server(timeout=10)
+        with mock.patch.object(ISSUE.time,"monotonic",return_value=100) as clock:
+            server.refresh_status();self.assertEqual(server.poll_delay(),60)
+            clock.return_value=105;self.assertEqual(server.poll_delay(),120)
+            server.api.retry_at=200;clock.return_value=110;server.refresh_status()
+            self.assertIsNone(server.idle_since);self.assertEqual(server.idle_poll_interval,60)
+            clock.return_value=201;server.refresh_status()
+            self.assertEqual(server.idle_since,201);self.assertFalse(server.idle_expired())
+            clock.return_value=211;self.assertTrue(server.idle_expired())
+
+    def test_idle_stop_reason_uses_existing_shutdown_and_is_displayed_once(self):
+        server=self.idle_server();reason="Stopping: idle timeout reached (1800s)"
+        server.stop(reason=reason)
+        with redirect_stdout(io.StringIO()) as output:
+            server.show_stop();server.show_stop()
+        self.assertTrue(server.stopping);self.assertEqual(server.stop_requests,1)
+        self.assertEqual(output.getvalue().count(reason),1)
+
+
 class ExecutionEndRecords(unittest.TestCase):
     def server(self, count=1):
         api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
@@ -3986,11 +4087,11 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
     def submit(self, row, identifier=None, **kwargs):
         self.data(lambda data:data["comments"].append(server_comment(row, identifier or len(data["comments"])+1, **kwargs)))
 
-    def start_server(self, *extra):
+    def start_server(self, *extra, poll_interval=.05):
         output=tempfile.TemporaryFile(); self.addCleanup(output.close)
         # 公開引数の30秒制約を変えず、隔離ハーネスだけで監視待機を短縮する。
         program=("import sys;sys.path.insert(0,"+repr(str(SCRIPT.parent))+");import test_issue as t;"
-                 "o=t.ISSUE.parse_args(sys.argv[1:]);o.poll_interval=.05;"
+                 "o=t.ISSUE.parse_args(sys.argv[1:]);o.poll_interval="+repr(poll_interval)+";"
                  "original=t.ISSUE.ServerConsole.event;"
                  "t.ISSUE.ServerConsole.event=lambda self,n,label,stamp,when:(print('FIXED_EVENT',n,label,flush=True),original(self,n,label,stamp,when))[-1];"
                  "sys.exit(t.ISSUE.run_server(o))")
@@ -4018,6 +4119,61 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         proc.send_signal(signal.SIGINT);proc.wait(timeout=10)
         self.assertEqual(proc.returncode,0,self.output(output))
         self.assertNotIn("Traceback",self.output(output))
+
+    def test_idle_timeout_final_scan_exits_and_releases_server_resources(self):
+        before=set(self.root.rglob("*"))
+        for _ in range(2):
+            proc,out=self.start_server("--idle-timeout","1",poll_interval=60)
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode,0,self.output(out))
+            self.assertEqual(self.output(out).count("Stopping: idle timeout reached (1s)"),1)
+            self.assertNotIn("Traceback",self.output(out))
+        queries=[row for row in self.calls() if row["tool"]=="gh" and any(a.startswith(f"/repos/{REPO}/issues/comments?") for a in row["args"])]
+        self.assertEqual(len(queries),4)
+        self.assertFalse([row for row in self.calls() if row["tool"] in ("codex","claude")])
+        self.assertEqual(self.states(),[])
+        self.assertEqual(set(self.root.rglob("*")),before)
+
+    def test_idle_final_scan_accepts_request_and_waits_for_report_before_new_idle(self):
+        proc,out=self.start_server("--idle-timeout","1",poll_interval=60)
+        self.submit(server_request_row())
+        self.wait_for(lambda:len(self.states("prepared"))==1)
+        self.assertIsNone(proc.poll())
+        proc.wait(timeout=8)
+        self.assertEqual(proc.returncode,0,self.output(out))
+        self.assertEqual(self.states("finished")[0]["runner_exit"],0)
+        self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),1)
+        self.assertLess(self.output(out).index("Finished: Runner"),self.output(out).index("Stopping: idle timeout"))
+
+    def test_idle_polling_reduces_scans_without_resetting_timeout(self):
+        proc,out=self.start_server("--idle-timeout","4")
+        proc.wait(timeout=7)
+        self.assertEqual(proc.returncode,0,self.output(out))
+        queries=[row for row in self.calls() if row["tool"]=="gh" and any(a.startswith(f"/repos/{REPO}/issues/comments?") for a in row["args"])]
+        self.assertGreaterEqual(len(queries),2)
+        self.assertLessEqual(len(queries),18)
+        self.assertIn("Stopping: idle timeout reached (4s)",self.output(out))
+
+    def test_idle_final_scan_failure_prevents_exit_and_preserves_backoff(self):
+        proc,out=self.start_server("--idle-timeout","1",poll_interval=60)
+        self.data(lambda row:row.update(fail_comment_fetch=True))
+        self.wait_for(lambda:"Polling paused:" in self.output(out))
+        calls=len(self.calls());time.sleep(1.3)
+        self.assertIsNone(proc.poll());self.assertEqual(len(self.calls()),calls)
+        self.stop_server(proc,out)
+        self.assertNotIn("idle timeout reached",self.output(out))
+
+    def test_old_unknown_blocks_idle_timeout_but_normal_comments_do_not(self):
+        req=server_request_row()
+        prepared=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],state="prepared",action="start",body_sha256=req["body_sha256"])
+        self.data(lambda data:data["comments"].append(server_comment(prepared,100,state=True,created="2026-12-08T00:00:00Z")))
+        proc,out=self.start_server("--idle-timeout","1",poll_interval=60)
+        time.sleep(1.3);self.assertIsNone(proc.poll());self.stop_server(proc,out)
+        self.data(lambda data:data.update(comments=[]))
+        proc,out=self.start_server("--idle-timeout","1",poll_interval=60)
+        self.data(lambda data:data["comments"].append({**server_comment(req,101),"body":"通常コメント"}))
+        proc.wait(timeout=5);self.assertEqual(proc.returncode,0,self.output(out))
+        self.assertEqual(self.states(),[])
 
     def test_capacity_failure_preserves_sibling_run_and_records_each_actual_exit(self):
         for n,capacity_cli in enumerate(("codex","claude")):
