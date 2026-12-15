@@ -2799,7 +2799,7 @@ class ServerContracts(unittest.TestCase):
         index.state(dict(schema_version=1,request_id=SID,issue=f"{REPO}#18",state="prepared",action="notify",body_sha256="a"*64,target_request_id=OTHER))
         self.assertFalse(index.blocked(server_request_row(2,18,exclusive_with=[129])))
 
-    def test_index_cutoff_duplicate_edit_and_author(self):
+    def test_index_old_and_new_requests_duplicate_edit_and_author(self):
         index = ISSUE.ServerIndex(REPO, 7)
         old = server_comment(server_request_row(1), 1, created="2026-12-08T00:00:00Z")
         fresh = server_comment(server_request_row(2), 2)
@@ -2808,9 +2808,9 @@ class ServerContracts(unittest.TestCase):
         edited = server_comment(server_request_row(5), 5); edited["updated_at"] = "2026-12-09T00:00:11Z"
         duplicate = server_comment(server_request_row(2), 6)
         with redirect_stdout(io.StringIO()):
-            result = index.ingest([old, fresh, own, foreign, edited, duplicate], "2026-12-09T00:00:00Z")
-            self.assertEqual([r["request_id"] for r in result], [server_request_row(2)["request_id"]])
-            self.assertEqual(index.ingest([fresh], ""), [])
+            result = index.ingest([old, fresh, own, foreign, edited, duplicate])
+            self.assertEqual([r["request_id"] for r in result], [server_request_row(n)["request_id"] for n in (1,2)])
+            self.assertEqual(index.ingest([fresh]), [])
 
     def test_unknown_blocks_new_id_until_explicit_resolution(self):
         index = ISSUE.ServerIndex(REPO, 7)
@@ -2968,9 +2968,9 @@ class ServerContracts(unittest.TestCase):
         index=ISSUE.ServerIndex(REPO,7);req=server_request_row()
         record=dict(schema_version=1,request_id=req["request_id"],issue=req["issue"],state="prepared",action="start",body_sha256=req["body_sha256"])
         row=server_comment(record,state=True);row["updated_at"]="2026-12-09T00:00:11Z"
-        with self.assertRaises(ISSUE.Refused):index.ingest([row],"")
+        with self.assertRaises(ISSUE.Refused):index.ingest([row])
         row=server_comment({**record,"state":"unsupported"},identifier=2,state=True)
-        with self.assertRaises(ISSUE.Refused):index.ingest([row],"")
+        with self.assertRaises(ISSUE.Refused):index.ingest([row])
 
     def test_child_command_metadata_does_not_change_manual_report(self):
         target=ISSUE.Workspace(REPO,"/tmp",False)
@@ -3495,7 +3495,7 @@ def management_request(identifier, target, *, action="update", **fields):
 class PendingControls(unittest.TestCase):
     def server(self, requests):
         index=ISSUE.ServerIndex(REPO,7)
-        waiting=index.ingest([server_comment(r,n) for n,r in enumerate(requests,1)],"2026-12-09T00:00:00Z")
+        waiting=index.ingest([server_comment(r,n) for n,r in enumerate(requests,1)])
         api=mock.Mock(retry_at=0)
         api.record.return_value=None
         server=ISSUE.IssueServer(SimpleNamespace(poll_interval=30,exclude_issue=[]),ISSUE.Workspace(REPO,"/tmp",False),api,index)
@@ -3600,28 +3600,28 @@ class PendingControls(unittest.TestCase):
         server=self.server([first,update]);server.api.record.side_effect=ISSUE.Refused("readback mismatch")
         self.control(server);row=server.pending_control["row"];comment=server_comment(row,50,state=True)
         with redirect_stdout(io.StringIO()):server.reconcile_control([comment])
-        self.assertEqual(server.index.ingest([comment],""),[])
+        self.assertEqual(server.index.ingest([comment]),[])
         self.assertEqual(server.waiting[0]["request_id"],update["request_id"])
         with self.assertRaises(ValueError):server.index.state({**row,"body_sha256":"b"*64})
         with redirect_stdout(io.StringIO()):server.reconcile_control([comment])
         self.assertEqual(server.console.event.call_count,2)
 
-    def test_bootstrap_consumes_replaced_cancelled_ids_without_restoring_queue(self):
+    def test_bootstrap_consumes_replaced_cancelled_ids_without_replaying_them(self):
         first=server_request_row();update=management_request(2,first);cancel=management_request(3,{**first,"request_id":update["request_id"]},action="cancel")
         rows=[server_comment(first,1),server_comment(update,2),server_comment({**update,"state":"updated"},3,state=True),
               server_comment(cancel,4),server_comment({**cancel,"state":"cancelled"},5,state=True)]
         index=ISSUE.ServerIndex(REPO,7)
-        self.assertEqual(index.ingest(rows,"2026-12-10T00:00:00Z"),[])
+        self.assertEqual(index.bootstrap(rows),[])
         self.assertTrue({first["request_id"],update["request_id"],cancel["request_id"]}<=index.ended)
-        with redirect_stdout(io.StringIO()):self.assertEqual(index.ingest([server_comment(first,10)],""),[])
+        with redirect_stdout(io.StringIO()):self.assertEqual(index.ingest([server_comment(first,10)]),[])
         self.assertIsNone(index.blocked(server_request_row(4)))
 
     def test_index_scan_failure_does_not_consume_preceding_request(self):
         first=server_request_row();index=ISSUE.ServerIndex(REPO,7)
         invalid=server_comment(dict(schema_version=1,request_id=SID,issue=f"{REPO}#1",state="unknown"),2,state=True)
-        with self.assertRaises(ISSUE.Refused):index.ingest([server_comment(first,1),invalid],"")
+        with self.assertRaises(ISSUE.Refused):index.ingest([server_comment(first,1),invalid])
         self.assertEqual(index.seen,set());self.assertEqual(index.requests,set())
-        self.assertEqual(index.ingest([server_comment(first,1)],""),[first])
+        self.assertEqual(index.ingest([server_comment(first,1)]),[first])
 
     def test_stop_during_confirmed_control_never_restores_waiting(self):
         first=server_request_row();update=management_request(2,first);server=self.server([first,update])
@@ -3652,6 +3652,77 @@ class PendingControls(unittest.TestCase):
         self.assertFalse(worker["event_invalid"])
         server.display_events(worker,b'{"event":"notify_private","at":1,"time":"12:01"}\n')
         self.assertTrue(worker["event_invalid"]);self.assertEqual(server.console.event.call_count,6)
+
+
+class ServerBacklog(unittest.TestCase):
+    def test_bootstrap_restores_unprepared_start_and_resume_before_boundary(self):
+        index=ISSUE.ServerIndex(REPO,7)
+        requests=[server_request_row(1,185),server_request_row(2,62,action="resume",session_id=SID)]
+        rows=[server_comment(r,i,created="2026-12-08T00:00:00Z") for i,r in enumerate(requests,1)]
+        self.assertEqual(index.bootstrap(rows),requests)
+        self.assertEqual(index.ingest(rows),[])
+
+    def test_bootstrap_restores_effective_update_at_original_fifo_position(self):
+        first=server_request_row(1);second=server_request_row(2,2)
+        update=management_request(3,first,model="fixture-model",exclusive_with=[])
+        effective=ISSUE.replacement_request(first,update)
+        follow=management_request(4,effective,effort="low")
+        rows=[server_comment(first,1),server_comment(second,2),server_comment(update,3),
+              server_comment({**update,"state":"updated"},4,state=True),server_comment(follow,5)]
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.bootstrap(rows),[effective,second,follow])
+        rows.append(server_comment({**follow,"state":"updated"},6,state=True))
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.bootstrap(rows),[ISSUE.replacement_request(effective,follow),second])
+
+    def test_bootstrap_keeps_unknown_and_terminal_requests_out_of_queue(self):
+        requests=[server_request_row(n,n) for n in range(1,4)]
+        rows=[server_comment(r,n) for n,r in enumerate(requests,1)]
+        for n,r in enumerate(requests[:2],4):
+            rows.append(server_comment(dict(schema_version=1,request_id=r["request_id"],issue=r["issue"],state="prepared",
+                action="start",body_sha256=r["body_sha256"]),n,state=True))
+        rows.append(server_comment(dict(schema_version=1,request_id=requests[0]["request_id"],issue=requests[0]["issue"],
+            state="finished",runner_exit=0),6,state=True))
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.bootstrap(rows),[requests[2]])
+        self.assertTrue(index.blocked(server_request_row(5,2)))
+
+    def test_bootstrap_replays_pending_controls_before_launch_and_rejects_unverified_state(self):
+        first=server_request_row();cancel=management_request(2,first,action="cancel")
+        rows=[server_comment(first,1),server_comment(cancel,2)]
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.bootstrap(rows),[first,cancel])
+        rows.append(server_comment({**cancel,"state":"cancelled"},3,state=True))
+        self.assertEqual(ISSUE.ServerIndex(REPO,7).bootstrap(rows),[])
+        rows.append(server_comment({**cancel,"state":"cancelled"},4,state=True))
+        index=ISSUE.ServerIndex(REPO,7)
+        with self.assertRaises(ISSUE.Refused):index.bootstrap(rows)
+        self.assertEqual(index.requests,set())
+
+    def test_bootstrap_never_resends_received_notification_or_adopts_its_old_run(self):
+        target=server_request_row()
+        notice=server_request_row(2,action="notify",target_request_id=target["request_id"])
+        del notice["cli"];del notice["mode"]
+        prepared={**target,"state":"prepared"}
+        for key in ("cli","mode"):prepared.pop(key)
+        notify_prepared={**notice,"state":"prepared"}
+        finished=dict(schema_version=1,request_id=notice["request_id"],issue=notice["issue"],state="finished",notification="received")
+        rows=[server_comment(target,1),server_comment(prepared,2,state=True),server_comment(notice,3),
+              server_comment(notify_prepared,4,state=True),server_comment(finished,5,state=True)]
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.bootstrap(rows),[])
+        self.assertTrue(index.blocked(server_request_row(3)))
+
+    def test_bootstrap_failure_is_atomic_and_edited_or_foreign_requests_are_not_restored(self):
+        request=server_request_row()
+        rows=[server_comment(request,1),server_comment(server_request_row(2),2,author=8),
+              {**server_comment(server_request_row(3),3),"updated_at":"2026-12-09T00:00:11Z"}]
+        index=ISSUE.ServerIndex(REPO,7)
+        with redirect_stdout(io.StringIO()):self.assertEqual(index.bootstrap(rows),[request])
+        index=ISSUE.ServerIndex(REPO,7)
+        rows.append(server_comment(dict(schema_version=1,request_id=SID,issue=f"{REPO}#1",state="invalid"),4,state=True))
+        with redirect_stdout(io.StringIO()),self.assertRaises(ISSUE.Refused):index.bootstrap(rows)
+        self.assertEqual(index.seen,set())
 
 
 class ServerIdle(unittest.TestCase):
@@ -4028,7 +4099,7 @@ class NotificationReceipts(unittest.TestCase):
         first=server_request_row();update=management_request(2,first);server=self.server([first,update])
         server.api.record.side_effect=ISSUE.Refused("lost")
         self.control(server);row=server.pending_control["row"];comment=server_comment(row,100,state=True)
-        server.index.ingest([comment],"")
+        server.index.ingest([comment])
         self.assertIn(first["request_id"],server.index.ended)
         server.options.max_running=1
         with redirect_stdout(io.StringIO()),mock.patch.object(ISSUE.subprocess,"Popen") as launch:server.dispatch()
@@ -4210,7 +4281,7 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         queries=[parse_qs(urlsplit(a).query) for r in self.calls() if r["tool"]=="gh" for a in r["args"]
                  if a.startswith(f"/repos/{REPO}/issues/comments?")]
         self.assertGreaterEqual(len(queries),8)
-        self.assertTrue(all(q["since"]==["2026-12-09T00:00:00Z"] for q in queries[1:]))
+        self.assertTrue(all(q["since"]==["2026-12-08T23:59:59Z"] for q in queries[1:]))
 
     def test_delayed_update_cancel_and_notify_keep_order_and_single_receipt(self):
         path=self.bin/"codex"
@@ -4308,7 +4379,7 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         self.assertEqual(self.states("receipt"),[])
 
 
-    def test_lost_management_record_survives_restart_without_replaying_queue(self):
+    def test_lost_management_record_restores_only_confirmed_unstarted_replacement(self):
         first=server_request_row();update=management_request(2,first)
         self.data(lambda data:data.update(lost_control=True))
         proc,out=self.start_server()
@@ -4318,8 +4389,8 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         self.data(lambda data:data.update(lost_control=False))
         proc,out=self.start_server();self.submit(first,identifier=2000)
         fresh=server_request_row(3);self.submit(fresh,identifier=2001)
-        self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
-        self.assertEqual([r["request_id"] for r in self.states("prepared")],[fresh["request_id"]])
+        self.wait_for(lambda:len(self.states("finished"))==2);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[update["request_id"],fresh["request_id"]])
         self.assertEqual(len(self.states("updated")),1)
 
     def test_native_missing_or_rejected_ack_never_becomes_success_from_report(self):
@@ -4342,16 +4413,16 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
                 self.assertEqual(row["notification"],expected)
                 self.assertNotIn("Notify ACK",self.output(out))
 
-    def test_server_bootstrap_follows_numeric_pages_without_starting_old_requests(self):
+    def test_server_bootstrap_follows_numeric_pages_and_starts_unprepared_requests_once(self):
         old=[server_comment(server_request_row(n,n),n,created="2026-12-08T00:00:00Z") for n in (1,2)]
         self.data(lambda data:data.update(comments=old,paged_comments=True))
-        proc,out=self.start_server()
+        proc,out=self.start_server("--max-running","2")
         self.assertIsNone(proc.poll(),self.output(out))
-        self.assertEqual(self.states(),[])
+        self.wait_for(lambda:len(self.states("finished"))==2)
         self.submit(server_request_row(3,3))
-        self.wait_for(lambda:len(self.states("finished"))==1)
+        self.wait_for(lambda:len(self.states("finished"))==3)
         self.stop_server(proc,out)
-        self.assertEqual({r["issue"] for r in self.states()},{f"{REPO}#3"})
+        self.assertEqual({r["issue"] for r in self.states()},{f"{REPO}#{n}" for n in (1,2,3)})
         self.assertEqual(sum(f"/repos/{REPO}" in r["args"] for r in self.calls() if r["tool"]=="gh"),1)
 
     def test_authenticated_user_is_selected_without_requester(self):
@@ -4581,14 +4652,29 @@ if _native_ordinal>1:
         self.wait_for(lambda:bool(self.states("prepared")));time.sleep(.3);self.stop_server(proc,out)
         self.assertEqual(len(self.states("prepared")),1);self.assertFalse((self.base/"active").exists())
 
-    def test_duplicate_request_id_and_old_requests_are_not_launched(self):
+    def test_bootstrap_pending_request_and_new_requests_ignore_duplicate_comments(self):
         self.submit(server_request_row(1),created="2026-12-08T00:00:00Z")
         proc,out=self.start_server()
         self.submit(server_request_row(1),identifier=20)
         self.submit(server_request_row(2),identifier=21)
         self.submit(server_request_row(2),identifier=22)
+        self.wait_for(lambda:len(self.states("finished"))==2);self.stop_server(proc,out)
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[server_request_row(n)["request_id"] for n in (1,2)])
+
+    def test_bootstrap_pending_update_cancel_and_finished_history_never_reexecute(self):
+        first=server_request_row(1,185,body_sha256="a"*64)
+        second=server_request_row(2,62,action="resume",session_id=SID)
+        update=management_request(3,first,body_sha256=hashlib.sha256("合成指示".encode()).hexdigest())
+        cancel=management_request(4,second,action="cancel")
+        for n,row in enumerate((first,second,update,cancel),1):
+            self.submit(row,n,created="2026-12-08T00:00:00Z")
+        proc,out=self.start_server("--max-running","2")
         self.wait_for(lambda:len(self.states("finished"))==1);self.stop_server(proc,out)
-        self.assertEqual([r["request_id"] for r in self.states("prepared")],[server_request_row(2)["request_id"]])
+        self.assertEqual([r["request_id"] for r in self.states("prepared")],[update["request_id"]])
+        self.assertEqual(len(self.states("updated")),1);self.assertEqual(len(self.states("cancelled")),1)
+        proc,out=self.start_server();time.sleep(.4);self.stop_server(proc,out)
+        self.assertEqual(len(self.states("finished")),1)
+        self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),1)
 
     def test_closed_pr_excluded_foreign_and_normal_comments(self):
         self.data(lambda d:d.update(states={"1":"closed"},prs=[2]))
@@ -4645,6 +4731,7 @@ if _native_ordinal>1:
     def test_public_server_entrypoint_obeys_minimum_interval_and_stops(self):
         for identifier,interval in enumerate((None,30),1):
             with self.subTest(interval=interval):
+                self.data(lambda row:row.update(comments=[]))
                 output=tempfile.TemporaryFile();self.addCleanup(output.close)
                 args=[sys.executable,"-B",str(SCRIPT),"--server","--repo",REPO]
                 if interval is not None:args.extend(("--poll-interval",str(interval)))

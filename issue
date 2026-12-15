@@ -42,7 +42,7 @@
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
     サーバは既定60秒・最小30秒の間隔で新しい構造化要求を取得する。Ctrl+Cで受付を止め、子の終端を待つ。
-    取得下限は起動時の受付境界に固定し、取得済みコメントIDと要求IDで重複を防ぐ。
+    起動時は全履歴から未着手要求を復元し、以後は固定した取得下限と既知IDで新着と重複を照合する。
     終了STATEの初回未送信はGitHubの待機後に送信し、送信結果不明は同IDの読取照合だけで確認する。
     サーバ運用中は新規の手動実行を行わない。UNKNOWNは実終端確認後のresolved記録で解除する。
     start／resumeのexclusive_withで同じrepo内のIssue間を排他する。作業の成功を待つ条件ではない。
@@ -82,7 +82,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1045,8 +1045,8 @@ def parse_args(argv):
                            "If posting is uncertain, check the Issue before resending.\n"
                            "Server: Linux, one OS user/repository, foreground; interval minimum 30 seconds, default 60 seconds.\n"
                            "Requests and state records must be posted by the authenticated gh user.\n"
-                           "Submit single-line ISSUE_RUNNER_REQUEST: {...} comments after server acceptance starts.\n"
-                           "Each poll rescans comments updated after the fixed acceptance boundary; known comment and request IDs prevent repeated execution.\n"
+                           "Submit single-line ISSUE_RUNNER_REQUEST: {...} comments; startup restores unprepared, nonterminal requests from complete history.\n"
+                           "Each poll rescans from the fixed initial retrieval boundary; known comment and request IDs prevent repeated execution.\n"
                            "Actions: start, resume (explicit UUID), notify, update, cancel; each request uses a new UUID.\n"
                            "notify/update/cancel require target_request_id on the same Issue; cancel has no body_sha256.\n"
                            "update replaces pending body_sha256, exclusive_with (required array), model and effort; omissions reset CLI defaults.\n"
@@ -2565,7 +2565,6 @@ class ServerAPI:
         self.target = target
         self.retry_at = 0
         self.failures = 0
-        self.last_comment_date = 0
         self.repository_id = None
         self.pump = None
         self.cancelled = None
@@ -2668,9 +2667,8 @@ class ServerAPI:
                 if date.tzinfo is None:
                     raise ValueError()
                 stamp = date.timestamp() if stamp is None else min(stamp, date.timestamp())
-                self.last_comment_date = max(self.last_comment_date, date.timestamp())
             except (KeyError, ValueError, TypeError, OverflowError):
-                raise Refused("GitHub response Date is required for the acceptance boundary") from None
+                raise Refused("GitHub response Date is required for the monitoring boundary") from None
             next_page = re.search(r'<([^>]+)>;\s*rel="next"', headers.get("link", ""))
             path = None
             if next_page:
@@ -2844,15 +2842,37 @@ class ServerIndex:
         self.management[rid] = row
         self.requests.add(rid)
 
-    def ingest(self, rows, cutoff):
+    def ingest(self, rows):
         """全取得分を一括確定し、不正な後続記録による先行要求の消失を防ぐ。"""
         staged = copy.deepcopy(self)
-        pending = staged._ingest(rows, cutoff)
+        pending = staged._ingest(rows)
         self.__dict__.update(staged.__dict__)
         return pending
 
-    def _ingest(self, rows, cutoff):
-        """既存要求を索引化し、受付開始後の未編集の新着要求だけを返す。"""
+    def bootstrap(self, rows):
+        """全履歴の確定状態を照合してから、未着手要求だけを元のFIFO位置へ戻す。"""
+        staged = copy.deepcopy(self)
+        requests = staged._ingest(rows)
+        pending = []
+        for request in requests:
+            rid = request["request_id"]
+            state = staged.management.get(rid)
+            if request["action"] in ("update", "cancel") and state is not None:
+                if not matching_state(rows, state, self.repo, self.author_id):
+                    raise Refused("Unverified management state during startup; request=" + rid)
+                if state["state"] in ("updated", "cancelled"):
+                    pending = [(replacement_request(value, request) if state["state"] == "updated" else None)
+                               if value["request_id"] == request["target_request_id"] else value for value in pending]
+                    pending = [value for value in pending if value is not None]
+            else:
+                pending.append(request)
+        pending = [request for request in pending
+                   if request["request_id"] not in staged.prepared and request["request_id"] not in staged.ended]
+        self.__dict__.update(staged.__dict__)
+        return pending
+
+    def _ingest(self, rows):
+        """既知IDを重複排除し、未編集の正規要求と状態記録を索引化する。"""
         pending = []
         for row in sorted(rows, key=lambda r: (r["created_at"], r["id"])):
             identifier = row["id"]
@@ -2879,8 +2899,7 @@ class ServerIndex:
                     if row["updated_at"] != row["created_at"]:
                         raise ValueError()
                     self.request_rows[rid] = request
-                    if row["created_at"] > cutoff:
-                        pending.append(request)
+                    pending.append(request)
                 except (ValueError, TypeError, RecursionError):
                     runner_line(f"Request rejected: invalid, edited or duplicate request (comment {identifier})", "❌", issue=f"{self.repo}#{number}")
             self.seen.add(identifier)
@@ -3425,24 +3444,25 @@ def run_server(options):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, server.stop)
         try:
-            rows, _ = api.comments()
+            rows, initial_stamp = api.comments()
         except Refused:
             if server.stopping:
                 server.show_stop()
                 runner_line("Finished: server | ✅ Stopped before request acceptance", "🏁", issue="runner")
                 return 0
             raise
-        cutoff = datetime.fromtimestamp(api.last_comment_date, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        index.ingest(rows, cutoff)
+        since = datetime.fromtimestamp(initial_stamp - 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pending = index.bootstrap(rows)
+        if not server.stopping:
+            server.waiting.extend(pending)
         console = ServerConsole(sys.stdout)
         server.console = console
         sys.stdout = console
-        runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; submit new requests after {cutoff}", "🚀", issue="runner")
+        runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; restored {len(server.waiting)} pending requests; monitoring updates since {since}", "🚀", issue="runner")
         server.idle_since = None
         server.refresh_status()
         next_poll = time.monotonic() + options.poll_interval
-        # 受付境界を固定し、遅れて取得可能になったコメントも次回以降に照合する。
-        since = cutoff
+        # 初回取得の最早Dateから秒精度の境界を一秒重ね、取得中の新着も照合する。
         while (not server.stopping or server.running
                or server.stop_requests < 2 and any(not entry["attempted"] for entry in server.pending_ends.values())):
             if (not server.stopping and time.monotonic() >= api.retry_at
@@ -3452,7 +3472,7 @@ def run_server(options):
                     rows, _ = api.comments(since)
                     if not server.stopping:
                         server.validate_end_records(rows)
-                        server.waiting.extend(index.ingest(rows, cutoff))
+                        server.waiting.extend(index.ingest(rows))
                         delay = server.poll_delay()
                         if server.idle_expired():
                             server.stop(reason=f"Stopping: idle timeout reached ({options.idle_timeout}s)")

@@ -101,7 +101,7 @@ mkdir -p -- "$HOME/.local/bin" &&
 
 同じ版番号の正本を再配置するときは、`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"` の両行が一致すれば、配置した内容も確認できます。
 
-サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。要求と状態記録はschema_version 1で読み込みます。既存の`finished/notification:received`はRunner受付として保持し、ackへ変換しません。受付開始前の待機要求は自動再開せず、新UUIDで登録します。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
+サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。要求と状態記録はschema_version 1で読み込みます。既存の`finished/notification:received`はRunner受付として保持し、ackへ変換しません。未着手の待機要求は全履歴の照合後に同じUUIDで復元します。開始準備済みの実行は再起動しません。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
 
 ## 5. 基本的な使い方
 
@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.5のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.6のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -200,9 +200,9 @@ issue --server --repo owner/repo --max-running 2 --poll-interval 60
 
 作業場所の既定は現在ディレクトリです。必要なら`--work-root /absolute/worktree`を指定します。Git管理下ではoriginとrepoを照合し、Git管理外では指定repoを使います。OS利用者・repoごとの抽象UNIXソケットで二重サーバを拒否します。同じrepoを別作業コピーのサーバから同時管理することもできません。`--exclude-issue NUMBER`は繰り返し指定できます。除外番号には管理用Issue等を指定します。要求と状態記録の投稿者には、既存の`gh`認証ユーザーを自動で使用します。利用者とChatGPTのGitHub連携が同じユーザーとして投稿する単独利用が対象で、投稿者を指定する引数や許可リストの設定はありません。
 
-監視間隔は既定60秒、最小30秒です。`--poll-interval 30`で30秒間隔を指定できます。起動時に必要な全ページの要求IDと開始・終了記録を照合します。`Started: server`の受付境界時刻より後に、新しい要求コメントを投稿してください。同秒の要求、起動前の未実行要求、編集された要求は実行しません。古い待機要求を使う場合も、内容を確認して新しい要求IDで再要求します。
+監視間隔は既定60秒、最小30秒です。`--poll-interval 30`で30秒間隔を指定できます。起動時に全ページの要求・状態記録を照合し、開始準備も終端も記録されていない正規の未着手要求を、投稿時刻とコメントIDの順で復元します。起動前の要求も同じUUIDのまま対象になります。開始準備済み、終了・取消済み、置換元の要求は再実行しません。未編集、正規投稿者、対象repo／Issue、OPEN状態、除外指定、本文SHA、実行枠、相互排他の条件は維持します。起動表示の`restored N pending requests`で復元件数を確認できます。
 
-監視の取得下限は起動時の受付境界に固定します。毎回、その境界より後に最終更新されたコメントを全ページ取得し、取得済みコメントIDと要求IDで重複を除外します。応答時刻や新しいコメントの時刻へ取得下限を進めないため、受付開始後に投稿された要求が遅れてAPIに現れても、以降の監視で取得対象に残ります。取得ページ途中の失敗では索引を確定しません。起動後のコメントが増えるとページ数とAPI呼出し量も増えます。監視間隔とrate limit時の待機はそのまま適用します。取得対象の`since`は、[GitHubのコメントAPI](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)の最終更新時刻による絞込みです。
+起動時の全履歴取得後は、初回取得の最早HTTP Dateから1秒重ねた時刻を、新着取得の下限に固定します。ページ取得中や同秒の新着も照合し、取得済みコメントIDと要求IDで重複を除外します。この時刻は実行を許可する投稿時刻の境界ではありません。応答時刻や新しいコメントの時刻へ取得下限を進めないため、起動後に投稿された要求が遅れてAPIに現れても、以降の監視で取得対象に残ります。取得ページ途中の失敗では索引を確定しません。起動後のコメントが増えるとページ数とAPI呼出し量も増えます。監視間隔とrate limit時の待機はそのまま適用します。取得対象の`since`は、[GitHubのコメントAPI](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)の最終更新時刻による絞込みです。
 
 省通信・自動終了を使う場合は、オプションを一つ追加します。
 
@@ -216,7 +216,9 @@ issue --server --repo owner/repo --max-running 2 --idle-timeout 1800
 
 指定時間が経過したら、次の定期監視時刻を待たずに既存の取得経路で全ページを確認します。新しい要求があれば継続し、取得・検証に失敗した場合は終了せず既存の待機処理を使います。確認に成功し、処理残件がなければ`Stopping: idle timeout reached (1800s)`のように一度だけ表示し、正常終了0で端末と二重起動防止ソケットを解放します。通信待ち等があるため、指定秒数ぴったりの終了は保証しません。Agentの中断、モデル呼出し、停止記録のGitHub投稿、ローカルへの永続保存は追加しません。
 
-停止後はGitHubを監視せず、自動で起動しません。取得反映遅延や終了直後の新規投稿まで不存在を保証する機能ではありません。再開する場合はサーバを起動し、新しい受付境界より後に新しい要求IDで登録します。停止中に投稿した要求を自動実行する運用には対応しません。
+停止後はGitHubを監視せず、自動で起動しません。次にサーバを起動すると、停止中に投稿された要求も全履歴の未着手要求として照合します。取得反映遅延によって起動時の履歴にも現れなかった古い要求は、次回起動時の再照合が必要な場合があります。
+
+全履歴の未着手要求が対象となるため、起動直前の要求だけに限定されません。開始前に拒否され、準備・終端の記録がない要求も復元対象です。不要な要求は、サーバを正常停止し、全子Runnerの終端を確認した状態で、新しいcancel要求コメントを登録してください。次回起動時に管理要求を起動処理より先に適用し、cancelled STATEの完全読戻し後に対象を待機列から除きます。稼働サーバの待機列にない要求へのcancelは拒否されるため、その拒否を取消成立とみなさないでください。本文が更新されてSHAが一致しない要求はCLIを起動せず停止します。起動前のnotifyも、対象が当回サーバ管理下で実行中の場合だけ配送し、旧実行への再接続や自動resumeは行いません。記録は追記専用を前提とし、削除・改変された履歴や取得反映遅延を含む厳密な一回性は保証しません。
 
 #### 5.3.1 実行要求
 
@@ -267,7 +269,7 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-
 
 #### 5.3.2 待機要求の変更・取消
 
-現在のサーバが受け付けた、未起動の待機`start`／`resume`だけを操作できます。全枠使用中やFIFO先頭の排他待ち中も処理します。同じ監視周期で取得した管理要求は投稿順に処理し、その後で実行を開始します。未取得の将来コメントまでは待ちません。開始準備を確定した要求、実行中・終了済み・置換済み・取消済み・UNKNOWNの要求、サーバ起動前の要求は対象外です。
+現在のサーバの待機列にある、未起動の`start`／`resume`だけを操作できます。起動時に復元された要求も対象です。全枠使用中やFIFO先頭の排他待ち中も処理します。同じ監視周期で取得した管理要求は投稿順に処理し、その後で実行を開始します。未取得の将来コメントまでは待ちません。開始準備を確定した要求、実行中・終了済み・置換済み・取消済み・UNKNOWNの要求は対象外です。
 
 更新では、新しいUUIDを`request_id`にし、現在有効な要求IDを`target_request_id`へ指定します。コメントは対象と同じIssueへ新しく追記します。
 
@@ -296,7 +298,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"dddddddd-dddd-4ddd-8ddd-dd
 
 対象外の操作は`state:"rejected"`に管理要求・対象ID・固定理由を記録します。`target_not_pending`は現在の未起動待機要求ではない、`target_issue_mismatch`はIssue不一致、`target_not_eligible`はClosed・PR・除外等です。不正JSON・未知項目・編集・投稿者不一致等は要求として受理せず、検査可能なコメントIDを通常ログへ表示します。拒否はサーバ全体を停止しません。
 
-サーバ停止・再起動で待機列を復元しません。置換・取消済みIDの終端は履歴から保持し、開始準備が残るUNKNOWNの排他も維持します。結果不明時はSTATEと実プロセスを照合し、解消できない場合はサーバと子を正常終端させてから、新しい受付境界で内容を確認した新UUIDを使います。既存要求やSTATEの編集・削除による復旧はしません。
+サーバ再起動時は、確定済みupdate/cancelを投稿順に適用し、置換後の有効IDを元のFIFO位置へ戻します。置換・取消済みIDや管理操作を再実行せず、成立STATEは投稿者・投稿先・未編集・原文全体・一意性を照合します。未確定の管理要求は通常の処理経路で、復元した対象の起動前に処理します。開始準備が残るUNKNOWNの排他は維持し、実行済みか不明な要求を再実行しません。結果不明時はSTATEと実プロセスを照合してください。既存要求やSTATEの編集・削除による復旧はしません。
 
 #### 5.3.3 通知の受付とCLI受領
 
@@ -373,7 +375,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 
 診断には`request`、実際の`runner_exit`、失敗段階`phase=post`（投稿）・`readback`（読戻し）・`reconcile`（既存記録照合）を表示します。未送信は`state record pending (not sent)`、送信後の未確定は`state record UNKNOWN`として区別します。Agentの報告投稿・作業結果とは別の管理記録であり、終了STATEの失敗だけから報告未投稿や作業失敗を推測しません。未確定記録が残る間はIdleを表示しません。
 
-開始準備があり終了確認のないstart／resumeはUNKNOWNです。同じ要求IDは再実行せず、そのIssueや排他で関係するIssueの新しいIDの要求も起動しません。UNKNOWNにより拒否された要求は自動再試行しません。拒否理由には未確定の元Issueと要求IDを表示します。通知の結果不明も再送しません。利用者が元のコンソール・標準CLI保存済み会話・OS上の実行残留・GitHub報告を照合し、子Runnerと関連CLIが実際に終端したことを確認した場合だけ、UNKNOWNとなった元実行のIssueへ、次の確認記録を新しいコメントで追記します。
+開始準備があり終了確認のないstart／resumeはUNKNOWNです。同じ要求IDは再実行せず、そのIssueや排他で関係するIssueの新しいIDの要求も起動しません。UNKNOWNにより拒否された要求は、そのサーバ内で自動再試行しません。次回起動時もUNKNOWNが残れば起動できません。拒否理由には未確定の元Issueと要求IDを表示します。通知の結果不明も再送しません。利用者が元のコンソール・標準CLI保存済み会話・OS上の実行残留・GitHub報告を照合し、子Runnerと関連CLIが実際に終端したことを確認した場合だけ、UNKNOWNとなった元実行のIssueへ、次の確認記録を新しいコメントで追記します。
 
 ```text
 ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"resolved"}
@@ -437,7 +439,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.5の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.6の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -518,7 +520,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.5
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.6
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
