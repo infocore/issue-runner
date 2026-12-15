@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.9のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.10のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -439,7 +439,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.9の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.10の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -523,7 +523,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.9
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.10
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -634,8 +634,17 @@ Codex・Claude Codeから届いた利用量フィールドを、計算せずに�
 | `data` | 必須 | オブジェクト。下表のCLIイベントから利用量に関係するフィールドを複写した値 |
 | `model` | 任意・Codexのみ | CLIのthreadメタデータ、取得できなければ協調ツール応答の`model`値。通知された値をそのまま付記。未取得なら項目自体を省略 |
 | `parent_thread_id` | 任意・Codexのみ | 文字列のUUID。正規の協調ツール応答で照合した親thread ID。親子関係を確認できた子・孫のレコードにだけ付記 |
+| `requested_model` | 任意・両CLI | 要求モデル。親は明示された起動引数、Codexの子は対応する`collabAgentToolCall.model`。親の要求を子へ転記しない |
+| `requested_effort` | 任意・両CLI | 要求effort。親は明示された起動引数、Codexの子は対応する`collabAgentToolCall.reasoningEffort` |
+| `configured_model` | 任意・両CLI | 観測した初期設定モデル。Codexは照合済み`thread/start`・`thread/resume`応答の`model`、欠落時は応答の`thread.model`または`thread/started`の`thread.model`。子はその子の`thread/started`だけ。Claudeは照合済み`system/init.model` |
+| `configured_effort` | 任意・Codexのみ | 観測した初期設定effort。設定モデルと同じ取得元の`reasoningEffort`。Claudeの実効effortは推定しない |
+| `baseline_data` | 任意・Codex通知対応のみ | 親thread再開時の復元`thread/tokenUsage/updated.params`全体。採用条件は後述。`data`と同じネイティブ構造を保持 |
+| `claude_code_version` | 任意・Claude Codeのみ | 照合済み`system/init.claude_code_version`をそのまま保持。`result`由来ではない |
+| `input_format` | 任意・Claude Codeのみ | Runnerが実際に指定した`--input-format`の値。通知対応は`"stream-json"`、通知受付なしは`"text"`。`result`由来ではない |
 
-`model`はCLIの設定値・要求値であり、その使用量が特定の課金モデルだけで発生したことを保証しません。モデル切替時もRunnerが値を推測したり、数値を分配したりしません。Claude Codeのモデル名は`data.modelUsage`のネイティブなキーで確認します。
+`requested_model`・`requested_effort`と`configured_model`・`configured_effort`は別の観測で、値は文字列またはCLIが明示した`null`です。明示しなかった要求値、通知されなかった設定値は省略します。子の要求値を設定値に読み替えず、親の設定値も子へ補いません。初期設定値は個々のAPI要求で実際に使われた値を保証しません。Codexはthread応答を設定値の優先元とし、`thread/started`の同じ設定項目は初回観測を保持します。
+
+`model`は設定値・要求値を付記する項目として残します。その使用量が特定の課金モデルだけで発生したことを保証しません。モデル切替時もRunnerが値を推測したり、数値を分配したりしません。Claude Codeのモデル名は`data.modelUsage`のネイティブなキーで確認します。
 
 #### dataへ転記するフィールド
 
@@ -643,13 +652,27 @@ Codex・Claude Codeから届いた利用量フィールドを、計算せずに�
 | --- | --- | --- |
 | Codex・通知対応 | `thread/tokenUsage/updated` | 当該通知の`params`全体。`threadId`、`turnId`、`tokenUsage`を含み、追加のネイティブフィールドも保持 |
 | Codex・通知受付なし | `turn.completed`または`turn.failed` | 終了イベントに存在する`usage`、`thread_id`、`turn_id`だけ。存在しない項目は作らない |
-| Claude Code・両経路 | `result` | 対象実行の結果に存在する`session_id`、`usage`、`modelUsage`、`total_cost_usd`だけ。報告本文や生ログは含めない |
+| Claude Code・両経路 | `result` | 対象実行の結果に存在する`session_id`、`usage`、`modelUsage`、`total_cost_usd`、`subtype`、`duration_ms`、`duration_api_ms`、`num_turns`。報告本文や生ログは含めない |
+
+Claude Codeの`subtype`はネイティブな終了分類、`duration_ms`は実行時間、`duration_api_ms`はAPI処理時間（いずれもミリ秒）、`num_turns`はCLIが返すturn数です。Runnerの終了値や計測時間へ変換せず保持します。`claude_code_version`と`input_format`はレコード直下にあり、`data`内のネイティブresult値とは区別します。
 
 Codexの`tokenUsage`には、CLIが返した`total`、`last`、コンテキスト関連値等をそのまま残します。入力からキャッシュ読取を引かず、推論を出力へ加算せず、作成キャッシュ数の省略もゼロに補いません。同じthreadの複数通知は加算せず、最後に受信した通知へ置き換えます。
 
 当回の親thread・turnに一致する利用量を選択し、再開時に届く以前のturnの再送値を当回応答として採用しません。子・孫は当回の正規`collabAgentToolCall`から親子関係を確認できたthreadだけを選びます。子の利用量がspawn応答より先に届いた場合も、由来の確認後にだけ記録します。親と子が同じモデルでも、異なるthreadのレコードを合算しません。
 
-Claude Codeは対象入力に対応する最新`result`のフィールドをそのまま転記します。`modelUsage`にCLIが含めた親子合計を再計算せず、子メッセージのusageや複数resultを追加しません。`usage`と`modelUsage`も足し合わせません。CLIが`costUSD`や`total_cost_usd`を返した場合はその値を残しますが、Runnerは金額を計算・補正しません。
+#### Codex再開時の基準値
+
+`baseline_data`は今回が`thread/resume`であり、復元通知の`threadId`が再開対象と一致し、`turnId`が再開応答の既存turnに一意に対応した場合だけ保持します。再開応答の前後から今回の新規turn確定前までに受信した通知が対象です。複数の既存turnの候補や同じturnの異なる値がある場合は推測せず省略します。新規turnの通知を基準値へ代用せず、遅れて届いた過去turnの通知も基準値へ昇格させません。復元値を確認できなくても正常に実行します。起動順序は変えず、通知待ちや追加RPCは行いません。
+
+`data`は今回のturnで観測した最新値、`baseline_data`は確認できた復元値です。Runnerは引き算しません。子の再開前基準値は推定しません。異なるモデルで過去に発生した使用量を含み得るため、親の累計全体を今回指定したモデルだけに帰属させないでください。
+
+```json
+{"cli":"codex","records":[{"event":"thread/tokenUsage/updated","model":"configured-model","requested_model":"requested-model","requested_effort":"high","configured_model":"configured-model","configured_effort":"medium","baseline_data":{"threadId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","turnId":"previous-turn","tokenUsage":{"total":{"inputTokens":100,"outputTokens":20}}},"data":{"threadId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","turnId":"current-turn","tokenUsage":{"total":{"inputTokens":160,"outputTokens":30},"last":{"inputTokens":60}}}}]}
+```
+
+Claude Codeは対象入力に対応する最新`result`のフィールドをそのまま転記します。`usage`はそのturnの親Agentループだけで、子Agent分を含みません。`modelUsage`と`total_cost_usd`は子Agentを含む呼出しの累計で、`usage`とは集計範囲が異なります。`modelUsage`にCLIが含めた親子合計を再計算せず、子メッセージのusageや複数resultを追加しません。`usage`と`modelUsage`も足し合わせません。CLIが`costUSD`や`total_cost_usd`を返した場合はその値を残しますが、Runnerは金額を計算・補正しません。
+
+Claude Code v2.1.277以降は、正常終了したセッションの費用が再開時に復元されるため、再開後の`total_cost_usd`を今回だけの費用とは断定できません。CLI版と入力形式も合わせて外部で評価してください。子Agent個体別の費用・モデル・実効effortを取得できる保証はなく、Runnerは追加追跡や履歴解析で補いません。
 
 フィールドの存在と型はCLIの観測値です。`null`、空オブジェクト、追加フィールド、数値型はそのまま残し、未取得値を数値`0`や`null`に補完しません。最終結果がゼロを返した場合も、Runnerが以前の数値に戻す処理はありません。値の妥当性や費用はRunnerから自動認定しません。
 
@@ -658,7 +681,7 @@ Claude Codeは対象入力に対応する最新`result`のフィールドをそ�
 説明用のID・数値です。親の100と子の50を足した値は作成しません。
 
 ```json
-{"cli":"codex","records":[{"event":"thread/tokenUsage/updated","model":"example-model","data":{"threadId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","turnId":"parent-turn","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":60,"outputTokens":20,"reasoningOutputTokens":5},"last":{"inputTokens":30}}}},{"event":"thread/tokenUsage/updated","model":"example-model","parent_thread_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","data":{"threadId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","turnId":"child-turn","tokenUsage":{"total":{"inputTokens":50,"cachedInputTokens":10,"outputTokens":8},"last":{"inputTokens":50}}}}]}
+{"cli":"codex","records":[{"event":"thread/tokenUsage/updated","model":"example-model","requested_model":"example-model","requested_effort":"high","configured_model":"example-model","configured_effort":"medium","data":{"threadId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","turnId":"parent-turn","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":60,"outputTokens":20,"reasoningOutputTokens":5},"last":{"inputTokens":30}}}},{"event":"thread/tokenUsage/updated","model":"example-model","requested_model":"example-model","requested_effort":"low","configured_model":"example-model","configured_effort":"low","parent_thread_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","data":{"threadId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","turnId":"child-turn","tokenUsage":{"total":{"inputTokens":50,"cachedInputTokens":10,"outputTokens":8},"last":{"inputTokens":50}}}}]}
 ```
 
 通知受付なしのCodexでは次のようになります。使用量が入力総数なのか当該実行分なのかを独自に変換しません。
@@ -672,7 +695,7 @@ Claude Codeは対象入力に対応する最新`result`のフィールドをそ�
 `modelUsage`と`usage`は別の観測フィールドで、重複し得ます。下記から新しい合計は算出しません。
 
 ```json
-{"cli":"claude","records":[{"event":"result","data":{"session_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","usage":{"input_tokens":30,"output_tokens":10},"modelUsage":{"example-model":{"inputTokens":100,"cacheReadInputTokens":60,"cacheCreationInputTokens":10,"outputTokens":20,"costUSD":0.0123}},"total_cost_usd":0.0123}}]}
+{"cli":"claude","records":[{"event":"result","requested_model":"example-model","requested_effort":"high","configured_model":"example-model","claude_code_version":"2.1.346","input_format":"stream-json","data":{"session_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","subtype":"success","duration_ms":3000,"duration_api_ms":2500,"num_turns":2,"usage":{"input_tokens":30,"output_tokens":10},"modelUsage":{"example-model":{"inputTokens":100,"cacheReadInputTokens":60,"cacheCreationInputTokens":10,"outputTokens":20,"costUSD":0.0123}},"total_cost_usd":0.0123}}]}
 ```
 
 #### サーバの終了STATE
@@ -692,6 +715,24 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 #### 保証範囲
 
 累積値には以前の実行分が含まれる場合があります。`total`と`last`、同じthreadの複数回の値、Claudeの`usage`と`modelUsage`を独立した使用量として重ねて加算しないでください。取得できなかった子threadや、CLIが返さないモデル別・課金区分別の情報をRunnerは推測しません。通知受付なしのCodexでは、標準exec出力から子threadの利用量を取得できない場合があります。
+
+#### 外部での費用概算
+
+このJSONと項目定義から利用量の範囲を判別できますが、金額をトークン数だけで確定することはできません。ChatGPT等で概算する場合は、対象モデルの最新の[OpenAI公式単価](https://developers.openai.com/api/docs/pricing)または[Anthropic公式単価](https://platform.claude.com/docs/en/about-claude/pricing)を別途確認し、適用した単価・計算対象・仮定を示します。API単価による換算額を、CLIのサブスクリプションで実際に追加請求された金額とは扱いません。料金表をRunnerやこの文書へ固定しません。
+
+| 取得元・項目 | 外部評価時の扱い |
+| --- | --- |
+| Codex `tokenUsage.total` | threadの累計。再開前の実行分を含み得るため、そのまま今回1回のRunner実行費用としない |
+| Codex `tokenUsage.last` | CLIが保持する直近のモデル応答の使用量。複数のモデル応答を含むRunner実行全体やturn全体の合計とは扱わない |
+| Codex `inputTokens`・`cachedInputTokens` | 入力総数と、そのうちのキャッシュ読込数。キャッシュ読込を入力総数に追加しない。通常入力とキャッシュ読込の単価を分ける場合の差分計算は外部で行う |
+| Codex `cacheWriteInputTokens` | キャッシュ書込数。課金条件や保持時間を取得値だけで判断できない場合は仮定を明示する。項目の欠落をゼロにしない |
+| Claude `modelUsage`のトークン数 | `inputTokens`・`cacheReadInputTokens`・`cacheCreationInputTokens`・`outputTokens`を各課金区分として確認する。キャッシュ書込合計に、その内訳である5分・1時間の書込数を重ねて加算しない |
+| 推論・コンテキスト関連値 | 出力に含まれるCodexの`reasoningOutputTokens`やClaudeの`thinkingTokens`を出力へ再加算しない。`modelContextWindow`・`contextWindow`・`maxOutputTokens`は容量・上限であり、消費量として課金計算しない |
+| Claude `costUSD`・`total_cost_usd` | CLIが返した概算額。確定請求額ではない。モデル別金額と全体金額を重ねて加算しない。`costBasis`・`canonicalModel`・`provider`が存在する場合は算定根拠の確認に使う |
+
+今回のCodex実行分を外部で切り出すには、同じthreadの`baseline_data.tokenUsage.total`と`data.tokenUsage.total`が揃い、累計の範囲が比較可能であることを確認します。基準値がなければ今回分を推測せず、累計の参考換算と区別します。モデル切替、リセット、欠落等で比較できない場合も、今回分やモデル・effort別の正確な内訳は不明とします。
+
+長い入力の料金区分、処理速度・service tier、キャッシュ保持時間、API提供元、ツール課金等はトークン数だけで決まらない場合があります。取得していない条件を補って単一の確定額を示さず、明示した仮定による概算または算出不能とします。`requested_*`・`configured_*`だけから、個々のAPI要求の課金モデルや実効effortを断定しません。
 
 使用量のための追加推論、履歴ファイル解析、子Agentの再開、料金表、定期取得、独自の保存ファイル・DBは不要です。親子関係と最新観測は当回のメモリだけで保持します。使用量の公開前には既存の秘密・制御文字検査とJSON表現可能性の検査を行います。安全に出せないメタデータは本文を引用せず非表示にし、数値を削除・補正して通過させません。使用量だけの不成立を理由にAgent作業や報告投稿を失敗へ変えません。
 

@@ -84,7 +84,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.9"
+VERSION = "0.2.10"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -574,7 +574,9 @@ def valid_usage(value):
         keys = set()
         for row in value["records"]:
             if (not isinstance(row, dict) or not {"event", "data"} <= set(row)
-                    or set(row) - {"event", "data", "model", "parent_thread_id"}
+                    or set(row) - {"event", "data", "model", "parent_thread_id", "baseline_data",
+                                   "requested_model", "requested_effort", "configured_model", "configured_effort",
+                                   "claude_code_version", "input_format"}
                     or not isinstance(row["data"], dict)):
                 return False
             event, data = row["event"], row["data"]
@@ -586,14 +588,21 @@ def valid_usage(value):
                 if not isinstance(data["turnId"], str) or not data["turnId"]:
                     return False
                 key = data["threadId"]
+                if "baseline_data" in row:
+                    baseline = row["baseline_data"]
+                    if (not isinstance(baseline, dict) or not {"threadId", "turnId", "tokenUsage"} <= set(baseline)
+                            or baseline["threadId"] != key or not isinstance(baseline["turnId"], str)
+                            or not baseline["turnId"] or baseline["turnId"] == data["turnId"]):
+                        return False
             elif value["cli"] == "codex" and event in ("turn.completed", "turn.failed"):
                 if "usage" not in data or set(data) - {"usage", "thread_id", "turn_id"}:
                     return False
                 key = "native"
             elif value["cli"] == "claude" and event == "result":
                 if (not set(data) & {"usage", "modelUsage", "total_cost_usd"}
-                        or set(data) - {"session_id", "usage", "modelUsage", "total_cost_usd"}
-                        or set(row) != {"event", "data"}):
+                        or set(data) - {"session_id", "usage", "modelUsage", "total_cost_usd", "subtype",
+                                        "duration_ms", "duration_api_ms", "num_turns"}
+                        or set(row) & {"model", "parent_thread_id", "baseline_data", "configured_effort"}):
                     return False
                 key = "native"
             else:
@@ -601,6 +610,14 @@ def valid_usage(value):
             if key in keys:
                 return False
             keys.add(key)
+            if event != "thread/tokenUsage/updated" and "baseline_data" in row:
+                return False
+            if value["cli"] != "claude" and set(row) & {"claude_code_version", "input_format"}:
+                return False
+            for name in ("requested_model", "requested_effort", "configured_model", "configured_effort",
+                         "claude_code_version", "input_format"):
+                if name in row and row[name] is not None and not isinstance(row[name], str):
+                    return False
             if "parent_thread_id" in row and (not isinstance(row["parent_thread_id"], str)
                                                or not UUID.fullmatch(row["parent_thread_id"])):
                 return False
@@ -609,6 +626,22 @@ def valid_usage(value):
         return not (has_secret(text) or control_detail(text) or RAW_REPORT.search(text))
     except (Refused, ValueError, TypeError, KeyError, RecursionError, UnicodeError):
         return False
+
+
+def init_usage(item, options, args):
+    """実際の起動引数から要求値とClaudeの入力形式だけを保持する。"""
+    item["token_metadata"] = {"requested_" + name: getattr(options, name) for name in ("model", "effort")
+                              if getattr(options, name, None) is not None}
+    if options.cli == "claude":
+        item["token_metadata"]["input_format"] = args[args.index("--input-format") + 1]
+
+
+def claude_usage_init(item, event):
+    """照合済みの初期化イベントから設定モデルとCLI版を保持する。"""
+    metadata = item.setdefault("token_metadata", {})
+    for native, name in (("model", "configured_model"), ("claude_code_version", "claude_code_version")):
+        if native in event:
+            metadata.setdefault(name, event[native])
 
 
 def collect_token_usage(item, cli, event, *, metadata=None):
@@ -620,12 +653,15 @@ def collect_token_usage(item, cli, event, *, metadata=None):
         data = event.get("params")
     else:
         fields = (("usage", "thread_id", "turn_id") if cli == "codex" else
-                  ("session_id", "usage", "modelUsage", "total_cost_usd"))
+                  ("session_id", "usage", "modelUsage", "total_cost_usd", "subtype",
+                   "duration_ms", "duration_api_ms", "num_turns"))
         data = {key: event[key] for key in fields if key in event}
         if not set(data) & {"usage", "modelUsage", "total_cost_usd"}:
             item["token_usage"] = unavailable_usage(cli)
             return
     row = dict(event=kind, data=data)
+    if not metadata or "parent_thread_id" not in metadata:
+        row.update(item.get("token_metadata", {}))
     if metadata:
         row.update(metadata)
     usage = item.get("token_usage", unavailable_usage(cli))
@@ -646,25 +682,69 @@ def collect_token_usage(item, cli, event, *, metadata=None):
 class CodexUsage:
     """正規の親子関係で子の使用量通知を選び、thread間で合算しない。"""
 
-    def __init__(self):
+    def __init__(self, resume=None):
         self.observed = {}
         self.links = {}
         self.children = {}
+        self.resume = resume
+        self.restored = {}
+        self.prior_turns = set()
+        self.settings = {}
+        self.root = None
+
+    def bind(self, result):
+        """再開応答の識別情報と初期設定を保持し、新しいturnは開始しない。"""
+        thread = result["thread"]
+        self.root = thread["id"]
+        for native, name in (("model", "configured_model"), ("reasoningEffort", "configured_effort")):
+            if native in result:
+                self.settings[name] = result[native]
+            elif native in thread:
+                self.settings[name] = thread[native]
+        if "model" in result:
+            self.settings["model"] = result["model"]
+        if self.resume == self.root:
+            turns = thread.get("turns")
+            self.prior_turns = {row["id"] for row in (turns if isinstance(turns, list) else [])
+                                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]}
+
+    def metadata(self, turn):
+        """当回threadの設定と、既存turnに一意に対応した復元通知だけを返す。"""
+        result = dict(self.observed.get(self.root, {}).get("settings", {}))
+        result.update(self.settings)
+        candidates = [data for identifier, data in self.restored.items()
+                      if identifier in self.prior_turns and identifier != turn]
+        if len(candidates) == 1 and candidates[0] is not None:
+            result["baseline_data"] = candidates[0]
+        return result
 
     def observe(self, event, root, turn):
         method, params = event.get("method"), event.get("params", {})
-        if root is None or turn is None or not isinstance(params, dict):
+        if not isinstance(params, dict):
             return
         if method == "thread/started":
             thread = params.get("thread")
             if (not isinstance(thread, dict) or not isinstance(thread.get("id"), str)
-                    or not UUID.fullmatch(thread["id"]) or "model" not in thread):
+                    or not UUID.fullmatch(thread["id"])):
                 return
             if thread["id"] in self.observed or len(self.observed) < 256:
-                self.observed.setdefault(thread["id"], {})["model"] = thread["model"]
+                settings = self.observed.setdefault(thread["id"], {}).setdefault("settings", {})
+                for native, name in (("model", "configured_model"), ("reasoningEffort", "configured_effort")):
+                    if native in thread:
+                        settings.setdefault(name, thread[native])
+                if "model" in thread:
+                    settings.setdefault("model", thread["model"])
             return
         thread, current = params.get("threadId"), params.get("turnId")
         if not isinstance(thread, str) or not UUID.fullmatch(thread) or not isinstance(current, str) or not current:
+            return
+        if method == "thread/tokenUsage/updated" and thread == self.resume and turn is None:
+            if current in self.restored:
+                if self.restored[current] != params:
+                    self.restored[current] = None
+            elif len(self.restored) < 256:
+                self.restored[current] = params
+        if root is None or turn is None:
             return
         if method == "item/completed":
             row = params.get("item")
@@ -682,6 +762,9 @@ class CodexUsage:
                 link = dict(parent_thread_id=thread)
                 if "model" in row:
                     link["model"] = row["model"]
+                for native, name in (("model", "requested_model"), ("reasoningEffort", "requested_effort")):
+                    if native in row:
+                        link[name] = row[native]
                 self.links.setdefault(key, link)
             # spawn完了より先に届いた子の通知も、由来の確認後にだけ採用する。
             changed = True
@@ -701,8 +784,7 @@ class CodexUsage:
             if "event" not in observed:
                 continue
             metadata = dict(link)
-            if "model" in observed:
-                metadata["model"] = observed["model"]
+            metadata.update(observed.get("settings", {}))
             collect_token_usage(item, "codex", observed["event"], metadata=metadata)
 
 
@@ -1395,6 +1477,8 @@ def handle_event(item, event, options):
             item["early_session_id"] = reported
     if options.cli == "claude" and kind == "rate_limit_event":
         display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
+    if options.cli == "claude" and (kind, event.get("subtype")) == ("system", "init"):
+        claude_usage_init(item, event)
     terminal = kind in ("turn.completed", "turn.failed") if options.cli == "codex" else kind == "result"
     if terminal:
         item["terminal_count"] += 1
@@ -1527,6 +1611,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
     proc = None
     reader = None
     stderr = []
+    init_usage(item, options, args)
     def consume_stderr(stream):
         with stream:
             stderr.append(read_cli_stderr(stream))
@@ -1892,7 +1977,7 @@ def execute_updates(options, item, target, executable, source):
     reader = None
     selector = selectors.DefaultSelector()
     outgoing = bytearray()
-    metrics = CodexUsage()
+    metrics = CodexUsage(options.resume if options.cli == "codex" else None)
 
     def send(value):
         was_empty = not outgoing
@@ -1941,6 +2026,7 @@ def execute_updates(options, item, target, executable, source):
         if options.cli == "claude":
             args[args.index("text")] = "stream-json"
             args.append("--replay-user-messages")
+        init_usage(item, options, args)
         item["launch_started"] = True
         proc = subprocess.Popen(args, cwd=target.root, env=cli_env(), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -2101,7 +2187,7 @@ def execute_updates(options, item, target, executable, source):
                                 if options.resume and sid != options.resume:
                                     raise Refused("Resume session mismatch")
                                 item["session_id"] = sid
-                                item["token_model_metadata"] = {key: result[key] for key in ("model",) if key in result}
+                                metrics.bind(result)
                                 params = dict(threadId=sid, input=[dict(type="text", text=prompt)])
                                 if options.effort is not None:
                                     params["effort"] = options.effort
@@ -2129,7 +2215,7 @@ def execute_updates(options, item, target, executable, source):
                         metrics.observe(event, sid, turn_id)
                         if (method == "thread/tokenUsage/updated" and sid is not None and turn_id is not None
                                 and params.get("threadId") == sid and params.get("turnId") == turn_id):
-                            collect_token_usage(item, "codex", event, metadata=item.get("token_model_metadata"))
+                            collect_token_usage(item, "codex", event, metadata=metrics.metadata(turn_id))
                         if not codex_parent_notification(event, sid, rpc=rpc, expected_turn=turn_id):
                             scoped = params.get("threadId") is None or sid is not None and params.get("threadId") == sid
                             if scoped:
@@ -2226,6 +2312,7 @@ def execute_updates(options, item, target, executable, source):
                             if options.resume and sid != options.resume:
                                 raise Refused("Resume session mismatch")
                             item["session_id"] = sid
+                            claude_usage_init(item, event)
                         if "session_id" in event:
                             reported = session_id(event["session_id"])
                             if sid is None:

@@ -156,7 +156,7 @@ text+=control.get("suffix","")
 if control.get("bad_report"):text=control.get("prose","不正報告")
 if not control.get("missing_start"):
     if tool=="codex":event(type="thread.started",thread_id=sid)
-    else:event(type="system",subtype="init",session_id=sid)
+    else:event(type="system",subtype="init",session_id=sid,**control.get("claude_init",{}))
 for extra in control.get("events",[]):event(**extra)
 if "cli_stderr" in control:print(control["cli_stderr"],file=sys.stderr)
 if control.get("progress"):
@@ -318,7 +318,7 @@ class Integration(Fixture):
                         tokens = "Tokens: unavailable (not reported by native CLI)"
                         if cli == "claude":
                             raw = dict(cli="claude", records=[dict(event="result", data=dict(
-                                session_id=sid, modelUsage={"claude-opus-4-20250514":{}}))])
+                                session_id=sid, modelUsage={"claude-opus-4-20250514":{}}, subtype="success"), input_format="text")])
                             tokens = "Tokens: native CLI values / " + json.dumps(raw, ensure_ascii=True, separators=(",", ":"))
                         self.assertEqual(summary[:-1], [
                             "🔗 🏁 [fixture/one#1] Finished: Runner | ✅ Completed (exit 0)",
@@ -1010,7 +1010,8 @@ class Integration(Fixture):
             self.assertNotIn(sha, out)
             self.assert_summary(out, "Completed")
             self.assertIn("[fixture/one#1]", out)
-            self.assertNotIn("fixture-model", out)
+            summary = "\n".join(line for line in out.splitlines() if "Tokens: native CLI values / " not in line)
+            self.assertNotIn("fixture-model", summary)
             self.assertIn(f"Session: {ISSUE.LABELS[cli]} / {SID}", out)
             self.assertIn("GitHub report: posted and verified " + reference(identifier=300), out)
             self.assertIn(" (elapsed ", out)
@@ -1968,6 +1969,8 @@ while True:
   if method=="initialized":continue
   if method in ("thread/start","thread/resume"):
    result=dict(thread=dict(id=sid,turns=[dict(id="prior-turn",status="completed")] if method=="thread/resume" else []),model=control.get("model","fixture-model"))
+   result["thread"].update(control.get("thread_settings",{}))
+   result.update(control.get("thread_response_settings",{}))
   if method=="turn/start":
    result=dict(turn=dict(id="turn-one"))
    deadline=time.monotonic()+1.8
@@ -1987,7 +1990,11 @@ while True:
   if method=="turn/steer" and control.get("wrong_update_turn"):result["turnId"]="other-turn"
   if method=="thread/resume" and "token_baseline" in control and control.get("baseline_before_response"):
    emit(dict(method="thread/tokenUsage/updated",params=dict(threadId=sid,turnId="prior-turn",tokenUsage=dict(total=control["token_baseline"]))))
+  if method in ("thread/start","thread/resume"):
+   for extra in control.get("thread_events_before_response",[]):emit(extra)
   emit(dict(id=response_id,result=None if control.get("bad_result") else result))
+  if method in ("thread/start","thread/resume"):
+   for extra in control.get("thread_events_after_response",[]):emit(extra)
   if method=="thread/resume" and "token_baseline" in control and not control.get("baseline_before_response") and not control.get("late_baseline"):
    emit(dict(method="thread/tokenUsage/updated",params=dict(threadId=sid,turnId="prior-turn",tokenUsage=dict(total=control["token_baseline"]))))
   if method=="turn/start" and control.get("bad_params"):
@@ -2022,7 +2029,7 @@ while True:
   if not users:
    for extra in control.get("claude_before_init",[]):emit(extra)
   init_sid="22222222-2222-4222-8222-222222222222" if users and control.get("wrong_init") else sid
-  emit(dict(type="system",subtype="init",session_id=init_sid))
+  emit(dict(type="system",subtype="init",session_id=init_sid,**control.get("claude_init",{})))
   users.append(row["uuid"])
   if not control.get("lost_ack") and not (control.get("lost_update_ack") and len(users)>1):
    emit(dict(type="user",isReplay=True,uuid=row["uuid"],session_id=sid))
@@ -2791,6 +2798,39 @@ class TokenUsage(unittest.TestCase):
         self.assertTrue(after.endswith("\n\n" + final))
         self.assertNotIn("- Tokens:", after)
 
+    def test_claude_result_fields_remain_native_and_init_context_is_separate(self):
+        event = self.claude(subtype="success", duration_ms=3000, duration_api_ms=0, num_turns=2)
+        item = {}
+        ISSUE.init_usage(item, SimpleNamespace(cli="claude", model="requested", effort="low"),
+                         ["claude", "--input-format", "stream-json"])
+        ISSUE.claude_usage_init(item, dict(model="configured", claude_code_version="2.1.346", effort="high"))
+        ISSUE.claude_usage_init(item, dict(model="later", claude_code_version="later"))
+        ISSUE.collect_token_usage(item, "claude", event)
+        row = ISSUE.usage_record(item, "claude")["records"][0]
+        self.assertEqual(row, dict(event="result", requested_model="requested", requested_effort="low",
+                                  configured_model="configured", claude_code_version="2.1.346", input_format="stream-json",
+                                  data={key: event[key] for key in ("session_id", "usage", "modelUsage", "total_cost_usd",
+                                                                   "subtype", "duration_ms", "duration_api_ms", "num_turns")}))
+        self.assertNotIn("configured_effort", row)
+        self.assertNotIn("claude_code_version", row["data"])
+
+    def test_missing_requests_are_omitted_and_observed_null_is_preserved(self):
+        item = {}
+        ISSUE.init_usage(item, SimpleNamespace(cli="claude", model=None, effort=None),
+                         ["claude", "--input-format", "text"])
+        ISSUE.claude_usage_init(item, dict(model=None))
+        ISSUE.collect_token_usage(item, "claude", dict(type="result", usage={}, duration_ms=None, num_turns=0))
+        row = ISSUE.usage_record(item, "claude")["records"][0]
+        self.assertEqual(row, dict(event="result", input_format="text", configured_model=None,
+                                  data=dict(usage={}, duration_ms=None, num_turns=0)))
+
+    def test_unsafe_context_hides_only_usage_not_the_original_report(self):
+        for name in ("requested_model", "requested_effort", "configured_model", "claude_code_version"):
+            item = dict(final="original", work_result="PARTIAL", token_metadata={name: SECRET_VALUES[0]})
+            ISSUE.collect_token_usage(item, "claude", self.claude())
+            self.assertEqual(ISSUE.usage_record(item, "claude"), ISSUE.unavailable_usage("claude"))
+            self.assertEqual((item["final"], item["work_result"]), ("original", "PARTIAL"))
+
 
 class SubagentUsage(unittest.TestCase):
     """子threadの選択と生の通知を、親の終了・報告から独立して照合する。"""
@@ -2860,6 +2900,32 @@ class SubagentUsage(unittest.TestCase):
         _, row = self.result(observer)
         self.assertEqual(row["records"][1]["model"], "native-config")
 
+    def test_child_requests_and_initial_settings_are_independent_of_parent(self):
+        observer = ISSUE.CodexUsage()
+        spawn = self.spawn(model="requested-child")
+        spawn["params"]["item"]["reasoningEffort"] = "low"
+        self.observe(observer, dict(method="thread/started", params=dict(thread=dict(
+            id=OTHER, model="configured-child", reasoningEffort="medium"))), spawn, self.usage(OTHER, "child-turn", 50),
+            dict(method="thread/started", params=dict(thread=dict(id=OTHER, model="later", reasoningEffort="high"))))
+        item = dict(token_metadata=dict(requested_model="parent-request", requested_effort="high",
+                                        configured_model="parent-config", configured_effort="high"))
+        observer.finish(item)
+        row = ISSUE.usage_record(item, "codex")["records"][0]
+        self.assertEqual({key: row[key] for key in ("model", "requested_model", "requested_effort",
+                                                   "configured_model", "configured_effort", "parent_thread_id")},
+                         dict(model="configured-child", requested_model="requested-child", requested_effort="low",
+                              configured_model="configured-child", configured_effort="medium", parent_thread_id=SID))
+        self.assertNotIn("baseline_data", row)
+
+    def test_child_missing_settings_do_not_inherit_parent_or_spawn_requests(self):
+        observer = ISSUE.CodexUsage()
+        self.observe(observer, self.spawn(model="requested-only"), self.usage(OTHER, "child-turn", 50))
+        item = dict(token_metadata=dict(requested_model="parent", requested_effort="high"))
+        observer.finish(item)
+        row = ISSUE.usage_record(item, "codex")["records"][0]
+        self.assertEqual(row["requested_model"], "requested-only")
+        self.assertTrue({"requested_effort", "configured_model", "configured_effort"}.isdisjoint(row))
+
     def test_resumed_child_cumulative_values_are_not_subtracted_or_suppressed(self):
         observer = ISSUE.CodexUsage()
         native = self.usage(OTHER, "resumed-child-turn", 999999)
@@ -2906,6 +2972,80 @@ class SubagentUsage(unittest.TestCase):
         self.assertLessEqual(len(observer.observed), 256)
 
 
+class ResumedUsage(unittest.TestCase):
+    """復元通知の由来を、今回のturnと使用量の演算から分離して確認する。"""
+
+    def bind(self, observer, turns=None, **settings):
+        observer.bind(dict(thread=dict(id=SID, turns=turns if turns is not None else [dict(id="prior-turn")]), **settings))
+
+    def test_restored_params_before_or_after_resume_response_are_preserved_without_subtraction(self):
+        fixture = SubagentUsage()
+        restored = fixture.usage(SID, "prior-turn", 100, future=dict(value=None))
+        latest = fixture.usage(SID, "new-turn", 160)
+        for before in (True, False):
+            with self.subTest(before=before):
+                observer = ISSUE.CodexUsage(SID)
+                if before: observer.observe(restored, None, None)
+                self.bind(observer, model="configured", reasoningEffort=None)
+                if not before: observer.observe(restored, SID, None)
+                observer.observe(restored, SID, None)
+                item = dict(token_metadata=dict(requested_model="requested", requested_effort="high"))
+                ISSUE.collect_token_usage(item, "codex", latest, metadata=observer.metadata("new-turn"))
+                row = ISSUE.usage_record(item, "codex")["records"][0]
+                self.assertEqual(row["data"], latest["params"])
+                self.assertEqual(row["baseline_data"], restored["params"])
+                self.assertEqual(row["configured_model"], "configured")
+                self.assertIsNone(row["configured_effort"])
+                self.assertEqual(row["requested_effort"], "high")
+                restored["params"]["tokenUsage"]["future"]["value"] = "changed"
+                self.assertIsNone(row["baseline_data"]["tokenUsage"]["future"]["value"])
+                restored["params"]["tokenUsage"]["future"]["value"] = None
+
+    def test_missing_foreign_unknown_new_and_late_turns_are_not_baselines(self):
+        fixture = SubagentUsage()
+        for resume, event, active in (
+                (None, fixture.usage(SID, "prior-turn"), None),
+                (SID, fixture.usage(OTHER, "prior-turn"), None),
+                (SID, fixture.usage(SID, "unrelated-turn"), None),
+                (SID, fixture.usage(SID, "new-turn"), None),
+                (SID, fixture.usage(SID, "prior-turn"), "new-turn"),
+                (SID, None, None)):
+            with self.subTest(resume=resume, event=event, active=active):
+                observer = ISSUE.CodexUsage(resume)
+                self.bind(observer)
+                if event is not None: observer.observe(event, SID, active)
+                self.assertNotIn("baseline_data", observer.metadata("new-turn"))
+
+    def test_multiple_or_conflicting_restored_values_are_not_guessed(self):
+        fixture = SubagentUsage()
+        for second in (fixture.usage(SID, "older-turn", 50), fixture.usage(SID, "prior-turn", 200)):
+            observer = ISSUE.CodexUsage(SID)
+            self.bind(observer, [dict(id="older-turn"), dict(id="prior-turn")])
+            observer.observe(fixture.usage(SID, "prior-turn", 100), SID, None)
+            observer.observe(second, SID, None)
+            self.assertNotIn("baseline_data", observer.metadata("new-turn"))
+
+    def test_initial_thread_settings_can_arrive_before_binding_and_are_not_per_request_telemetry(self):
+        observer = ISSUE.CodexUsage()
+        observer.observe(dict(method="thread/started", params=dict(thread=dict(
+            id=SID, model="thread-config", reasoningEffort="low"))), None, None)
+        self.bind(observer)
+        self.assertEqual(observer.metadata("new-turn"), dict(model="thread-config", configured_model="thread-config",
+                                                             configured_effort="low"))
+        self.bind(observer, model="response-config", reasoningEffort=None)
+        self.assertEqual(observer.metadata("new-turn")["configured_model"], "response-config")
+        self.assertIsNone(observer.metadata("new-turn")["configured_effort"])
+
+    def test_unsafe_baseline_is_withheld_without_losing_work_result(self):
+        observer = ISSUE.CodexUsage(SID); self.bind(observer)
+        observer.observe(SubagentUsage().usage(SID, "prior-turn", 100, private=SECRET_VALUES[0]), SID, None)
+        item = dict(final="original", work_result="PARTIAL")
+        ISSUE.collect_token_usage(item, "codex", SubagentUsage().usage(SID, "new-turn", 160),
+                                  metadata=observer.metadata("new-turn"))
+        self.assertEqual(ISSUE.usage_record(item, "codex"), ISSUE.unavailable_usage("codex"))
+        self.assertEqual((item["final"], item["work_result"]), ("original", "PARTIAL"))
+
+
 class TokenUsageExecution(Fixture):
     """両CLIの通常・通知経路で、生の利用量と原報告を照合する。"""
     start_updates = Updates.start_updates
@@ -2918,8 +3058,11 @@ class TokenUsageExecution(Fixture):
     def test_codex_native_preserves_counters_and_one_exact_post(self):
         native = dict(input_tokens=1000, cached_input_tokens=800, output_tokens=100, reasoning_output_tokens=40)
         self.control(terminal=dict(usage=native))
-        output = self.invoke("1", "--model", "fixture-model")
-        self.assertEqual(self.raw_console(output)["records"][0]["data"], dict(usage=native))
+        output = self.invoke("1", "--model", "fixture-model", "--effort", "high")
+        row = self.raw_console(output)["records"][0]
+        self.assertEqual(row["data"], dict(usage=native))
+        self.assertEqual((row["requested_model"], row["requested_effort"]), ("fixture-model", "high"))
+        self.assertTrue({"configured_model", "configured_effort", "baseline_data"}.isdisjoint(row))
         self.assertNotIn("- Tokens:", (self.base / "posted.txt").read_text())
         self.assertEqual(len(self.posts()), 1)
 
@@ -2928,7 +3071,8 @@ class TokenUsageExecution(Fixture):
         self.control(terminal=dict(modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01))
         output = self.invoke("1", "--cli", "claude", "--resume", SID)
         data = self.raw_console(output)["records"][0]["data"]
-        self.assertEqual(data, dict(session_id=SID, modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01))
+        self.assertEqual(data, dict(session_id=SID, modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01,
+                                    subtype="success"))
         self.assertEqual(len(self.posts()), 1)
 
     def test_codex_native_resume_does_not_subtract(self):
@@ -2954,7 +3098,68 @@ class TokenUsageExecution(Fixture):
                      params=dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))])
         proc, stream = self.start_updates("codex", "--resume", SID)
         output = self.finish_updates(proc, stream)
-        self.assertEqual(self.raw_console(output)["records"][0]["data"], latest["params"])
+        row = self.raw_console(output)["records"][0]
+        self.assertEqual(row["data"], latest["params"])
+        self.assertEqual(row["baseline_data"], dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))
+
+    def test_codex_resume_before_response_preserves_requests_configuration_and_baseline(self):
+        before = dict(inputTokens=100, outputTokens=20)
+        latest = SubagentUsage().usage(SID, "turn-one", 160)
+        self.control(token_baseline=before, baseline_before_response=True, model="configured-model",
+                     thread_response_settings=dict(reasoningEffort="medium"), token_notifications=[latest],
+                     thread_events_before_response=[dict(method="thread/started", params=dict(thread=dict(
+                         id=SID, model="thread-model", reasoningEffort="low")))])
+        proc, stream = self.start_updates("codex", "--resume", SID, "--model", "requested-model", "--effort", "high")
+        output = self.finish_updates(proc, stream)
+        row = self.raw_console(output)["records"][0]
+        self.assertEqual((row["requested_model"], row["requested_effort"]), ("requested-model", "high"))
+        self.assertEqual((row["configured_model"], row["configured_effort"]), ("configured-model", "medium"))
+        self.assertEqual(row["baseline_data"], dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))
+        self.assertEqual(row["data"], latest["params"])
+
+    def test_codex_missing_restore_does_not_use_first_current_usage_as_baseline(self):
+        latest = SubagentUsage().usage(SID, "turn-one", 160)
+        self.control(token_notifications=[latest], thread_settings=dict(reasoningEffort=None))
+        proc, stream = self.start_updates("codex", "--resume", SID)
+        output = self.finish_updates(proc, stream)
+        row = self.raw_console(output)["records"][0]
+        self.assertEqual(row["data"], latest["params"])
+        self.assertIsNone(row["configured_effort"])
+        self.assertNotIn("baseline_data", row)
+        self.assertNotIn("requested_effort", row)
+
+    def test_claude_native_keeps_result_fields_and_actual_text_input_format(self):
+        fields = dict(duration_ms=3000, duration_api_ms=2500, num_turns=4)
+        self.control(claude_init=dict(model="configured-model", claude_code_version="2.1.346", effort="high"),
+                     terminal=fields)
+        output = self.invoke("1", "--cli", "claude", "--model", "requested-model", "--effort", "low")
+        row = self.raw_console(output)["records"][0]
+        self.assertEqual((row["requested_model"], row["requested_effort"]), ("requested-model", "low"))
+        self.assertEqual((row["configured_model"], row["claude_code_version"], row["input_format"]),
+                         ("configured-model", "2.1.346", "text"))
+        self.assertNotIn("configured_effort", row)
+        self.assertEqual({key: row["data"][key] for key in fields}, fields)
+        self.assertEqual(row["data"]["subtype"], "success")
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_claude_updates_keep_init_and_native_result_metadata_without_effort_guess(self):
+        native = dict(duration_ms=0, duration_api_ms=0, num_turns=1, usage=dict(input_tokens=0), total_cost_usd=0)
+        self.control(claude_init=dict(model="configured-model", claude_code_version="2.1.346"), usage_result=native)
+        proc, stream = self.start_updates("claude", "--model", "requested-model", "--effort", "medium")
+        output = self.finish_updates(proc, stream)
+        row = self.raw_console(output)["records"][0]
+        self.assertEqual((row["input_format"], row["claude_code_version"]), ("stream-json", "2.1.346"))
+        self.assertEqual((row["requested_model"], row["requested_effort"], row["configured_model"]),
+                         ("requested-model", "medium", "configured-model"))
+        self.assertEqual(row["data"], dict(session_id=SID, subtype="success", **native))
+        self.assertNotIn("configured_effort", row)
+
+    def test_unsafe_init_metadata_does_not_prevent_original_report_publication(self):
+        self.control(claude_init=dict(model=SECRET_VALUES[0]), terminal=dict(usage=dict(input_tokens=10)))
+        output = self.invoke("1", "--cli", "claude")
+        self.assertIn("Tokens: unavailable", output)
+        self.assertNotIn(SECRET_VALUES[0], output)
+        self.assertEqual(len(self.posts()), 1)
 
     def test_claude_updates_preserve_latest_result_without_adding_internal_results(self):
         native = {"fixture": dict(inputTokens=150, outputTokens=20, costUSD=0.02)}
@@ -4303,6 +4508,38 @@ class UsageState(unittest.TestCase):
                 self.assertEqual(row["records"][0]["data"]["modelUsage"]["fixture-model"]["costUSD"], 0.125)
         self.assertEqual(ISSUE.usage_record({}, "codex"), dict(cli="codex", records=[]))
 
+    def test_optional_context_and_baseline_round_trip_through_child_event_and_state(self):
+        server = self.server(); rid, worker = next(iter(server.running.items()))
+        fixture = SubagentUsage()
+        item = dict(token_metadata=dict(requested_model="requested", requested_effort="high"))
+        ISSUE.collect_token_usage(item, "codex", fixture.usage(SID, "new-turn", 160), metadata=dict(
+            model="configured", configured_model="configured", configured_effort=None,
+            baseline_data=fixture.usage(SID, "prior-turn", 100)["params"]))
+        usage = ISSUE.usage_record(item, "codex")
+        worker.update(event_buffer=b"", started=True)
+        event = dict(event="ended", at=1, time="2026-12-15 12:00", work="PARTIAL", cli="PASS",
+                     posting="SUCCESS", launched=True, valid=True, exit=0, usage=usage)
+        server.display_events(worker, json.dumps(event).encode() + b"\n")
+        self.assertFalse(worker["event_invalid"])
+        self.assertEqual(worker["end"]["usage"], usage)
+        saved = []
+        with mock.patch.object(server.api, "record", side_effect=lambda row, **kw: saved.append(row)):
+            self.collect(server)
+        self.assertEqual(saved[0]["schema_version"], 1)
+        self.assertEqual(saved[0]["usage"], usage)
+        self.assertIn(rid, server.index.ended)
+
+    def test_baseline_on_another_thread_same_turn_or_wrong_route_is_invalid(self):
+        fixture = SubagentUsage()
+        for thread, turn in ((OTHER, "prior-turn"), (SID, "own-turn")):
+            item = {}
+            ISSUE.collect_token_usage(item, "codex", fixture.usage(),
+                                      metadata=dict(baseline_data=fixture.usage(thread, turn)["params"]))
+            self.assertEqual(ISSUE.usage_record(item, "codex"), ISSUE.unavailable_usage("codex"))
+        native = self.usage()
+        native["records"][0]["baseline_data"] = fixture.usage(SID, "prior-turn")["params"]
+        self.assertFalse(ISSUE.valid_usage(native))
+
     def test_finished_history_is_terminal_even_without_recognized_usage(self):
         for usage in (None, self.usage(), {"scope": "run", "models": []}, {"unsupported": True}):
             server = self.server(); rid = next(iter(server.running))
@@ -4373,7 +4610,9 @@ class UsageState(unittest.TestCase):
         state = json.loads(re.search(r"ISSUE_RUNNER_STATE: (\{[^\n]+\})", text)[1])
         self.assertEqual(state["schema_version"], 1)
         self.assertTrue(ISSUE.valid_usage(state["usage"]))
-        for key in ("cli", "records", "event", "data", "model", "parent_thread_id", "tokenUsage", "modelUsage", "total_cost_usd"):
+        for key in ("cli", "records", "event", "data", "model", "parent_thread_id", "tokenUsage", "modelUsage", "total_cost_usd",
+                    "requested_model", "requested_effort", "configured_model", "configured_effort", "baseline_data",
+                    "claude_code_version", "input_format", "subtype", "duration_ms", "duration_api_ms", "num_turns"):
             self.assertIn("`"+key+"`", text)
 
     def test_partial_pipe_writes_preserve_exact_raw_json(self):
@@ -4763,7 +5002,7 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         states = {row["issue"]: row for row in self.states("finished")}
         self.assertTrue(all(row["runner_exit"] == 0 for row in states.values()))
         self.assertEqual(states[REPO+"#1"]["usage"]["records"][0]["data"], codex["params"])
-        self.assertEqual(states[REPO+"#2"]["usage"]["records"][0]["data"], dict(session_id=SID, **claude))
+        self.assertEqual(states[REPO+"#2"]["usage"]["records"][0]["data"], dict(session_id=SID, subtype="success", **claude))
         reports = [row["body"] for row in self.data()["comments"] if "- Runner request: " in row["body"]]
         self.assertEqual(len(reports), 2)
         self.assertTrue(all("- Tokens:" not in body and body.endswith("\n\n"+final) for body in reports))
