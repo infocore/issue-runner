@@ -315,12 +315,17 @@ class Integration(Fixture):
                         self.assert_summary(out, "Completed")
                         summary = out.split(ISSUE.SUMMARY_RULE)[1].strip().splitlines()
                         sid = OTHER if operation[:1] == ("--resume",) else SID
+                        tokens = "Tokens: unavailable (not reported by native CLI)"
+                        if cli == "claude":
+                            raw = dict(cli="claude", records=[dict(event="result", data=dict(
+                                session_id=sid, modelUsage={"claude-opus-4-20250514":{}}))])
+                            tokens = "Tokens: native CLI values / " + json.dumps(raw, ensure_ascii=True, separators=(",", ":"))
                         self.assertEqual(summary[:-1], [
                             "🔗 🏁 [fixture/one#1] Finished: Runner | ✅ Completed (exit 0)",
                             f"🔗 ℹ️ [fixture/one#1] Session: {ISSUE.LABELS[cli]} / {sid}",
                             "🔗 ℹ️ [fixture/one#1] Work result: PASS",
                             "🔗 ✅ [fixture/one#1] GitHub report: posted and verified " + reference(identifier=300),
-                            "🔗 ℹ️ [fixture/one#1] Tokens: unavailable (not reported by native CLI)",
+                            "🔗 ℹ️ [fixture/one#1] " + tokens,
                         ])
         self.assertFalse((self.home / ".local/state").exists())
         self.assertEqual(len(self.posts()), 12)
@@ -1961,9 +1966,8 @@ while True:
   method=row.get("method")
   result={}
   if method=="initialized":continue
-  if method in ("thread/start","thread/resume"):result=dict(thread=dict(id=sid),model=control.get("model","fixture-model"))
-  if method=="thread/resume" and "token_baseline" in control:
-   emit(dict(method="thread/tokenUsage/updated",params=dict(threadId=sid,turnId="prior-turn",tokenUsage=dict(total=control["token_baseline"]))))
+  if method in ("thread/start","thread/resume"):
+   result=dict(thread=dict(id=sid,turns=[dict(id="prior-turn",status="completed")] if method=="thread/resume" else []),model=control.get("model","fixture-model"))
   if method=="turn/start":
    result=dict(turn=dict(id="turn-one"))
    deadline=time.monotonic()+1.8
@@ -1981,7 +1985,11 @@ while True:
   if method=="turn/steer" and control.get("reject_update"):
    emit(dict(id=response_id,error=dict(code=-32000,message="fixture steer refused")));continue
   if method=="turn/steer" and control.get("wrong_update_turn"):result["turnId"]="other-turn"
+  if method=="thread/resume" and "token_baseline" in control and control.get("baseline_before_response"):
+   emit(dict(method="thread/tokenUsage/updated",params=dict(threadId=sid,turnId="prior-turn",tokenUsage=dict(total=control["token_baseline"]))))
   emit(dict(id=response_id,result=None if control.get("bad_result") else result))
+  if method=="thread/resume" and "token_baseline" in control and not control.get("baseline_before_response") and not control.get("late_baseline"):
+   emit(dict(method="thread/tokenUsage/updated",params=dict(threadId=sid,turnId="prior-turn",tokenUsage=dict(total=control["token_baseline"]))))
   if method=="turn/start" and control.get("bad_params"):
    emit(dict(method="error",params=None))
   if method=="turn/start" and control.get("bad_item"):
@@ -2704,233 +2712,287 @@ def server_comment(row, identifier=1, *, state=False, author=7, created="2026-12
 
 
 class TokenUsage(unittest.TestCase):
-    """使用量の範囲・価格区分・欠落・安全なヘッダ追加を検証する。"""
+    """CLIの利用量フィールドが、計算や補完を受けず保持されることを検証する。"""
 
-    def test_codex_cache_and_reasoning_are_subsets(self):
-        item = dict(model="fixture-model")
-        ISSUE.collect_token_usage(item, "codex", dict(input_tokens=1000, cached_input_tokens=600,
-                                  cache_write_input_tokens=20, output_tokens=200, reasoning_output_tokens=150))
-        row = item["token_usage"]["models"][0][1]
-        self.assertEqual(row["non_cached_input"], 400)
-        self.assertEqual(row["output"], 200)
-        text = "\n".join(ISSUE.token_usage_lines(item))
-        self.assertIn("input total (includes cache read) 1,000", text)
-        self.assertIn("reasoning 150 (included in output)", text)
-        self.assertIn("parent thread only", text)
-        self.assertIn("execution model not verified", text)
+    def codex(self, **values):
+        return dict(type="turn.completed", usage=dict(input_tokens=100, cached_input_tokens=60,
+                                                     output_tokens=20, **values))
 
-    def test_resume_baseline_is_subtracted_only_when_complete_and_monotonic(self):
-        initial = dict(inputTokens=100, cachedInputTokens=50, outputTokens=20)
-        final = dict(inputTokens=150, cachedInputTokens=70, outputTokens=30)
+    def claude(self, **values):
+        return dict(type="result", session_id=SID, modelUsage={"fixture-model": dict(
+            inputTokens=40, cacheReadInputTokens=60, cacheCreationInputTokens=10, outputTokens=20, costUSD=0.125)},
+            usage=dict(input_tokens=30, output_tokens=10), total_cost_usd=0.125, **values)
+
+    def test_codex_native_values_keep_names_missing_fields_and_extensions(self):
+        event = self.codex(provider_extra=dict(values=[None, True, -1, 1.25, "observed"]))
         item = {}
-        ISSUE.collect_token_usage(item, "codex", initial, baseline=True)
-        ISSUE.collect_token_usage(item, "codex", final, resumed=True)
-        row = item["token_usage"]["models"][0][1]
-        self.assertEqual((row["input"], row["cache_read"], row["output"]), (50, 20, 10))
-        self.assertIn("baseline subtracted", item["token_usage"]["scope"])
-        for base in ({}, dict(inputTokens=200, cachedInputTokens=70, outputTokens=30), dict(inputTokens=100)):
-            item = {}
-            ISSUE.collect_token_usage(item, "codex", base, baseline=True)
-            ISSUE.collect_token_usage(item, "codex", final, resumed=True)
-            self.assertIn("earlier runs may be included", item["token_usage"]["scope"])
-            self.assertEqual(item["token_usage"]["models"][0][1]["input"], 150)
+        ISSUE.collect_token_usage(item, "codex", event)
+        record = ISSUE.usage_record(item, "codex")
+        self.assertEqual(record, dict(cli="codex", records=[dict(event="turn.completed", data=dict(usage=event["usage"]))]))
+        self.assertNotIn("cache_write_input_tokens", record["records"][0]["data"]["usage"])
+        self.assertNotIn("non_cached_input", json.dumps(record))
+        event["usage"]["input_tokens"] = 999
+        self.assertEqual(record["records"][0]["data"]["usage"]["input_tokens"], 100)
 
-    def test_claude_latest_per_model_totals_are_not_summed(self):
+    def test_claude_counters_and_native_cost_are_copied_without_reclassification(self):
+        event = self.claude()
+        event["modelUsage"]["fixture-model"].update(thinkingTokens=999, cacheCreationEphemeral5mInputTokens=999,
+                                                   future_counter="supplied")
         item = {}
-        for number in (100, 100, 180):
-            ISSUE.collect_token_usage(item, "claude", dict(modelUsage={
-                "parent-model": dict(inputTokens=number, outputTokens=40, cacheReadInputTokens=700,
-                                     cacheCreationInputTokens=30, costUSD=0.125),
-                "child-model": dict(inputTokens=30, outputTokens=10)}))
-        models = dict(item["token_usage"]["models"])
-        self.assertEqual(models["parent-model"]["input"], 180)
-        self.assertEqual(models["parent-model"]["non_cached_input"], 180)
-        self.assertEqual(models["parent-model"]["cache_read"], 700)
-        self.assertEqual(models["child-model"]["output"], 10)
-        self.assertIn("subagents reported by CLI", item["token_usage"]["coverage"])
+        ISSUE.collect_token_usage(item, "claude", event)
+        record = ISSUE.usage_record(item, "claude")
+        expected = {key: event[key] for key in ("session_id", "modelUsage", "usage", "total_cost_usd")}
+        self.assertEqual(record, dict(cli="claude", records=[dict(event="result", data=expected)]))
+        self.assertTrue(ISSUE.valid_usage(record))
+        self.assertNotIn("cache_write_tokens", json.dumps(record))
 
-    def test_claude_price_categories_keep_cache_ttl_and_optional_thinking(self):
+    def test_latest_result_replaces_prior_totals_and_zero_is_not_overridden(self):
         item = {}
-        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture-model": dict(
-            inputTokens=20, outputTokens=30, thinkingTokens=12, cacheCreationInputTokens=100,
-            cacheCreationEphemeral5mInputTokens=40, cacheCreationEphemeral1hInputTokens=50, costUSD=0.125)}))
-        text = "\n".join(ISSUE.token_usage_lines(item))
-        self.assertIn("cache write 100", text)
-        self.assertIn("cache write 5m 40 (included in cache write)", text)
-        self.assertIn("cache write 1h 50 (included in cache write)", text)
-        self.assertIn("reasoning 12 (included in output)", text)
-        self.assertIn("CLI estimated cost USD 0.125000 (not billed cost)", text)
-        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture-model": dict(inputTokens=20, costUSD=0, costBasis="unknown")}), resumed=True)
-        self.assertNotIn("cost_usd", item["token_usage"]["models"][0][1])
-        self.assertIn("earlier runs may be included", item["token_usage"]["scope"])
+        for count in (100, 180, 0):
+            event = dict(type="result", modelUsage={"fixture": dict(inputTokens=count, outputTokens=0)})
+            ISSUE.collect_token_usage(item, "claude", event)
+            self.assertEqual(ISSUE.usage_record(item, "claude")["records"][0]["data"]["modelUsage"]["fixture"]["inputTokens"], count)
+            self.assertEqual(len(item["token_usage"]["records"]), 1)
 
-    def test_claude_fallback_usage_is_current_parent_turn_not_whole_run(self):
+    def test_missing_and_explicit_null_usage_are_not_zero_filled(self):
         item = {}
-        ISSUE.collect_token_usage(item, "claude", dict(usage=dict(input_tokens=10, output_tokens=20,
-            cache_read_input_tokens=30, cache_creation_input_tokens=5,
-            cache_creation=dict(ephemeral_5m_input_tokens=5), output_tokens_details=dict(thinking_tokens=9))), resumed=True)
-        self.assertEqual(item["token_usage"]["scope"], "current turn only")
-        self.assertIn("main agent only", item["token_usage"]["coverage"])
-        self.assertEqual(item["token_usage"]["models"][0][1]["reasoning"], 9)
+        ISSUE.collect_token_usage(item, "claude", dict(type="result", usage=None))
+        self.assertEqual(item["token_usage"]["records"][0]["data"], dict(usage=None))
+        ISSUE.collect_token_usage(item, "claude", dict(type="result"))
+        self.assertEqual(item["token_usage"], ISSUE.unavailable_usage("claude"))
+        self.assertEqual(ISSUE.usage_record({}, "codex"), dict(cli="codex", records=[]))
 
-    def test_malformed_counts_and_unsafe_names_are_not_printed(self):
-        for value in (None, [], "untrusted", dict(inputTokens=True, outputTokens=-1, costUSD=float("nan")),
-                      dict(inputTokens=1.5, outputTokens=2**80, costUSD=float("inf"))):
+    def test_unsafe_or_unrepresentable_metadata_is_hidden_without_disclosing_prior_values(self):
+        for value in (SECRET_VALUES[0], "value\x1b", "value\u200b", "\ud800", float("nan"), float("inf")):
             item = dict(launch_started=True)
-            ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture": value}))
-            self.assertEqual(ISSUE.token_usage_lines(item), ["Tokens: unavailable (not reported by native CLI)"])
-        for name in ("password=synthetic-private-value", "model\x1b[31m", "model\u200b", "ISSUE_REPORT: untrusted"):
-            item = {}
-            ISSUE.collect_token_usage(item, "claude", dict(modelUsage={name: dict(inputTokens=0, outputTokens=2)}))
+            ISSUE.collect_token_usage(item, "codex", self.codex())
+            ISSUE.collect_token_usage(item, "codex", dict(type="turn.completed", usage=dict(extra=value)))
+            self.assertEqual(ISSUE.usage_record(item, "codex"), ISSUE.unavailable_usage("codex"))
             text = "\n".join(ISSUE.token_usage_lines(item))
-            self.assertNotIn(name, text)
-            self.assertIn("unattributed model", text)
-            self.assertIn("non-cache input 0", text)
-            self.assertIn("cache read unavailable", text)
-            self.assertFalse(ISSUE.control_detail(text))
+            self.assertEqual(text, "Tokens: unavailable (unsafe or invalid native metadata)")
 
-    def test_crash_zeroed_totals_keep_last_observed_partial_usage(self):
+    def test_console_json_preserves_native_values_and_contains_no_control_characters(self):
         item = {}
-        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture": dict(inputTokens=25, outputTokens=10)}))
-        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture": dict(inputTokens=0, outputTokens=0)}))
-        self.assertEqual(item["token_usage"]["models"][0][1]["input"], 25)
-        self.assertTrue(item["token_usage"]["reset"])
-        self.assertIn("partial CLI-reported", "\n".join(ISSUE.token_usage_lines(item)))
+        ISSUE.collect_token_usage(item, "claude", self.claude())
+        text = ISSUE.token_usage_lines(item)[0]
+        self.assertTrue(text.startswith("Tokens: native CLI values / "))
+        self.assertEqual(json.loads(text.split(" / ", 1)[1]), ISSUE.usage_record(item, "claude"))
+        self.assertFalse(ISSUE.control_detail(text))
 
-    def test_missing_final_usage_keeps_prior_snapshot_marked_incomplete(self):
-        for cli, value in (("codex", dict(input_tokens=10, output_tokens=5)),
-                           ("claude", dict(modelUsage={"fixture": dict(inputTokens=10, outputTokens=5)}))):
-            item = {}
-            ISSUE.collect_token_usage(item, cli, value)
-            ISSUE.collect_token_usage(item, cli, {})
-            self.assertTrue(item["token_usage"]["incomplete"])
-            self.assertEqual(item["token_usage"]["models"][0][1]["input"], 10)
-
-    def test_inconsistent_optional_subtotals_are_not_presented_as_valid(self):
-        row = ISSUE.token_counts(dict(inputTokens=10, outputTokens=2, thinkingTokens=5,
-                                     cacheCreationInputTokens=3, cacheCreationEphemeral5mInputTokens=2,
-                                     cacheCreationEphemeral1hInputTokens=2), "claude")
-        self.assertNotIn("reasoning", row)
-        self.assertNotIn("cache_write_5m", row)
-        self.assertNotIn("cache_write_1h", row)
-        self.assertEqual(row["cache_write"], 3)
-
-    def test_usage_is_excluded_from_header_without_changing_original(self):
+    def test_usage_does_not_change_report_header_or_original(self):
         options = SimpleNamespace(cli="codex", number=1, request_id=None)
         final = "日本語\r\nISSUE_REPORT: " + json.dumps(REPORT)
         item = dict(work_result="PASS", seconds=2, exit_code=0, session_id=SID, final=final, launch_started=True)
         target = SimpleNamespace(repo=REPO)
         before = ISSUE.markdown_comment(options, item, target)
-        ISSUE.collect_token_usage(item, "codex", dict(input_tokens=100, cached_input_tokens=60, output_tokens=20))
+        ISSUE.collect_token_usage(item, "codex", self.codex())
         after = ISSUE.markdown_comment(options, item, target)
         self.assertEqual(before, after)
         self.assertTrue(after.endswith("\n\n" + final))
-        self.assertEqual(after.count("ISSUE_REPORT:"), 1)
         self.assertNotIn("- Tokens:", after)
 
 
+class SubagentUsage(unittest.TestCase):
+    """子threadの選択と生の通知を、親の終了・報告から独立して照合する。"""
+
+    def usage(self, thread=SID, turn="own-turn", count=100, **extra):
+        return dict(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
+                    tokenUsage=dict(total=dict(inputTokens=count, cachedInputTokens=20, outputTokens=10),
+                                    last=dict(inputTokens=7), **extra)))
+
+    def spawn(self, parent=SID, child=OTHER, turn="own-turn", model="child-model", tool="spawnAgent"):
+        return dict(method="item/completed", params=dict(threadId=parent, turnId=turn, item=dict(
+                    type="collabAgentToolCall", id=child, senderThreadId=parent, receiverThreadIds=[child],
+                    tool=tool, status="completed", model=model, agentsStates={})))
+
+    def observe(self, observer, *events):
+        for event in events: observer.observe(event, SID, "own-turn")
+
+    def result(self, observer, *, parent=True):
+        item = dict(launch_started=True, final="original report", work_result="PARTIAL")
+        if parent: ISSUE.collect_token_usage(item, "codex", self.usage(), metadata=dict(model="shared-model"))
+        observer.finish(item)
+        return item, ISSUE.usage_record(item, "codex")
+
+    def test_parent_and_child_same_model_remain_separate_without_arithmetic(self):
+        observer = ISSUE.CodexUsage()
+        latest = self.usage(OTHER, "child-turn", 70)
+        self.observe(observer, self.usage(OTHER, "child-turn", 50), self.spawn(model="shared-model"), latest, latest)
+        item, row = self.result(observer)
+        self.assertEqual(len(row["records"]), 2)
+        self.assertEqual([r["data"]["tokenUsage"]["total"]["inputTokens"] for r in row["records"]], [100, 70])
+        self.assertEqual([r["model"] for r in row["records"]], ["shared-model", "shared-model"])
+        self.assertEqual(row["records"][1]["data"], latest["params"])
+        self.assertEqual(row["records"][1]["parent_thread_id"], SID)
+        self.assertEqual((item["final"], item["work_result"]), ("original report", "PARTIAL"))
+
+    def test_grandchild_is_adopted_after_lineage_and_foreign_usage_is_excluded(self):
+        nested = "33333333-3333-4333-8333-333333333333"
+        observer = ISSUE.CodexUsage()
+        self.observe(observer, self.spawn(parent=OTHER, child=nested, turn="child-turn", model="nested"), self.usage(nested, "nested-turn", 40))
+        _, row = self.result(observer)
+        self.assertEqual(len(row["records"]), 1)
+        self.observe(observer, self.spawn(), self.usage(OTHER, "child-turn", 50))
+        _, row = self.result(observer)
+        records = {r["data"]["threadId"]: r for r in row["records"]}
+        self.assertEqual(records[nested]["parent_thread_id"], OTHER)
+        self.assertEqual(records[nested]["data"]["tokenUsage"]["total"]["inputTokens"], 40)
+
+    def test_wrong_sender_old_root_turn_and_failed_spawn_do_not_bind_child(self):
+        for change in ("sender", "turn", "failed"):
+            event = self.spawn()
+            if change == "sender": event["params"]["item"]["senderThreadId"] = OTHER
+            if change == "turn": event["params"]["turnId"] = "previous-turn"
+            if change == "failed": event["params"]["item"]["status"] = "failed"
+            observer = ISSUE.CodexUsage()
+            self.observe(observer, event, self.usage(OTHER, "child-turn", 999999))
+            _, row = self.result(observer)
+            self.assertEqual(len(row["records"]), 1)
+            self.assertNotIn("999999", json.dumps(row))
+
+    def test_model_metadata_is_copied_without_guessing_or_normalizing(self):
+        observer = ISSUE.CodexUsage()
+        event = self.spawn(); event["params"]["item"].pop("model")
+        self.observe(observer, event, self.usage(OTHER, "child-turn", 50))
+        _, row = self.result(observer)
+        self.assertNotIn("model", row["records"][1])
+        self.observe(observer, dict(method="thread/started", params=dict(thread=dict(id=OTHER, model="native-config"))))
+        _, row = self.result(observer)
+        self.assertEqual(row["records"][1]["model"], "native-config")
+
+    def test_resumed_child_cumulative_values_are_not_subtracted_or_suppressed(self):
+        observer = ISSUE.CodexUsage()
+        native = self.usage(OTHER, "resumed-child-turn", 999999)
+        self.observe(observer, self.spawn(tool="resumeAgent"), native)
+        _, row = self.result(observer)
+        self.assertEqual(row["records"][1]["data"], native["params"])
+        self.assertNotIn("scope", row)
+
+    def test_foreign_pending_link_cannot_hide_authenticated_child(self):
+        foreign = "33333333-3333-4333-8333-333333333333"
+        observer = ISSUE.CodexUsage()
+        self.observe(observer, self.spawn(parent=foreign, turn="foreign-turn", model="foreign-model"),
+                     self.usage(OTHER, "child-turn", 50), self.spawn())
+        _, row = self.result(observer)
+        self.assertEqual(len(row["records"]), 2)
+        self.assertEqual(row["records"][1]["parent_thread_id"], SID)
+        self.assertEqual(row["records"][1]["model"], "child-model")
+
+    def test_missing_child_usage_is_not_fabricated(self):
+        observer = ISSUE.CodexUsage(); self.observe(observer, self.spawn())
+        _, row = self.result(observer)
+        self.assertEqual(len(row["records"]), 1)
+        _, row = self.result(observer, parent=False)
+        self.assertEqual(row, ISSUE.unavailable_usage("codex"))
+
+    def test_latest_zero_and_last_counters_are_preserved(self):
+        observer = ISSUE.CodexUsage()
+        event = self.usage(OTHER, "child-turn", 0, future=dict(value=False))
+        self.observe(observer, self.spawn(), self.usage(OTHER, "child-turn", 100), event)
+        _, row = self.result(observer)
+        self.assertEqual(row["records"][1]["data"], event["params"])
+        self.assertNotIn("complete", row)
+
+    def test_unsafe_child_usage_hides_metadata_without_changing_work(self):
+        observer = ISSUE.CodexUsage()
+        self.observe(observer, self.spawn(), self.usage(OTHER, "child-turn", 50, provider=SECRET_VALUES[0]))
+        item, row = self.result(observer)
+        self.assertEqual(row, ISSUE.unavailable_usage("codex"))
+        self.assertEqual(item["work_result"], "PARTIAL")
+
+    def test_metadata_observation_count_is_bounded(self):
+        observer = ISSUE.CodexUsage()
+        for n in range(300): self.observe(observer, self.usage(f"{n:08x}-1111-4111-8111-111111111111", "other-turn", 1))
+        self.assertLessEqual(len(observer.observed), 256)
+
+
 class TokenUsageExecution(Fixture):
-    """両CLIの通常経路と通知経路を合成プロセスで照合する。"""
+    """両CLIの通常・通知経路で、生の利用量と原報告を照合する。"""
     start_updates = Updates.start_updates
     finish_updates = Updates.finish_updates
 
-    def test_codex_native_usage_header_and_one_exact_post(self):
-        self.control(terminal=dict(usage=dict(input_tokens=1000, cached_input_tokens=800, output_tokens=100)))
+    def raw_console(self, output):
+        line = next(line for line in output.splitlines() if "Tokens: native CLI values / " in line)
+        return json.loads(line.split("Tokens: native CLI values / ", 1)[1])
+
+    def test_codex_native_preserves_counters_and_one_exact_post(self):
+        native = dict(input_tokens=1000, cached_input_tokens=800, output_tokens=100, reasoning_output_tokens=40)
+        self.control(terminal=dict(usage=native))
         output = self.invoke("1", "--model", "fixture-model")
-        self.assertIn("non-cache input 200", output)
-        self.assertIn("CLI-reported, provisional; current run", output)
-        posted = (self.base / "posted.txt").read_text()
-        self.assertTrue(posted.endswith("実施内容\nISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)))
-        self.assertNotIn("- Tokens:", posted)
+        self.assertEqual(self.raw_console(output)["records"][0]["data"], dict(usage=native))
+        self.assertNotIn("- Tokens:", (self.base / "posted.txt").read_text())
         self.assertEqual(len(self.posts()), 1)
 
-    def test_claude_native_multiple_models_and_resume_scope(self):
-        self.control(terminal=dict(modelUsage={"model-a": dict(inputTokens=10, outputTokens=5, costUSD=0.01),
-                                              "model-b": dict(inputTokens=20, outputTokens=6)}))
+    def test_claude_native_preserves_model_usage_cost_and_resume_values(self):
+        native = {"model-a": dict(inputTokens=10, outputTokens=5, costUSD=0.01), "model-b": dict(inputTokens=20, outputTokens=6)}
+        self.control(terminal=dict(modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01))
         output = self.invoke("1", "--cli", "claude", "--resume", SID)
-        self.assertIn("Tokens: model-a / non-cache input 10", output)
-        self.assertIn("Tokens: model-b / non-cache input 20", output)
-        self.assertIn("earlier runs may be included", output)
+        data = self.raw_console(output)["records"][0]["data"]
+        self.assertEqual(data, dict(session_id=SID, modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01))
         self.assertEqual(len(self.posts()), 1)
 
-    def test_codex_native_resume_is_not_mislabeled_as_current_run(self):
-        self.control(terminal=dict(usage=dict(input_tokens=1000, output_tokens=100)))
+    def test_codex_native_resume_does_not_subtract(self):
+        native = dict(input_tokens=1000, output_tokens=100)
+        self.control(terminal=dict(usage=native))
         output = self.invoke("1", "--resume", SID)
-        self.assertIn("session cumulative; earlier runs may be included", output)
-        self.assertNotIn("provisional; current run", output)
+        self.assertEqual(self.raw_console(output)["records"][0]["data"]["usage"], native)
 
-    def test_codex_updates_ignore_foreign_usage_and_duplicate_totals(self):
-        def notice(thread, turn, count):
-            return dict(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
-                        tokenUsage=dict(total=dict(inputTokens=count, cachedInputTokens=20, outputTokens=10))))
-        self.control(token_notifications=[notice(SID, "turn-one", 100), notice(SID, "turn-one", 150),
-                     notice(SID, "turn-one", 150), notice(OTHER, "turn-one", 999999), notice(SID, "old-turn", 888888)])
+    def test_codex_updates_keep_latest_native_params_and_ignore_foreign_or_old_turns(self):
+        fixture = SubagentUsage()
+        latest = fixture.usage(SID, "turn-one", 150)
+        self.control(token_notifications=[fixture.usage(SID, "turn-one", 100), latest, latest,
+                     fixture.usage(OTHER, "turn-one", 999999), fixture.usage(SID, "old-turn", 888888)])
         proc, stream = self.start_updates("codex")
         output = self.finish_updates(proc, stream)
-        self.assertIn("Tokens: fixture-model / non-cache input 130", output)
-        self.assertIn("input total (includes cache read) 150", output)
-        self.assertNotIn("999,999", output)
-        self.assertNotIn("888,888", output)
+        self.assertEqual(self.raw_console(output)["records"][0]["data"], latest["params"])
+        self.assertNotIn("999999", output); self.assertNotIn("888888", output)
 
-    def test_codex_updates_resume_uses_prestart_baseline(self):
+    def test_codex_resume_replay_does_not_change_current_raw_usage(self):
         before = dict(inputTokens=100, cachedInputTokens=50, outputTokens=20)
-        after = dict(inputTokens=160, cachedInputTokens=70, outputTokens=30)
-        self.control(token_baseline=before, token_notifications=[dict(method="thread/tokenUsage/updated",
-                     params=dict(threadId=SID, turnId="turn-one", tokenUsage=dict(total=after)))])
+        latest = SubagentUsage().usage(SID, "turn-one", 160)
+        self.control(token_baseline=before, token_notifications=[latest, dict(method="thread/tokenUsage/updated",
+                     params=dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))])
         proc, stream = self.start_updates("codex", "--resume", SID)
         output = self.finish_updates(proc, stream)
-        self.assertIn("current run (resume baseline subtracted)", output)
-        self.assertIn("non-cache input 40", output)
-        self.assertIn("output 10", output)
+        self.assertEqual(self.raw_console(output)["records"][0]["data"], latest["params"])
 
-    def test_claude_updates_uses_final_cumulative_result(self):
-        self.control(usage_result=dict(modelUsage={"fixture-model": dict(inputTokens=42, outputTokens=12,
-                                      cacheReadInputTokens=80, cacheCreationInputTokens=5, costUSD=0.025)}))
+    def test_claude_updates_preserve_latest_result_without_adding_internal_results(self):
+        native = {"fixture": dict(inputTokens=150, outputTokens=20, costUSD=0.02)}
+        settings = dict(multiple_results=True, interim_usage=dict(modelUsage={"fixture": dict(inputTokens=100)}),
+                        usage_result=dict(modelUsage=native, usage=dict(input_tokens=12), total_cost_usd=0.02),
+                        claude_events=[dict(type="result", session_id=SID, uuid=OTHER, origin=dict(kind="task-notification"),
+                                            subtype="success", is_error=False, result="internal report", user_message_uuids=[],
+                                            modelUsage={"private-child": dict(inputTokens=999999)})])
+        self.control(**settings)
         proc, stream = self.start_updates("claude")
+        self.control(body="追加指示", **settings); self.invoke("1", "--notify")
         output = self.finish_updates(proc, stream)
-        self.assertIn("Tokens: fixture-model / non-cache input 42", output)
-        self.assertIn("CLI estimated cost USD 0.025000", output)
-        self.assertNotIn("- Tokens:", (self.base / "posted.txt").read_text())
+        data = self.raw_console(output)["records"][0]["data"]
+        self.assertEqual(data["modelUsage"], native)
+        self.assertEqual(data["usage"], dict(input_tokens=12))
+        self.assertEqual(data["total_cost_usd"], 0.02)
+        self.assertNotIn("999999", output)
 
-    def test_optional_invalid_usage_does_not_block_successful_report(self):
-        self.control(terminal=dict(modelUsage={"password=synthetic-private-value": dict(inputTokens=True, outputTokens=-1)}))
+    def test_unsafe_usage_does_not_block_successful_report(self):
+        self.control(terminal=dict(modelUsage={"password=synthetic-private-value": dict(inputTokens=3)}))
         output = self.invoke("1", "--cli", "claude")
         self.assertIn("Tokens: unavailable", output)
         self.assertNotIn("synthetic-private-value", output)
         self.assertEqual(len(self.posts()), 1)
 
-    def test_claude_multiple_turn_results_do_not_double_count_or_use_internal_result(self):
-        settings = dict(multiple_results=True,
-                        interim_usage=dict(modelUsage={"fixture": dict(inputTokens=100, outputTokens=10)}),
-                        usage_result=dict(modelUsage={"fixture": dict(inputTokens=150, outputTokens=20)}),
-                        claude_events=[dict(type="result", session_id=SID, uuid=OTHER, origin=dict(kind="task-notification"),
-                                            subtype="success", is_error=False, result="private internal result", user_message_uuids=[],
-                                            modelUsage={"private-child": dict(inputTokens=999999, outputTokens=999999)})])
-        self.control(**settings)
-        proc, stream = self.start_updates("claude")
-        self.control(body="追加指示", **settings)
-        self.invoke("1", "--notify")
-        output = self.finish_updates(proc, stream)
-        self.assertIn("Tokens: fixture / non-cache input 150", output)
-        self.assertNotIn("non-cache input 250", output)
-        self.assertNotIn("private-child", output)
-        self.assertNotIn("999,999", output)
-
-    def test_codex_reroute_does_not_attribute_aggregate_to_requested_model(self):
-        self.control(token_notifications=[dict(method="thread/tokenUsage/updated", params=dict(threadId=SID,
-                     turnId="turn-one", tokenUsage=dict(total=dict(inputTokens=100, outputTokens=20)))),
-                     dict(method="model/rerouted", params=dict(threadId=SID, turnId="turn-one", fromModel="fixture-model", toModel="other-model"))])
+    def test_reroute_does_not_rewrite_observed_model_or_usage(self):
+        latest = SubagentUsage().usage(SID, "turn-one", 100)
+        self.control(token_notifications=[latest, dict(method="model/rerouted", params=dict(
+            threadId=SID, turnId="turn-one", fromModel="fixture-model", toModel="other-model"))])
         proc, stream = self.start_updates("codex")
         output = self.finish_updates(proc, stream)
-        self.assertIn("multiple models; per-model attribution unavailable", output)
-        self.assertIn("Tokens: unattributed model", output)
-        self.assertNotIn("Tokens: fixture-model", output)
+        self.assertEqual(self.raw_console(output)["records"][0]["model"], "fixture-model")
+        self.assertEqual(self.raw_console(output)["records"][0]["data"], latest["params"])
 
     def test_foreign_native_session_cannot_supply_usage(self):
-        self.control(wrong_event_id=True, terminal=dict(modelUsage={"foreign-model": dict(inputTokens=999999, outputTokens=999999)}))
+        self.control(wrong_event_id=True, terminal=dict(modelUsage={"foreign-model": dict(inputTokens=999999)}))
         output = self.invoke("1", "--cli", "claude", expected=3)
-        self.assertNotIn("foreign-model", output)
-        self.assertNotIn("999,999", output)
+        self.assertNotIn("foreign-model", output); self.assertNotIn("999999", output)
         self.assertFalse(self.posts())
 
 
@@ -4218,78 +4280,57 @@ class ExecutionEndRecords(unittest.TestCase):
 
 
 class UsageState(unittest.TestCase):
-    """使用量JSONの受渡し・記録・読戻しと、欠落時の終端独立性を検証する。"""
+    """使用量原値の受渡し・読戻しと、終端判定の独立性を検証する。"""
     server = ExecutionEndRecords.server
     collect = ExecutionEndRecords.collect
 
-    def usage(self, cli="codex", resumed=False):
-        item = dict(model="fixture-model", launch_started=True)
-        value = (dict(input_tokens=100, cached_input_tokens=60, output_tokens=20, reasoning_output_tokens=5)
-                 if cli == "codex" else dict(modelUsage={"fixture-model": dict(inputTokens=40, cacheReadInputTokens=60,
-                     cacheCreationInputTokens=10, cacheCreationEphemeral5mInputTokens=10, outputTokens=20, costUSD=0.125)}))
-        ISSUE.collect_token_usage(item, cli, value, resumed=resumed)
-        item["token_usage"]["complete"] = True
+    def usage(self, cli="codex"):
+        item = dict(launch_started=True)
+        fixture = TokenUsage()
+        ISSUE.collect_token_usage(item, cli, fixture.codex() if cli == "codex" else fixture.claude())
         return ISSUE.usage_record(item, cli)
 
-    def test_json_categories_scopes_and_unknown_values(self):
+    def test_common_envelope_preserves_both_native_formats(self):
         for cli in ("codex", "claude"):
-            row = self.usage(cli, resumed=True)
+            row = self.usage(cli)
             self.assertTrue(ISSUE.valid_usage(row))
-            self.assertEqual(row["scope"], "session_cumulative")
-            self.assertIs(row["provisional"], True)
-            counts = row["models"][0]
-            self.assertEqual(counts["non_cached_input_tokens"], 40)
-            self.assertEqual(counts["cache_read_input_tokens"], 60)
-            self.assertEqual(counts["input_total_tokens"], 100 if cli == "codex" else 110)
-            self.assertEqual(counts["output_tokens"], 20)
+            self.assertEqual(set(row), {"cli", "records"})
+            self.assertEqual(row["cli"], cli)
+            self.assertEqual(set(row["records"][0]), {"event", "data"})
             if cli == "codex":
-                self.assertIsNone(counts["estimated_cost_usd"])
-                self.assertIsNone(counts["cache_write_input_tokens"])
-                self.assertEqual(row["coverage"], "parent_only")
+                self.assertEqual(row["records"][0]["data"]["usage"]["input_tokens"], 100)
             else:
-                self.assertEqual(counts["estimated_cost_usd"], 0.125)
-                self.assertEqual(counts["cache_write_5m_input_tokens"], 10)
-                self.assertEqual(row["coverage"], "reported_agent_tree")
-        missing = ISSUE.usage_record(dict(launch_started=True), "codex")
-        self.assertEqual((missing["status"], missing["models"]), ("unavailable", []))
-        self.assertTrue(ISSUE.valid_usage(missing))
+                self.assertEqual(row["records"][0]["data"]["modelUsage"]["fixture-model"]["costUSD"], 0.125)
+        self.assertEqual(ISSUE.usage_record({}, "codex"), dict(cli="codex", records=[]))
 
-    def test_finished_states_read_usage_and_records_without_usage(self):
-        for with_usage in (False, True):
+    def test_finished_history_is_terminal_even_without_recognized_usage(self):
+        for usage in (None, self.usage(), {"scope": "run", "models": []}, {"unsupported": True}):
             server = self.server(); rid = next(iter(server.running))
-            row = dict(schema_version=1, request_id=rid, issue=f"{REPO}#1", state="finished", runner_exit=0)
-            if with_usage:
-                row["usage"] = self.usage()
+            request = server.running[rid]["request"]
+            row = dict(schema_version=1, request_id=rid, issue=request["issue"], state="finished", runner_exit=0)
+            if usage is not None: row["usage"] = usage
             server.index.state(row)
             self.assertIn(rid, server.index.ended)
+            with self.assertRaises(ValueError): server.index.state({**server.index.prepared[rid], "usage": self.usage()})
 
-    def test_invalid_json_usage_is_rejected_before_posting(self):
-        for key, value in (("non_cached_input_tokens", True), ("output_tokens", -1),
-                           ("estimated_cost_usd", float("nan")), ("model", SECRET_VALUES[0]), ("model", "fixture\x1b")):
-            row = self.usage(); row["models"][0][key] = value
+    def test_invalid_or_unsafe_metadata_is_rejected_before_posting(self):
+        for value in (SECRET_VALUES[0], "value\x1b", float("nan")):
+            row = self.usage(); row["records"][0]["data"]["usage"]["input_tokens"] = value
             self.assertFalse(ISSUE.valid_usage(row))
             api = ISSUE.ServerAPI(ISSUE.Workspace(REPO, "/tmp", False))
             with mock.patch.object(api, "request") as request, self.assertRaises(ISSUE.Refused):
-                api.record(dict(issue=f"{REPO}#1", usage=row))
+                api.record(dict(issue=REPO+"#1", usage=row))
             request.assert_not_called()
+        row = self.usage(); row["records"] *= 2
+        self.assertFalse(ISSUE.valid_usage(row))
+        self.assertFalse(ISSUE.valid_usage({**self.usage(), "scope": "run"}))
 
-    def test_state_usage_is_bound_to_execution_cli_and_not_other_states(self):
-        server = self.server(); rid = next(iter(server.running))
-        request = server.running[rid]["request"]
-        server.index.request_rows[rid] = request
-        row = dict(schema_version=1, request_id=rid, issue=request["issue"], state="finished", runner_exit=0,
-                   usage=self.usage("claude"))
-        with self.assertRaises(ValueError): server.index.state(row)
-        self.assertNotIn(rid, server.index.ended)
-        prepared = {**server.index.prepared[rid], "usage": self.usage()}
-        with self.assertRaises(ValueError): server.index.state(prepared)
-        resolved = dict(schema_version=1, request_id=rid, issue=request["issue"], state="resolved", usage=self.usage())
-        with self.assertRaises(ValueError): server.index.state(resolved)
-        row["usage"] = self.usage()
-        server.index.state(row)
-        self.assertIn(rid, server.index.ended)
+    def test_raw_counter_types_are_not_validated_as_computed_totals(self):
+        row = self.usage()
+        row["records"][0]["data"]["usage"].update(input_tokens=-1, output_tokens=True, future_tokens=2**80, extra=None)
+        self.assertTrue(ISSUE.valid_usage(row))
 
-    def test_invalid_or_foreign_child_usage_cannot_invalidate_confirmed_end(self):
+    def test_invalid_or_foreign_child_usage_does_not_invalidate_confirmed_end(self):
         for value in ({"private": SECRET_VALUES[0]}, self.usage("claude")):
             server = self.server(); rid, worker = next(iter(server.running.items()))
             worker.update(event_buffer=b"", started=True)
@@ -4297,15 +4338,15 @@ class UsageState(unittest.TestCase):
                        posting="SUCCESS", launched=True, valid=True, exit=0, usage=value)
             server.display_events(worker, json.dumps(row).encode() + b"\n")
             self.assertFalse(worker["event_invalid"])
-            self.assertEqual(worker["end"]["usage"]["reason"], "invalid_metadata")
+            self.assertEqual(worker["end"]["usage"], ISSUE.unavailable_usage("codex"))
             saved = []
             with mock.patch.object(server.api, "record", side_effect=lambda record, **kw: saved.append(record)):
                 self.collect(server)
             self.assertEqual(saved[0]["runner_exit"], 0)
-            self.assertEqual(saved[0]["usage"]["reason"], "invalid_metadata")
+            self.assertEqual(saved[0]["usage"], ISSUE.unavailable_usage("codex"))
             self.assertIn(rid, server.index.ended)
 
-    def test_usage_state_unknown_post_is_reconciled_without_reposting(self):
+    def test_unknown_post_is_reconciled_without_reposting_or_changing_raw_values(self):
         server = self.server(); rid, worker = next(iter(server.running.items()))
         worker["end"] = dict(exit=0, usage=self.usage())
         saved = []
@@ -4313,44 +4354,47 @@ class UsageState(unittest.TestCase):
             saved.append(row); progress["phase"] = "post"
             raise ISSUE.Refused("response lost")
         with mock.patch.object(server.api, "record", side_effect=lost) as post:
-            self.collect(server)
-            expected = saved[0]
-            wrong = json.loads(json.dumps(expected)); wrong["usage"]["models"][0]["output_tokens"] += 1
+            self.collect(server); expected = saved[0]
+            wrong = json.loads(json.dumps(expected)); wrong["usage"]["records"][0]["data"]["usage"]["output_tokens"] += 1
             with mock.patch.object(server.api, "comments", return_value=([server_comment(wrong, state=True)], 0)):
-                server.pending_ends[rid]["check_at"] = 0
-                self.collect(server)
+                server.pending_ends[rid]["check_at"] = 0; self.collect(server)
             self.assertIn(rid, server.pending_ends)
             with mock.patch.object(server.api, "comments", return_value=([server_comment(expected, state=True)], 0)):
-                server.pending_ends[rid]["check_at"] = 0
-                self.collect(server)
+                server.pending_ends[rid]["check_at"] = 0; self.collect(server)
             self.assertEqual(post.call_count, 1)
         self.assertNotIn(rid, server.pending_ends)
         self.assertEqual(expected["usage"], worker["end"]["usage"])
 
-    def test_usage_frame_partial_writes_preserve_exact_json(self):
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        item = dict(work_result="PASS", posting="SUCCESS", execution_result="PASS", launch_started=True,
-                    model="fixture-model")
-        ISSUE.collect_token_usage(item, "codex", dict(input_tokens=100, cached_input_tokens=60, output_tokens=20))
+    def test_documented_examples_match_native_records(self):
+        text = SCRIPT.with_name("README.md").read_text().split("### 7.6 ", 1)[1].split("\n## 8.", 1)[0]
+        examples = re.findall(r"```json\n(.*?)\n```", text, re.S)
+        self.assertGreaterEqual(len(examples), 3)
+        for raw in examples: self.assertTrue(ISSUE.valid_usage(json.loads(raw)), raw)
+        state = json.loads(re.search(r"ISSUE_RUNNER_STATE: (\{[^\n]+\})", text)[1])
+        self.assertEqual(state["schema_version"], 1)
+        self.assertTrue(ISSUE.valid_usage(state["usage"]))
+        for key in ("cli", "records", "event", "data", "model", "parent_thread_id", "tokenUsage", "modelUsage", "total_cost_usd"):
+            self.assertIn("`"+key+"`", text)
+
+    def test_partial_pipe_writes_preserve_exact_raw_json(self):
+        read, write = os.pipe(); self.addCleanup(os.close, read)
+        item = dict(work_result="PASS", posting="SUCCESS", execution_result="PASS", launch_started=True)
+        ISSUE.collect_token_usage(item, "codex", TokenUsage().codex())
         real_write = os.write
         with mock.patch.object(ISSUE.os, "write", side_effect=lambda fd, data: real_write(fd, data[:17])):
             ISSUE.server_display_event(SimpleNamespace(server_event_fd=write, cli="codex"), "ended", item, 0)
         row = json.loads(os.read(read, 4096))
-        self.assertEqual(row["usage"], ISSUE.usage_record(item, "codex"))
-        self.assertEqual(row["exit"], 0)
+        self.assertEqual(row["usage"], ISSUE.usage_record(item, "codex")); self.assertEqual(row["exit"], 0)
 
-    def test_oversized_usage_is_explicitly_unavailable_without_losing_end(self):
-        read, write = os.pipe()
-        self.addCleanup(os.close, read)
-        item = dict(work_result="PASS", posting="SUCCESS", execution_result="PASS", launch_started=True,
-                    token_usage=dict(models=[("fixture-" + str(n).ljust(190, "x"), dict(input=1, output=1)) for n in range(400)],
-                                     scope="current run", coverage="parent thread only", attribution="configured model", complete=True))
+    def test_oversized_metadata_does_not_truncate_native_values_or_lose_exit(self):
+        read, write = os.pipe(); self.addCleanup(os.close, read)
+        event = TokenUsage().codex(extension="x" * 70000)
+        item = dict(work_result="PASS", posting="SUCCESS", execution_result="PASS", launch_started=True)
+        ISSUE.collect_token_usage(item, "codex", event)
+        self.assertEqual(item["token_usage"]["records"][0]["data"]["usage"], event["usage"])
         ISSUE.server_display_event(SimpleNamespace(server_event_fd=write, cli="codex"), "ended", item, 0)
         row = json.loads(os.read(read, 4096))
-        self.assertEqual(row["usage"]["reason"], "metadata_too_large")
-        self.assertEqual(row["exit"], 0)
-        self.assertEqual(row["usage"]["models"], [])
+        self.assertEqual(row["usage"], ISSUE.unavailable_usage("codex")); self.assertEqual(row["exit"], 0)
 
 
 class NotificationReceipts(unittest.TestCase):
@@ -4706,43 +4750,53 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
                 self.assertTrue(all(q["since"] == ["2026-12-08T23:59:59Z"] for q in queries))
                 self.assertFalse(self.launches())
 
-    def test_usage_is_in_each_finished_state_and_not_in_agent_report_headers(self):
+    def test_usage_is_raw_in_finished_states_and_not_in_report_headers(self):
         final = "報告原文\r\nISSUE_REPORT: " + json.dumps({**REPORT, "result": "PARTIAL"})
-        self.control(final=final, token_notifications=[dict(method="thread/tokenUsage/updated", params=dict(
-            threadId=SID, turnId="turn-one", tokenUsage=dict(total=dict(inputTokens=100, cachedInputTokens=60, outputTokens=20))))],
-            usage_result=dict(modelUsage={"fixture-claude": dict(inputTokens=40, cacheReadInputTokens=60,
-                                      cacheCreationInputTokens=10, outputTokens=20, costUSD=0.125)}))
+        codex = dict(method="thread/tokenUsage/updated", params=dict(threadId=SID, turnId="turn-one",
+                    tokenUsage=dict(total=dict(inputTokens=100, cachedInputTokens=60, outputTokens=20))))
+        claude = dict(modelUsage={"fixture-claude": dict(inputTokens=40, cacheReadInputTokens=60,
+                                      cacheCreationInputTokens=10, outputTokens=20, costUSD=0.125)}, total_cost_usd=0.125)
+        self.control(final=final, token_notifications=[codex], usage_result=claude)
         proc, stream = self.start_server("--max-running", "2")
-        self.submit(server_request_row(1, 1))
-        self.submit(server_request_row(2, 2, cli="claude", action="resume", session_id=SID))
-        self.wait_for(lambda: len(self.states("finished")) == 2)
-        self.stop_server(proc, stream)
+        self.submit(server_request_row(1, 1)); self.submit(server_request_row(2, 2, cli="claude", action="resume", session_id=SID))
+        self.wait_for(lambda: len(self.states("finished")) == 2); self.stop_server(proc, stream)
         states = {row["issue"]: row for row in self.states("finished")}
-        codex, claude = states[f"{REPO}#1"]["usage"], states[f"{REPO}#2"]["usage"]
-        self.assertEqual(codex["scope"], "run")
-        self.assertEqual(claude["scope"], "session_cumulative")
         self.assertTrue(all(row["runner_exit"] == 0 for row in states.values()))
-        self.assertIn("Work result: PARTIAL", self.output(stream))
-        for value in (codex, claude):
-            self.assertEqual(value["status"], "reported")
-            self.assertEqual(value["models"][0]["non_cached_input_tokens"], 40)
-            self.assertEqual(value["models"][0]["output_tokens"], 20)
-        self.assertEqual(claude["models"][0]["estimated_cost_usd"], 0.125)
+        self.assertEqual(states[REPO+"#1"]["usage"]["records"][0]["data"], codex["params"])
+        self.assertEqual(states[REPO+"#2"]["usage"]["records"][0]["data"], dict(session_id=SID, **claude))
         reports = [row["body"] for row in self.data()["comments"] if "- Runner request: " in row["body"]]
         self.assertEqual(len(reports), 2)
-        for report in reports:
-            self.assertNotIn("- Tokens:", report)
-            self.assertTrue(report.endswith("\n\n" + final))
+        self.assertTrue(all("- Tokens:" not in body and body.endswith("\n\n"+final) for body in reports))
 
-    def test_missing_usage_still_records_confirmed_end_as_unavailable(self):
-        proc, stream = self.start_server()
-        self.submit(server_request_row())
-        self.wait_for(lambda: len(self.states("finished")) == 1)
-        self.stop_server(proc, stream)
+    def test_codex_child_and_claude_native_tree_values_are_not_reaggregated(self):
+        fixture = SubagentUsage()
+        spawn = fixture.spawn(model="fixture-model"); spawn["params"]["turnId"] = "turn-one"
+        parent = fixture.usage(SID, "turn-one", 100); child = fixture.usage(OTHER, "child-turn", 50)
+        claude = {"shared-model": dict(inputTokens=110, cacheReadInputTokens=30, cacheCreationInputTokens=0, outputTokens=25)}
+        self.control(token_notifications=[parent, child, spawn],
+                     claude_subagents=[dict(type="assistant", message=dict(content=[], usage=dict(input_tokens=999999)))],
+                     usage_result=dict(modelUsage=claude))
+        proc, stream = self.start_server("--max-running", "2")
+        self.submit(server_request_row(1, 1)); self.submit(server_request_row(2, 2, cli="claude"))
+        self.wait_for(lambda: len(self.states("finished")) == 2); self.stop_server(proc, stream)
+        states = {row["issue"]: row for row in self.states("finished")}
+        for row in states.values():
+            self.assertEqual(row["runner_exit"], 0); self.assertTrue(ISSUE.valid_usage(row["usage"]))
+        codex = states[REPO+"#1"]["usage"]["records"]
+        self.assertEqual(len(codex), 2)
+        self.assertEqual(codex[0]["data"], parent["params"]); self.assertEqual(codex[1]["data"], child["params"])
+        self.assertEqual(codex[0]["model"], codex[1]["model"])
+        self.assertEqual(states[REPO+"#2"]["usage"]["records"][0]["data"]["modelUsage"], claude)
+        reports = [row for row in self.data()["comments"] if "- Runner request: " in row["body"]]
+        self.assertEqual(len(reports), 2)
+        self.assertTrue(all("999999" not in row["body"] for row in reports))
+
+    def test_missing_usage_keeps_confirmed_exit_without_fabricated_counts(self):
+        self.control(usage_result={})
+        proc, stream = self.start_server(); self.submit(server_request_row())
+        self.wait_for(lambda: len(self.states("finished")) == 1); self.stop_server(proc, stream)
         row = self.states("finished")[0]
-        self.assertEqual(row["runner_exit"], 0)
-        self.assertEqual(row["usage"]["status"], "unavailable")
-        self.assertEqual(row["usage"]["reason"], "not_reported")
+        self.assertEqual(row["runner_exit"], 0); self.assertEqual(row["usage"], ISSUE.unavailable_usage("codex"))
 
     def test_delayed_requests_survive_poll_clock_advances_without_reexecution(self):
         self.data(lambda row:row.update(advance_comment_clock=True,visible_after_scan={"129":8,"130":8}))

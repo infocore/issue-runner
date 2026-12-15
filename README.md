@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.8のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.9のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -439,7 +439,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.8の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.9の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -523,7 +523,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.8
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.9
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -611,60 +611,96 @@ Codexが当回のthread・turnについて `error` 通知を出しても、モ�
 
 Runnerによる定期取得、追加のモデル要求、外部API連携、認証情報の読取り、常駐監視や永続保存は行いません。表示の有無は作業判定・終了コード・投稿可否を変更せず、利用枠の表示をGitHub報告へ追記しません。確認したい時点の利用枠は、標準CLIの対話画面でCodexの`/status`、Claudeの`/usage`も利用できます。
 
-### 7.6 トークン使用量と概算費用
+### 7.6 CLIから取得した使用量のJSON
 
-標準CLIが返す利用量をメモリ上で保持し、手動・サーバ実行とも終了要約の`Tokens:`行に表示します。サーバ実行では、既存の終了`ISSUE_RUNNER_STATE`の`usage`へJSONで記録します。報告ヘッダへトークン情報は記載しません。既存ヘッダのその他の項目・順序、Agentの最終報告原文、`ISSUE_REPORT`のschemaは変えません。手動実行はSTATEを生成せず、使用量はコンソールだけに表示します。新しいオプション、追加の推論・有料API、利用量取得の定期通信、独自の保存ファイルは不要です。利用枠の残量を示す`Usage:`とは別の情報です。
+Codex・Claude Codeから届いた利用量フィールドを、計算せずに出力します。Runnerはトークン数の合算、親子合算、モデル別集計、resume前後の差分計算、キャッシュ区分の換算、料金計算を行いません。フィールド名・値・欠落・明示的な`null`を、CLIイベントの正規JSONデコード後の状態で保持します。JSONの空白、エスケープ表記、キーの順序を含む通信原文のバイト列を保存する機能ではありません。
 
-| 項目 | Codex | Claude Code |
+終了画面の`Tokens: native CLI values / {...}`と、サーバ実行の終了`ISSUE_RUNNER_STATE`の`usage`に同じ形式を使います。手動実行はコンソール表示だけです。報告ヘッダやAgentの`ISSUE_REPORT`へ使用量を追加せず、Agentの最終報告原文・一回投稿・完全読戻しの契約を維持します。利用枠の残量を示す`Usage:`とは別です。
+
+#### 両CLI共通の外枠
+
+`usage`の全項目は次の2項目で、どちらも必須です。内側の利用量はCLI固有の形式を保ちます。
+
+| 項目 | JSON型・値 | 意味 |
 | --- | --- | --- |
-| 通常入力 | `inputTokens`／`input_tokens`からキャッシュ読取分を引いた`non-cache input` | `inputTokens`／`input_tokens`。キャッシュ読取・作成は別区分 |
-| キャッシュ読取 | `cachedInputTokens`／`cached_input_tokens` | `cacheReadInputTokens`／`cache_read_input_tokens` |
-| キャッシュ作成 | `cacheWriteInputTokens`／`cache_write_input_tokens`。通常入力との課金区分は提供元に従う | `cacheCreationInputTokens`／`cache_creation_input_tokens` |
-| キャッシュ作成の有効期間 | 区別しない | CLIが返す場合に5分・1時間別を表示。いずれもキャッシュ作成総数の内数 |
-| 出力・推論 | 出力数と、取得できた推論の内数 | 出力数と、取得できた思考の内数 |
-| 概算費用 | Runnerで単価を補完・計算しない | モデル別`costUSD`を`CLI estimated cost USD`として表示。価格表不明の値は採用しない |
+| `cli` | `"codex"`、`"claude"`、または`null` | 取得元。CLI種別自体が不明な場合だけ`null` |
+| `records` | 配列 | 当該実行で選択できた最新の利用量レコード。取得できなければ`[]` |
 
-Codexの通知対応経路では、当回のthread・turnが一致する`thread/tokenUsage/updated`の最新累積値を使います。別threadや前turnの値は加算しません。通知受付なしの経路では、正規の終了イベントの`usage`を使います。入力総数はキャッシュ読取を含むため別掲し、推論を出力へ重ねて加算しません。モデル名は設定・要求に基づく暫定的な対応で、実際の課金モデルの確定値ではありません。当回turnでモデル変更が通知された場合はモデル別の帰属を不明とします。対象は親threadのみで、子Agentの使用量を独自に収集・合算しません。
+`records`の各要素は以下の形式です。未定義の外枠項目は使用しません。
 
-Claude Codeは、対象実行に対応する`result.modelUsage`の最新値をモデルごとに保持します。追加通知等で複数のresultが届いても累積値を足し合わせません。子Agent分はCLIが当該フィールドへ含めた範囲で表示します。モデル別の値がなく`result.usage`だけ取得できた場合は、モデル不明・親Agentの当該turn分と明記します。途中のassistantメッセージから出力数を推測しません。
+| 項目 | 必須 | JSON型・意味 |
+| --- | --- | --- |
+| `event` | 必須 | 文字列。Codexは`thread/tokenUsage/updated`、`turn.completed`、`turn.failed`。Claude Codeは`result` |
+| `data` | 必須 | オブジェクト。下表のCLIイベントから利用量に関係するフィールドを複写した値 |
+| `model` | 任意・Codexのみ | CLIのthreadメタデータ、取得できなければ協調ツール応答の`model`値。通知された値をそのまま付記。未取得なら項目自体を省略 |
+| `parent_thread_id` | 任意・Codexのみ | 文字列のUUID。正規の協調ツール応答で照合した親thread ID。親子関係を確認できた子・孫のレコードにだけ付記 |
 
-新規会話は`current run`、resume・`--last`で当回分を分離できない値は`earlier runs may be included`と表示し、当回使用量と断定しません。Codexの通知対応resumeで開始前の同一thread累積値が取得でき、すべての対象カウンタを差分計算できる場合だけ`current run (resume baseline subtracted)`とします。履歴ファイルの独自解析や、基準値取得のための作業再実行は行いません。
+`model`はCLIの設定値・要求値であり、その使用量が特定の課金モデルだけで発生したことを保証しません。モデル切替時もRunnerが値を推測したり、数値を分配したりしません。Claude Codeのモデル名は`data.modelUsage`のネイティブなキーで確認します。
 
-表示例の数値は説明用です。
+#### dataへ転記するフィールド
 
-```text
-🔗 ℹ️ [owner/repo#123] Tokens: CLI-reported, provisional; current run cumulative; main agent and subagents reported by CLI; CLI-reported models
-🔗 ℹ️ [owner/repo#123] Tokens: example-model / non-cache input 1,000 / cache read 5,000 / cache write 200 / output 300 / CLI estimated cost USD 0.012345 (not billed cost)
+| CLI・経路 | `event` | `data`の内容 |
+| --- | --- | --- |
+| Codex・通知対応 | `thread/tokenUsage/updated` | 当該通知の`params`全体。`threadId`、`turnId`、`tokenUsage`を含み、追加のネイティブフィールドも保持 |
+| Codex・通知受付なし | `turn.completed`または`turn.failed` | 終了イベントに存在する`usage`、`thread_id`、`turn_id`だけ。存在しない項目は作らない |
+| Claude Code・両経路 | `result` | 対象実行の結果に存在する`session_id`、`usage`、`modelUsage`、`total_cost_usd`だけ。報告本文や生ログは含めない |
+
+Codexの`tokenUsage`には、CLIが返した`total`、`last`、コンテキスト関連値等をそのまま残します。入力からキャッシュ読取を引かず、推論を出力へ加算せず、作成キャッシュ数の省略もゼロに補いません。同じthreadの複数通知は加算せず、最後に受信した通知へ置き換えます。
+
+当回の親thread・turnに一致する利用量を選択し、再開時に届く以前のturnの再送値を当回応答として採用しません。子・孫は当回の正規`collabAgentToolCall`から親子関係を確認できたthreadだけを選びます。子の利用量がspawn応答より先に届いた場合も、由来の確認後にだけ記録します。親と子が同じモデルでも、異なるthreadのレコードを合算しません。
+
+Claude Codeは対象入力に対応する最新`result`のフィールドをそのまま転記します。`modelUsage`にCLIが含めた親子合計を再計算せず、子メッセージのusageや複数resultを追加しません。`usage`と`modelUsage`も足し合わせません。CLIが`costUSD`や`total_cost_usd`を返した場合はその値を残しますが、Runnerは金額を計算・補正しません。
+
+フィールドの存在と型はCLIの観測値です。`null`、空オブジェクト、追加フィールド、数値型はそのまま残し、未取得値を数値`0`や`null`に補完しません。最終結果がゼロを返した場合も、Runnerが以前の数値に戻す処理はありません。値の妥当性や費用はRunnerから自動認定しません。
+
+#### Codexの例：親子が同じモデルでも別レコード
+
+説明用のID・数値です。親の100と子の50を足した値は作成しません。
+
+```json
+{"cli":"codex","records":[{"event":"thread/tokenUsage/updated","model":"example-model","data":{"threadId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","turnId":"parent-turn","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":60,"outputTokens":20,"reasoningOutputTokens":5},"last":{"inputTokens":30}}}},{"event":"thread/tokenUsage/updated","model":"example-model","parent_thread_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","data":{"threadId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","turnId":"child-turn","tokenUsage":{"total":{"inputTokens":50,"cachedInputTokens":10,"outputTokens":8},"last":{"inputTokens":50}}}}]}
 ```
 
-未取得・不正な項目は`unavailable`とし、ゼロに補完しません。使用量全体がなければ`Tokens: unavailable (not reported by native CLI)`です。中断・異常終了時は最後に取得した値を`partial CLI-reported`として表示できる範囲で残します。異常終了結果が累積値をゼロ化した場合も先行値を保全し、完全な使用量と扱いません。使用量の欠落だけで作業結果・終了コード・投稿可否を変更しません。
+通知受付なしのCodexでは次のようになります。使用量が入力総数なのか当該実行分なのかを独自に変換しません。
 
-トークン数・CLIの概算費用は暫定的な観測値です。子Agentの取得範囲、resumeの過去分、有効期間が未分類のキャッシュ作成、通信失敗時の未受信分等があるため、請求額の保証には使いません。5分・1時間のキャッシュ作成数は合計しても総数に届かない場合があり、欠落をゼロとみなしません。価格の異なる区分は適用する単価と照合し、推論・キャッシュ等の内数を重ねて加算しないでください。定額契約の支払額とAPI単価換算額も別です。Runnerに価格表は内蔵しません。[Codex App Server](https://learn.chatgpt.com/docs/app-server)・[Claudeの費用追跡](https://code.claude.com/docs/en/agent-sdk/cost-tracking)・[モデル別の使用量](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)で提供側の定義を確認できます。
-
-
-サーバの終了STATEは、要求ID・終了値と使用量を同じ一行JSONで記録します。次は説明用の数値です。
-
-```text
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0,"usage":{"status":"reported","source":"native_cli","cli":"claude","scope":"run","coverage":"reported_agent_tree","model_attribution":"reported","provisional":true,"models":[{"model":"example-model","input_total_tokens":6200,"non_cached_input_tokens":1000,"cache_read_input_tokens":5000,"cache_write_input_tokens":200,"cache_write_5m_input_tokens":null,"cache_write_1h_input_tokens":null,"output_tokens":300,"reasoning_output_tokens":null,"estimated_cost_usd":0.012345}]}}
+```json
+{"cli":"codex","records":[{"event":"turn.completed","data":{"usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":20}}}]}
 ```
 
-`usage`の定義は次のとおりです。
+#### Claude Codeの例：ネイティブのモデル別情報を保持
 
-| 項目 | 値と意味 |
-| --- | --- |
-| `status` | `reported`はCLIの正常完了時に取得した値、`partial`は中断・欠落等を含む先行観測値、`unavailable`は取得不能。作業PASSや請求額の確定を意味しない |
-| `scope` | `run`は当回分、`turn`は当該turn分、`session_cumulative`は過去実行を含む可能性のある累積、`unknown`は不明 |
-| `coverage` | `parent_only`は親Agent分、`reported_agent_tree`はCLIが報告した親・子Agent分、`unknown`は不明 |
-| `model_attribution` | `reported`はCLIが返したモデル別集計、`configured_or_requested`は設定・要求モデルへの暫定帰属、`unattributed`／`unknown`は帰属不明 |
-| `source`・`cli`・`provisional` | 取得元`native_cli`、CLI種別、暫定値であること。CLI自体が不明な場合は`null` |
-| `models` | モデルごとのトークン内訳とCLI概算USD。モデル名不明・未取得の数値は`null`。ゼロとは区別する |
-| `reason` | `unavailable`時のみ。`not_started`、`not_reported`、`not_received`、`invalid_metadata`、`metadata_too_large` |
+`modelUsage`と`usage`は別の観測フィールドで、重複し得ます。下記から新しい合計は算出しません。
 
-`input_total_tokens`はキャッシュを含む入力総数、`non_cached_input_tokens`は通常入力です。キャッシュ読取・作成は入力総数の内数であり、推論は出力総数の内数です。取得不能時は`models:[]`とし、未知の使用量をゼロへ補完しません。`runner_exit`・作業判定・報告投稿結果は使用量の有無から推測しません。
+```json
+{"cli":"claude","records":[{"event":"result","data":{"session_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","usage":{"input_tokens":30,"output_tokens":10},"modelUsage":{"example-model":{"inputTokens":100,"cacheReadInputTokens":60,"cacheCreationInputTokens":10,"outputTokens":20,"costUSD":0.0123}},"total_cost_usd":0.0123}}]}
+```
 
-子Runnerは、正規CLIイベントで取得した値を既存の匿名パイプの終了イベントへ載せます。サーバは管理中の子・要求・CLI種別を照合し、同じ終了STATEに一度投稿して全文を読み戻します。通常ログの文字列解析、追加モデル要求、独自DBやファイルは使いません。使用量だけが不正・未着の場合は、その欠落理由を記録し、確認済みの終了値を変更しません。内部の1イベントは最大64KiBで、使用量メタデータが超過した場合は`metadata_too_large`にします。この制約はAgentの報告原文には適用しません。
+#### サーバの終了STATE
 
-終了STATEの送信・読戻しが不明な場合は、使用量を含む同じJSON全体を要求IDで照合し、同じ記録を自動再投稿しません。既存コメントを編集して使用量を追記することもありません。`usage`は任意項目で、付いていない終了STATEも読み取れます。`usage`を含む記録の読取りには、この形式に対応する実体が必要です。更新はサーバと全子Runnerの終端確認後に行い、記録形式を読めない実体へ戻して起動しないでください。
+`ISSUE_RUNNER_STATE:`・半角スペース・改行なしJSONという形式で記録します。`schema_version`は整数`1`、`request_id`は実行要求UUID、`issue`は対象Issue、`runner_exit`はRunnerの終了値です。Agentの作業判定と利用量の有無は別です。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0,"usage":{"cli":"codex","records":[{"event":"turn.completed","data":{"usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":20}}}]}}
+```
+
+取得できなかった場合は、次のように空配列で表します。使用量ゼロ・子Agent不在・全利用量取得済みを意味しません。
+
+```json
+{"cli":"codex","records":[]}
+```
+
+#### 保証範囲
+
+累積値には以前の実行分が含まれる場合があります。`total`と`last`、同じthreadの複数回の値、Claudeの`usage`と`modelUsage`を独立した使用量として重ねて加算しないでください。取得できなかった子threadや、CLIが返さないモデル別・課金区分別の情報をRunnerは推測しません。通知受付なしのCodexでは、標準exec出力から子threadの利用量を取得できない場合があります。
+
+使用量のための追加推論、履歴ファイル解析、子Agentの再開、料金表、定期取得、独自の保存ファイル・DBは不要です。親子関係と最新観測は当回のメモリだけで保持します。使用量の公開前には既存の秘密・制御文字検査とJSON表現可能性の検査を行います。安全に出せないメタデータは本文を引用せず非表示にし、数値を削除・補正して通過させません。使用量だけの不成立を理由にAgent作業や報告投稿を失敗へ変えません。
+
+正規CLIの最終応答の選択、Agent報告原文、一回投稿、全文読戻し、結果不明時の再送禁止は維持します。終了使用量は既存の匿名パイプで管理中の子・要求・CLIへ対応付け、同じ終了STATEに記録します。通常ログの文字列解析は使いません。使用量の形式が解釈できなくても、確認済み終端を未実行へ戻しません。
+
+メタデータの親子関係・観測threadはそれぞれ最大256件、内部終了イベントは最大64KiBです。超過時は数値を切り詰めず、記録可能な範囲または`records:[]`とします。Agentの報告原文の容量制約ではありません。
+
+ネイティブフィールドの定義は[Codex App Server](https://learn.chatgpt.com/docs/app-server)、[Claudeの使用量フィールド](https://code.claude.com/docs/en/agent-sdk/cost-tracking)、[Claudeのモデル別使用量](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)を参照してください。
+
 
 ## 8. 開発・保守
 
@@ -672,7 +708,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 
 - 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。手動実行では追加コメントを取得しません。サーバは構造化コメントの許可済み引数だけを解析し、指示本文は同じ取得経路を使います。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
 - Runnerの端末表示は共通の `🔗`・種別絵文字・`[owner/repo#番号]`・英語で統一します。対象識別情報は当回の呼出経路で受け渡し、永続化しません。CLIの本文・エラー理由は検査後に細い罫線内で元の言語を保ちます。終了要約と安全検査済み報告全文は太い罫線で区切ります。
-- サーバの端末制御は`ServerConsole`へ集約します。標準CLIや手動モードへ固定行を追加しません。子の匿名イベントパイプは固定項目・時刻と通知照合用UUID・SHAだけを運び、CLIへ継承しません。表示の失敗は実行・報告の判定から分離し、欠落した受領を成功へ補いません。
+- サーバの端末制御は`ServerConsole`へ集約します。標準CLIや手動モードへ固定行を追加しません。子の匿名イベントパイプは固定項目・時刻・通知照合用UUIDとSHA・終了使用量を運び、CLIへ継承しません。表示の失敗は実行・報告の判定から分離し、欠落した受領を成功へ補いません。
 - 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、通知受付を使わないCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告にはUTF-8で送信可能な日本語・Markdownを使います。不可視文字や制御文字は警告対象で、本文の送信拒否条件にはしません。端末表示・引数・識別情報の文字検査は別に維持します。不要な不可視文字やANSIエスケープを挿入せず、説明には `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントの正規のJSONデコードで取得した原文を、削除・置換・正規化・改行変換・再生成せず投稿します。

@@ -38,7 +38,8 @@
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
     親CLIの正規イベントでモデル混雑を確認すると当回のRunnerだけを停止する。モデル切替や再実行は行わない。
     利用枠通知が届くと残量とリセット予定を表示し、残量20%・10%・0%で警告する。
-    CLIが返したモデル別トークン内訳を終了表示とサーバ終了STATEへ追加する。取得範囲と欠落を明記し、追加推論は行わない。
+    CLIの使用量フィールドを終了表示とサーバ終了STATEの共通usage JSONへ転記する。
+    Codexの親・子threadは別記し、Claudeのresultはそのまま使う。合算・換算・料金計算は行わない。
     子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
@@ -83,7 +84,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.8"
+VERSION = "0.2.9"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -94,10 +95,6 @@ REPORT_PREFIX = "ISSUE_REPORT: "
 GH_STDERR_BYTE_LIMIT = 24_000
 CLI_STDERR_BYTE_LIMIT = 16_384
 SERVER_EVENT_BYTE_LIMIT = 65_536
-USAGE_METRICS = (("non_cached_input_tokens", "non_cached_input"), ("cache_read_input_tokens", "cache_read"),
-                 ("cache_write_input_tokens", "cache_write"), ("cache_write_5m_input_tokens", "cache_write_5m"),
-                 ("cache_write_1h_input_tokens", "cache_write_1h"), ("output_tokens", "output"),
-                 ("reasoning_output_tokens", "reasoning"), ("estimated_cost_usd", "cost_usd"))
 REPORT_MARKER = re.compile(r" {0,3}(?:>[ \t]*)*ISSUE_REPORT[ \t]*:", re.I)
 REPORT_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 HIDDEN_LINE = "Output hidden for safety"
@@ -563,205 +560,171 @@ def public_metadata(value):
     return valid_cli_value(value) and not has_secret(value)
 
 
-def token_counts(value, cli):
-    """CLIの利用量から数値だけを取り出し、欠落値をゼロで補わない。"""
-    if not isinstance(value, dict):
-        return {}
-    names = (("input", "inputTokens", "input_tokens"),
-             ("cache_read", "cachedInputTokens" if cli == "codex" else "cacheReadInputTokens",
-              "cached_input_tokens" if cli == "codex" else "cache_read_input_tokens"),
-             ("cache_write", "cacheWriteInputTokens" if cli == "codex" else "cacheCreationInputTokens",
-              "cache_write_input_tokens" if cli == "codex" else "cache_creation_input_tokens"),
-             ("output", "outputTokens", "output_tokens"),
-             ("reasoning", "reasoningOutputTokens" if cli == "codex" else "thinkingTokens",
-              "reasoning_output_tokens"))
-    counts = {}
-    for key, camel, snake in names:
-        number = value.get(camel, value.get(snake))
-        if type(number) is int and 0 <= number <= 2**63 - 1:
-            counts[key] = number
-    if cli == "claude":
-        cache = value.get("cache_creation")
-        details = value.get("output_tokens_details")
-        for key, camel, nested, field in (
-                ("cache_write_5m", "cacheCreationEphemeral5mInputTokens", cache, "ephemeral_5m_input_tokens"),
-                ("cache_write_1h", "cacheCreationEphemeral1hInputTokens", cache, "ephemeral_1h_input_tokens"),
-                ("reasoning", "thinkingTokens", details, "thinking_tokens")):
-            number = value.get(camel, nested.get(field) if isinstance(nested, dict) else None)
-            if type(number) is int and 0 <= number <= 2**63 - 1:
-                counts[key] = number
-        number = value.get("costUSD")
-        if (type(number) in (int, float) and 0 <= number <= 1e12 and math.isfinite(number)
-                and value.get("costBasis") != "unknown"):
-            counts["cost_usd"] = number
-    if "reasoning" in counts and "output" in counts and counts["reasoning"] > counts["output"]:
-        del counts["reasoning"]
-    if ("cache_write" in counts
-            and counts.get("cache_write_5m", 0) + counts.get("cache_write_1h", 0) > counts["cache_write"]):
-        counts.pop("cache_write_5m", None)
-        counts.pop("cache_write_1h", None)
-    return counts
-
-
-def collect_token_usage(item, cli, value, *, resumed=False, model=None, baseline=False):
-    """正規イベントの最新累積値を保持し、原報告や実行判定から分離する。"""
-    if cli == "codex":
-        counts = token_counts(value, cli)
-        if baseline:
-            if counts:
-                item["token_baseline"] = counts
-            return
-        if not counts:
-            if item.get("token_usage"):
-                item["token_usage"]["incomplete"] = True
-            return
-        scope = "session cumulative; earlier runs may be included" if resumed else "current run"
-        previous = item.get("token_baseline")
-        if resumed and previous:
-            difference = {key: number - previous[key] for key, number in counts.items()
-                          if key in previous and number >= previous[key]}
-            if difference and all(key in difference for key in counts):
-                counts = difference
-                scope = "current run (resume baseline subtracted)"
-        if "input" in counts and "cache_read" in counts and counts["cache_read"] <= counts["input"]:
-            counts["non_cached_input"] = counts["input"] - counts["cache_read"]
-        label = model or item.get("used_model") or item.get("model")
-        attribution = "configured/requested model; execution model not verified"
-        if item.get("token_model_changed"):
-            label = None
-            attribution = "multiple models; per-model attribution unavailable"
-        models = [(label, counts)]
-        coverage = "parent thread only; subagent usage not aggregated"
-    else:
-        if not isinstance(value, dict):
-            return
-        usage = value.get("modelUsage")
-        models = [(name, token_counts(row, cli)) for name, row in usage.items()] if isinstance(usage, dict) else []
-        models = [(name, row) for name, row in models if row]
-        scope = "CLI cumulative; earlier runs may be included" if resumed else "current run cumulative"
-        coverage = "main agent and subagents reported by CLI"
-        attribution = "CLI-reported models"
-        if not models:
-            counts = token_counts(value.get("usage"), cli)
-            if not counts:
-                if item.get("token_usage"):
-                    item["token_usage"]["incomplete"] = True
-                return
-            models = [(None, counts)]
-            scope, coverage = "current turn only", "main agent only; per-model attribution unavailable"
-        for _, counts in models:
-            if "input" in counts:
-                counts["non_cached_input"] = counts["input"]
-    rows = []
-    for name, counts in models:
-        # モデル名も外部入力であり、使用量の欠落だけで実行・投稿を失敗させない。
-        try:
-            safe = public_metadata(name) and not RAW_REPORT.search(name)
-        except (Refused, ValueError, RecursionError):
-            safe = False
-        rows.append((name if safe else "unattributed model", counts))
-    previous = item.get("token_usage")
-    # 異常終了時のゼロ化された累積結果で、先に受信した使用量を消さない。
-    if (previous and previous["scope"] == scope and previous["coverage"] == coverage
-            and all(not any(row.values()) for _, row in rows)
-            and any(any(row.values()) for _, row in previous["models"])):
-        previous["complete"] = False
-        previous["reset"] = True
-        return
-    item["token_usage"] = dict(models=rows, scope=scope, coverage=coverage, attribution=attribution, complete=False)
-
-
-def token_usage_lines(item):
-    """終了表示用に価格区分別の暫定使用量を返す。"""
-    usage = item.get("token_usage")
-    if not usage:
-        return ["Tokens: unavailable (not reported by native CLI)"] if item.get("launch_started") else []
-    status = "CLI-reported, provisional" if usage["complete"] else "partial CLI-reported, provisional"
-    lines = [f"Tokens: {status}; {usage['scope']}; {usage['coverage']}; {usage['attribution']}"]
-    for name, row in usage["models"]:
-        amount = lambda key: f"{row[key]:,}" if key in row else "unavailable"
-        parts = ["non-cache input " + amount("non_cached_input"), "cache read " + amount("cache_read"),
-                 "cache write " + amount("cache_write"), "output " + amount("output")]
-        if usage["coverage"].startswith("parent thread"):
-            parts.append("input total (includes cache read) " + amount("input"))
-        if "cache_write_5m" in row or "cache_write_1h" in row:
-            parts.extend(("cache write 5m " + amount("cache_write_5m") + " (included in cache write)",
-                          "cache write 1h " + amount("cache_write_1h") + " (included in cache write)"))
-        if "reasoning" in row:
-            parts.append("reasoning " + amount("reasoning") + " (included in output)")
-        if "cost_usd" in row:
-            parts.append(f"CLI estimated cost USD {row['cost_usd']:.6f} (not billed cost)")
-        lines.append("Tokens: " + name + " / " + " / ".join(parts))
-    return lines
-
-
-def unavailable_usage(cli=None, reason="not_reported"):
-    """使用量の欠落をゼロと区別する、本文を含まないJSON記録を返す。"""
-    return dict(status="unavailable", source="native_cli", cli=cli if cli in LABELS else None,
-                scope="unknown", coverage="unknown", model_attribution="unknown", provisional=True,
-                models=[], reason=reason)
+def unavailable_usage(cli=None):
+    """取得していない使用量を、ゼロの値を作らず表す。"""
+    return dict(cli=cli if cli in LABELS else None, records=[])
 
 
 def valid_usage(value):
-    """終了STATE用の使用量を、固定キー・列挙値・安全な数値とモデル名だけに制限する。"""
-    common = {"status", "source", "cli", "scope", "coverage", "model_attribution", "provisional", "models"}
+    """使用量の外枠と公開可能性だけを確認し、数値の意味は解釈しない。"""
     try:
-        if (not isinstance(value, dict) or value.get("source") != "native_cli" or value.get("provisional") is not True
-                or value.get("cli") not in (None, "codex", "claude") or not isinstance(value.get("models"), list)):
+        if (not isinstance(value, dict) or set(value) != {"cli", "records"}
+                or value["cli"] not in (None, "codex", "claude") or not isinstance(value["records"], list)):
             return False
-        if value.get("status") == "unavailable":
-            return (set(value) == common | {"reason"} and value["models"] == []
-                    and value.get("scope") == value.get("coverage") == value.get("model_attribution") == "unknown"
-                    and value["reason"] in ("not_reported", "not_started", "not_received", "invalid_metadata", "metadata_too_large"))
-        if (set(value) != common or value["status"] not in ("reported", "partial") or value["cli"] is None
-                or value["scope"] not in ("run", "turn", "session_cumulative")
-                or value["coverage"] not in ("parent_only", "reported_agent_tree")
-                or value["model_attribution"] not in ("reported", "configured_or_requested", "unattributed")
-                or not value["models"]):
-            return False
-        fields = {name for name, _ in USAGE_METRICS} | {"model", "input_total_tokens"}
-        for row in value["models"]:
-            if (not isinstance(row, dict) or set(row) != fields
-                    or row["model"] is not None and (not public_metadata(row["model"]) or RAW_REPORT.search(row["model"]))):
+        keys = set()
+        for row in value["records"]:
+            if (not isinstance(row, dict) or not {"event", "data"} <= set(row)
+                    or set(row) - {"event", "data", "model", "parent_thread_id"}
+                    or not isinstance(row["data"], dict)):
                 return False
-            for key in fields - {"model"}:
-                number = row[key]
-                if number is None:
-                    continue
-                if key == "estimated_cost_usd":
-                    if type(number) not in (int, float) or not 0 <= number <= 1e12 or not math.isfinite(number):
-                        return False
-                elif type(number) is not int or not 0 <= number <= 2**63 - 1:
+            event, data = row["event"], row["data"]
+            if value["cli"] == "codex" and event == "thread/tokenUsage/updated":
+                if not {"threadId", "turnId", "tokenUsage"} <= set(data):
                     return False
-        return True
-    except (Refused, ValueError, TypeError, KeyError, RecursionError):
+                if not isinstance(data["threadId"], str) or not UUID.fullmatch(data["threadId"]):
+                    return False
+                if not isinstance(data["turnId"], str) or not data["turnId"]:
+                    return False
+                key = data["threadId"]
+            elif value["cli"] == "codex" and event in ("turn.completed", "turn.failed"):
+                if "usage" not in data or set(data) - {"usage", "thread_id", "turn_id"}:
+                    return False
+                key = "native"
+            elif value["cli"] == "claude" and event == "result":
+                if (not set(data) & {"usage", "modelUsage", "total_cost_usd"}
+                        or set(data) - {"session_id", "usage", "modelUsage", "total_cost_usd"}
+                        or set(row) != {"event", "data"}):
+                    return False
+                key = "native"
+            else:
+                return False
+            if key in keys:
+                return False
+            keys.add(key)
+            if "parent_thread_id" in row and (not isinstance(row["parent_thread_id"], str)
+                                               or not UUID.fullmatch(row["parent_thread_id"])):
+                return False
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        text.encode("utf-8")
+        return not (has_secret(text) or control_detail(text) or RAW_REPORT.search(text))
+    except (Refused, ValueError, TypeError, KeyError, RecursionError, UnicodeError):
         return False
 
 
+def collect_token_usage(item, cli, event, *, metadata=None):
+    """正規イベントの利用量フィールドを、そのままの値で最新観測へ置き換える。"""
+    if not isinstance(event, dict) or item.get("token_usage_hidden"):
+        return
+    kind = event.get("method") if cli == "codex" and "method" in event else event.get("type")
+    if cli == "codex" and kind == "thread/tokenUsage/updated":
+        data = event.get("params")
+    else:
+        fields = (("usage", "thread_id", "turn_id") if cli == "codex" else
+                  ("session_id", "usage", "modelUsage", "total_cost_usd"))
+        data = {key: event[key] for key in fields if key in event}
+        if not set(data) & {"usage", "modelUsage", "total_cost_usd"}:
+            item["token_usage"] = unavailable_usage(cli)
+            return
+    row = dict(event=kind, data=data)
+    if metadata:
+        row.update(metadata)
+    usage = item.get("token_usage", unavailable_usage(cli))
+    key = data.get("threadId") if isinstance(data, dict) else None
+    records = [r for r in usage["records"] if key is not None and r["data"].get("threadId") != key]
+    value = dict(cli=cli, records=records + [row])
+    if not valid_usage(value):
+        item["token_usage_hidden"] = True
+        item["token_usage"] = unavailable_usage(cli)
+        return
+    try:
+        item["token_usage"] = copy.deepcopy(value)
+    except RecursionError:
+        item["token_usage_hidden"] = True
+        item["token_usage"] = unavailable_usage(cli)
+
+
+class CodexUsage:
+    """正規の親子関係で子の使用量通知を選び、thread間で合算しない。"""
+
+    def __init__(self):
+        self.observed = {}
+        self.links = {}
+        self.children = {}
+
+    def observe(self, event, root, turn):
+        method, params = event.get("method"), event.get("params", {})
+        if root is None or turn is None or not isinstance(params, dict):
+            return
+        if method == "thread/started":
+            thread = params.get("thread")
+            if (not isinstance(thread, dict) or not isinstance(thread.get("id"), str)
+                    or not UUID.fullmatch(thread["id"]) or "model" not in thread):
+                return
+            if thread["id"] in self.observed or len(self.observed) < 256:
+                self.observed.setdefault(thread["id"], {})["model"] = thread["model"]
+            return
+        thread, current = params.get("threadId"), params.get("turnId")
+        if not isinstance(thread, str) or not UUID.fullmatch(thread) or not isinstance(current, str) or not current:
+            return
+        if method == "item/completed":
+            row = params.get("item")
+            if (not isinstance(row, dict) or row.get("type") != "collabAgentToolCall"
+                    or row.get("senderThreadId") != thread or row.get("status") != "completed"
+                    or row.get("tool") not in ("spawnAgent", "resumeAgent", "sendInput", "sendMessage", "followupTask")
+                    or thread == root and current != turn or not isinstance(row.get("receiverThreadIds"), list)):
+                return
+            for child in row["receiverThreadIds"]:
+                if not isinstance(child, str) or not UUID.fullmatch(child) or child in (root, thread):
+                    continue
+                key = (thread, child)
+                if key not in self.links and len(self.links) >= 256:
+                    continue
+                link = dict(parent_thread_id=thread)
+                if "model" in row:
+                    link["model"] = row["model"]
+                self.links.setdefault(key, link)
+            # spawn完了より先に届いた子の通知も、由来の確認後にだけ採用する。
+            changed = True
+            while changed:
+                changed = False
+                for (_, child), link in self.links.items():
+                    if child not in self.children and (link["parent_thread_id"] == root or link["parent_thread_id"] in self.children):
+                        self.children[child] = link
+                        changed = True
+        elif method == "thread/tokenUsage/updated" and thread != root:
+            if thread in self.observed or len(self.observed) < 256:
+                self.observed.setdefault(thread, {})["event"] = event
+
+    def finish(self, item):
+        for child, link in self.children.items():
+            observed = self.observed.get(child, {})
+            if "event" not in observed:
+                continue
+            metadata = dict(link)
+            if "model" in observed:
+                metadata["model"] = observed["model"]
+            collect_token_usage(item, "codex", observed["event"], metadata=metadata)
+
+
 def usage_record(item, cli):
-    """既存の観測値を、サーバの終了STATEに載せる共通JSONへ変換する。"""
+    """CLIの観測値を共通の外枠に載せ、欠落や不正なメタデータで実行を止めない。"""
+    value = item.get("token_usage", unavailable_usage(cli))
+    try:
+        return copy.deepcopy(value) if valid_usage(value) and value["cli"] == cli else unavailable_usage(cli)
+    except RecursionError:
+        return unavailable_usage(cli)
+
+
+def token_usage_lines(item):
+    """計算や換算をせず、端末用JSONとして観測値を表示する。"""
     usage = item.get("token_usage")
-    if not usage:
-        return unavailable_usage(cli, "not_reported" if item.get("launch_started") else "not_started")
-    scope = usage["scope"]
-    scope = "run" if scope.startswith("current run") else "turn" if scope == "current turn only" else "session_cumulative"
-    attribution = usage["attribution"]
-    attribution = ("reported" if attribution == "CLI-reported models" else "unattributed"
-                   if "unavailable" in attribution else "configured_or_requested")
-    record = dict(status="reported" if usage["complete"] else "partial", source="native_cli", cli=cli,
-                  scope=scope, coverage="parent_only" if usage["coverage"].startswith(("parent thread", "main agent only")) else "reported_agent_tree",
-                  model_attribution=attribution, provisional=True, models=[])
-    for model, counts in usage["models"]:
-        row = {key: counts.get(name) for key, name in USAGE_METRICS}
-        total = (counts.get("input") if cli == "codex" else
-                 sum(counts[key] for key in ("input", "cache_read", "cache_write"))
-                 if all(key in counts for key in ("input", "cache_read", "cache_write")) else None)
-        row.update(model=None if model == "unattributed model" else model,
-                   input_total_tokens=total if type(total) is int and 0 <= total <= 2**63 - 1 else None)
-        record["models"].append(row)
-    if all(row["model"] is None for row in record["models"]):
-        record["model_attribution"] = "unattributed"
-    return record if valid_usage(record) else unavailable_usage(cli, "invalid_metadata")
+    if item.get("token_usage_hidden"):
+        return ["Tokens: unavailable (unsafe or invalid native metadata)"]
+    if not usage or not usage["records"]:
+        return ["Tokens: unavailable (not reported by native CLI)"] if item.get("launch_started") else []
+    if not valid_usage(usage):
+        return ["Tokens: unavailable (unsafe or invalid native metadata)"]
+    return ["Tokens: native CLI values / " + json.dumps(usage, ensure_ascii=True, separators=(",", ":"))]
 
 
 def color(value, tone):
@@ -1261,7 +1224,9 @@ def parse_args(argv):
                            "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"
                            "Subagent messages do not acknowledge Runner input or supply the parent run's final report.\n"
                            "CLI-reported tokens appear at exit and in server finished STATE usage JSON, never in the report header.\n"
-                           "Usage is provisional; resume totals may include earlier runs. Missing usage never blocks publication.\n"
+                           "Both CLIs share usage {cli,records}; each record preserves native fields in data.\n"
+                           "Codex parent/child threads stay separate; Claude result usage is copied without reaggregation.\n"
+                           "No totals, resume subtraction, token conversion or price calculation; missing usage never blocks publication.\n"
                            "If posting is uncertain, check the Issue before resending.\n"
                            "Server: Linux, one OS user/repository, foreground; interval minimum 30 seconds, default 60 seconds.\n"
                            "Requests and state records must be posted by the authenticated gh user.\n"
@@ -1438,7 +1403,7 @@ def handle_event(item, event, options):
             item.pop("final", None)
         if options.cli == "codex":
             if item["response_valid"]:
-                collect_token_usage(item, "codex", event.get("usage"), resumed=bool(options.resume or options.last))
+                collect_token_usage(item, "codex", event)
             if kind == "turn.failed":
                 item["event_failure"] = "turn failure reported (turn.failed)"
         else:
@@ -1447,7 +1412,7 @@ def handle_event(item, event, options):
                 item.pop("final", None)
                 raise Refused("Claude Code final response and start session ID mismatch")
             if item["response_valid"]:
-                collect_token_usage(item, "claude", event, resumed=bool(options.resume or options.last))
+                collect_token_usage(item, "claude", event)
             subtype, is_error = event.get("subtype"), event.get("is_error")
             result = event.get("result")
             if (not isinstance(result, str) or not isinstance(subtype, str) or type(is_error) is not bool
@@ -1927,6 +1892,7 @@ def execute_updates(options, item, target, executable, source):
     reader = None
     selector = selectors.DefaultSelector()
     outgoing = bytearray()
+    metrics = CodexUsage()
 
     def send(value):
         was_empty = not outgoing
@@ -2135,7 +2101,7 @@ def execute_updates(options, item, target, executable, source):
                                 if options.resume and sid != options.resume:
                                     raise Refused("Resume session mismatch")
                                 item["session_id"] = sid
-                                item["token_model"] = result.get("model")
+                                item["token_model_metadata"] = {key: result[key] for key in ("model",) if key in result}
                                 params = dict(threadId=sid, input=[dict(type="text", text=prompt)])
                                 if options.effort is not None:
                                     params["effort"] = options.effort
@@ -2160,20 +2126,10 @@ def execute_updates(options, item, target, executable, source):
                                           + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                         if method == "account/rateLimits/updated":
                             display_rate_limits(item, options.cli, params.get("rateLimits"), issue=issue)
-                        if method == "thread/tokenUsage/updated":
-                            usage = params.get("tokenUsage")
-                            own_turn = sid is not None and params.get("threadId") == sid and turn_id is not None and params.get("turnId") == turn_id
-                            baseline = (options.resume is not None and sid is None and "thread" in rpc.values()
-                                        and params.get("threadId") == options.resume)
-                            if isinstance(usage, dict) and (own_turn or baseline):
-                                collect_token_usage(item, "codex", usage.get("total"), resumed=bool(options.resume),
-                                                    model=item.get("token_model"), baseline=baseline)
-                        elif (method == "model/rerouted" and sid is not None and turn_id is not None
-                              and params.get("threadId") == sid and params.get("turnId") == turn_id):
-                            item["token_model_changed"] = True
-                            if item.get("token_usage"):
-                                item["token_usage"]["models"] = [("unattributed model", row) for _, row in item["token_usage"]["models"]]
-                                item["token_usage"]["attribution"] = "multiple models; per-model attribution unavailable"
+                        metrics.observe(event, sid, turn_id)
+                        if (method == "thread/tokenUsage/updated" and sid is not None and turn_id is not None
+                                and params.get("threadId") == sid and params.get("turnId") == turn_id):
+                            collect_token_usage(item, "codex", event, metadata=item.get("token_model_metadata"))
                         if not codex_parent_notification(event, sid, rpc=rpc, expected_turn=turn_id):
                             scoped = params.get("threadId") is None or sid is not None and params.get("threadId") == sid
                             if scoped:
@@ -2324,7 +2280,7 @@ def execute_updates(options, item, target, executable, source):
                                 item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
                             if ids is None:
                                 continue
-                            collect_token_usage(item, "claude", event, resumed=bool(options.resume))
+                            collect_token_usage(item, "claude", event)
                             shut_reception()
                             if failed:
                                 raise Refused("Claude Code reported execution failure ("
@@ -2346,6 +2302,8 @@ def execute_updates(options, item, target, executable, source):
                                 proc.stdin.close()
         # プロトコルEOFだけを正常終了として上で回収する。
     finally:
+        if options.cli == "codex":
+            metrics.finish(item)
         for connection in clients:
             connection.close()
         selector.close()
@@ -2548,7 +2506,7 @@ STATE_PREFIX = "ISSUE_RUNNER_STATE:"
 
 
 def server_display_event(options, event, item=None, outcome=None, *, receipt=None):
-    """固定イベントと受領照合用の識別子だけを匿名パイプへ渡す。"""
+    """固定イベント・受領識別子・終了使用量を匿名パイプへ渡す。"""
     descriptor = getattr(options, "server_event_fd", None)
     if descriptor is None:
         return
@@ -2567,7 +2525,7 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
     try:
         raw = json.dumps(row, ensure_ascii=True, allow_nan=False).encode() + b"\n"
         if len(raw) > SERVER_EVENT_BYTE_LIMIT and event == "ended":
-            row["usage"] = unavailable_usage(getattr(options, "cli", None), "metadata_too_large")
+            row["usage"] = unavailable_usage(getattr(options, "cli", None))
             raw = json.dumps(row, ensure_ascii=True).encode() + b"\n"
         while raw:
             count = os.write(descriptor, raw)
@@ -3071,11 +3029,7 @@ class ServerIndex:
                 elif (set(row) not in (common | {"runner_exit"}, common | {"runner_exit", "usage"})
                       or type(row["runner_exit"]) is not int):
                     raise ValueError()
-                elif "usage" in row:
-                    known_cli = self.request_rows.get(rid, {}).get("cli")
-                    if (not valid_usage(row["usage"])
-                            or known_cli and row["usage"]["cli"] not in (None, known_cli)):
-                        raise ValueError()
+                # 使用量の形式が利用不能でも、照合済み終端を未実行へ戻さない。
             self.ended.add(rid)
         else:
             raise ValueError()
@@ -3521,7 +3475,7 @@ class IssueServer:
                                                 pass_fds=(event_write,),
                                                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
                     except OSError:
-                        self.record(request, "finished", runner_exit=2, usage=unavailable_usage(request["cli"], "not_started"))
+                        self.record(request, "finished", runner_exit=2, usage=unavailable_usage(request["cli"]))
                         raise Refused("Cannot start the Runner worker") from None
                     channel = os.fdopen(event_read, "rb", buffering=0)
                     self.running[rid] = dict(proc=proc, request=request, buffer=b"", channel=channel,
@@ -3604,7 +3558,7 @@ class IssueServer:
             row = dict(schema_version=1, request_id=rid, issue=worker["request"]["issue"], state="finished", runner_exit=code)
             end = worker["end"]
             row["usage"] = (end["usage"] if end and not worker["event_invalid"] and end["exit"] == code and "usage" in end
-                            else unavailable_usage(worker["request"]["cli"], "not_received"))
+                            else unavailable_usage(worker["request"]["cli"]))
             self.pending_ends[rid] = dict(request=worker["request"], row=row, attempted=False, progress={}, check_at=0)
         self.record_ends()
 
@@ -3691,9 +3645,8 @@ class IssueServer:
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
                       and row["cli"] in ("PASS", "FAIL") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
                       and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
-                    if "usage" in row and (not valid_usage(row["usage"])
-                                            or row["usage"]["cli"] not in (None, worker["request"]["cli"])):
-                        row["usage"] = unavailable_usage(worker["request"]["cli"], "invalid_metadata")
+                    if "usage" in row and (not valid_usage(row["usage"]) or row["usage"]["cli"] != worker["request"]["cli"]):
+                        row["usage"] = unavailable_usage(worker["request"]["cli"])
                     if worker["end"] is not None and worker["end"] != row:
                         raise ValueError()
                     worker["end"] = row
@@ -3832,8 +3785,6 @@ def main(argv=None):
                 execute_updates(options, item, target, executable, source)
             else:
                 execute_cli(options, item, target, args, source + REPORT_CONTRACT, final_path)
-        if item.get("token_usage") and not (item["token_usage"].get("reset") or item["token_usage"].get("incomplete")):
-            item["token_usage"]["complete"] = item["execution_result"] == "PASS"
         item["seconds"] = time.monotonic() - clock
         item["stage"] = "Current response validation"
         if item.get("stream_error"):
