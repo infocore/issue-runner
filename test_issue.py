@@ -1175,7 +1175,6 @@ class Integration(Fixture):
                                 "- Requested effort: high"]
                     if cli == "claude":
                         expected.append("- Observed model: claude-opus-4-20250514")
-                    expected.append("- Tokens: unavailable (not reported by native CLI)")
                     self.assertEqual(lines, expected)
                     self.assertIn("GitHub report: posted and verified", out)
                     calls = self.calls()[before:]
@@ -2816,7 +2815,7 @@ class TokenUsage(unittest.TestCase):
         self.assertNotIn("cache_write_1h", row)
         self.assertEqual(row["cache_write"], 3)
 
-    def test_header_addition_preserves_existing_fields_and_exact_original(self):
+    def test_usage_is_excluded_from_header_without_changing_original(self):
         options = SimpleNamespace(cli="codex", number=1, request_id=None)
         final = "日本語\r\nISSUE_REPORT: " + json.dumps(REPORT)
         item = dict(work_result="PASS", seconds=2, exit_code=0, session_id=SID, final=final, launch_started=True)
@@ -2824,10 +2823,10 @@ class TokenUsage(unittest.TestCase):
         before = ISSUE.markdown_comment(options, item, target)
         ISSUE.collect_token_usage(item, "codex", dict(input_tokens=100, cached_input_tokens=60, output_tokens=20))
         after = ISSUE.markdown_comment(options, item, target)
-        self.assertEqual(before.split("- Tokens:")[0], after.split("- Tokens:")[0])
+        self.assertEqual(before, after)
         self.assertTrue(after.endswith("\n\n" + final))
         self.assertEqual(after.count("ISSUE_REPORT:"), 1)
-        self.assertIn("- Tokens:", after)
+        self.assertNotIn("- Tokens:", after)
 
 
 class TokenUsageExecution(Fixture):
@@ -2842,7 +2841,7 @@ class TokenUsageExecution(Fixture):
         self.assertIn("CLI-reported, provisional; current run", output)
         posted = (self.base / "posted.txt").read_text()
         self.assertTrue(posted.endswith("実施内容\nISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)))
-        self.assertIn("- Tokens: fixture-model", posted)
+        self.assertNotIn("- Tokens:", posted)
         self.assertEqual(len(self.posts()), 1)
 
     def test_claude_native_multiple_models_and_resume_scope(self):
@@ -2891,7 +2890,7 @@ class TokenUsageExecution(Fixture):
         output = self.finish_updates(proc, stream)
         self.assertIn("Tokens: fixture-model / non-cache input 42", output)
         self.assertIn("CLI estimated cost USD 0.025000", output)
-        self.assertIn("- Tokens:", (self.base / "posted.txt").read_text())
+        self.assertNotIn("- Tokens:", (self.base / "posted.txt").read_text())
 
     def test_optional_invalid_usage_does_not_block_successful_report(self):
         self.control(terminal=dict(modelUsage={"password=synthetic-private-value": dict(inputTokens=True, outputTokens=-1)}))
@@ -3435,6 +3434,52 @@ class ServerDisplay(unittest.TestCase):
         console.event(148,"Ended PARTIAL","18:20",150)
         self.assertIn("18:20 #148 Ended PARTIAL",console.line(80))
         self.assertNotIn("@",console.line(80))
+
+    def test_fixed_event_date_appears_only_at_day_changes_and_survives_redraw(self):
+        console, _ = self.console(); console.enabled = False
+        console.event(1, "Started", "2026-12-15 23:58", 1)
+        console.event(1, "Ended PASS", "2026-12-16 00:01", 2)
+        console.event(2, "Started", "2026-12-16 00:02", 3)
+        expected = "23:58 #1 Started -> 12/16 00:01 #1 Ended PASS -> 00:02 #2 Started"
+        self.assertEqual(console.line(100), expected)
+        with mock.patch.object(ISSUE, "console_time", return_value="2027-01-01 12:00:00 JST"):
+            self.assertEqual(console.line(100), expected)
+            self.assertEqual(console.line(24), "00:02 #2 Started")
+        console.event(2, "Ended PASS", "2027-01-01 00:03", 4)
+        self.assertIn("01/01 00:03 #2 Ended PASS", console.line(150))
+
+    def test_delayed_fixed_event_keeps_date_boundary_in_monotonic_order(self):
+        console, _ = self.console(); console.enabled = False
+        console.event(2, "Started", "2026-12-16 00:02", 3)
+        console.event(1, "Started", "2026-12-15 23:59", 1)
+        console.event(1, "Ended PASS", "2026-12-16 00:01", 2)
+        self.assertEqual(console.line(120),
+                         "23:59 #1 Started -> 12/16 00:01 #1 Ended PASS -> 00:02 #2 Started")
+
+    def test_fixed_event_day_boundary_is_preserved_when_memory_discards_old_events(self):
+        console, _ = self.console(); console.enabled = False
+        console.event(1, "Started", "2026-12-15 23:59", 1)
+        for number in range(2, 66):
+            console.event(number, "Started", "2026-12-16 00:00", number)
+        self.assertEqual(len(console.events), 64)
+        self.assertTrue(console.line(10000).startswith("12/16 00:00 #2 Started"))
+        console.event(66, "Started", "2026-12-16 00:01", 66)
+        self.assertTrue(console.line(10000).startswith("00:00 #3 Started"))
+
+    def test_child_fixed_events_keep_validated_occurrence_dates(self):
+        server = ISSUE.IssueServer(SimpleNamespace(), ISSUE.Workspace(REPO, "/tmp", False), None, None)
+        self.addCleanup(server.selector.close)
+        console, _ = self.console(); console.enabled = False; server.console = console
+        for number, stamp in ((1, "2026-12-31 23:59"), (2, "2027-01-01 00:01")):
+            worker = dict(request=server_request_row(number, number), event_buffer=b"", started=False, end=None, event_invalid=False)
+            row = dict(event="started", time=stamp, at=number)
+            server.display_events(worker, json.dumps(row).encode() + b"\n")
+            self.assertFalse(worker["event_invalid"])
+        self.assertEqual(console.line(100), "23:59 #1 Started -> 01/01 00:01 #2 Started")
+        worker = dict(request=server_request_row(), event_buffer=b"", started=False, end=None, event_invalid=False)
+        server.display_events(worker, json.dumps(dict(event="started", time="2026-02-30 00:01", at=3)).encode() + b"\n")
+        self.assertTrue(worker["event_invalid"])
+        self.assertEqual(len(console.events), 2)
 
     def test_resize_keeps_fixed_row_and_recovers_from_small_terminal(self):
         console,stream=self.console()
@@ -4172,6 +4217,142 @@ class ExecutionEndRecords(unittest.TestCase):
         self.assertEqual(progress["phase"],"readback")
 
 
+class UsageState(unittest.TestCase):
+    """使用量JSONの受渡し・記録・読戻しと、欠落時の終端独立性を検証する。"""
+    server = ExecutionEndRecords.server
+    collect = ExecutionEndRecords.collect
+
+    def usage(self, cli="codex", resumed=False):
+        item = dict(model="fixture-model", launch_started=True)
+        value = (dict(input_tokens=100, cached_input_tokens=60, output_tokens=20, reasoning_output_tokens=5)
+                 if cli == "codex" else dict(modelUsage={"fixture-model": dict(inputTokens=40, cacheReadInputTokens=60,
+                     cacheCreationInputTokens=10, cacheCreationEphemeral5mInputTokens=10, outputTokens=20, costUSD=0.125)}))
+        ISSUE.collect_token_usage(item, cli, value, resumed=resumed)
+        item["token_usage"]["complete"] = True
+        return ISSUE.usage_record(item, cli)
+
+    def test_json_categories_scopes_and_unknown_values(self):
+        for cli in ("codex", "claude"):
+            row = self.usage(cli, resumed=True)
+            self.assertTrue(ISSUE.valid_usage(row))
+            self.assertEqual(row["scope"], "session_cumulative")
+            self.assertIs(row["provisional"], True)
+            counts = row["models"][0]
+            self.assertEqual(counts["non_cached_input_tokens"], 40)
+            self.assertEqual(counts["cache_read_input_tokens"], 60)
+            self.assertEqual(counts["input_total_tokens"], 100 if cli == "codex" else 110)
+            self.assertEqual(counts["output_tokens"], 20)
+            if cli == "codex":
+                self.assertIsNone(counts["estimated_cost_usd"])
+                self.assertIsNone(counts["cache_write_input_tokens"])
+                self.assertEqual(row["coverage"], "parent_only")
+            else:
+                self.assertEqual(counts["estimated_cost_usd"], 0.125)
+                self.assertEqual(counts["cache_write_5m_input_tokens"], 10)
+                self.assertEqual(row["coverage"], "reported_agent_tree")
+        missing = ISSUE.usage_record(dict(launch_started=True), "codex")
+        self.assertEqual((missing["status"], missing["models"]), ("unavailable", []))
+        self.assertTrue(ISSUE.valid_usage(missing))
+
+    def test_finished_states_read_usage_and_records_without_usage(self):
+        for with_usage in (False, True):
+            server = self.server(); rid = next(iter(server.running))
+            row = dict(schema_version=1, request_id=rid, issue=f"{REPO}#1", state="finished", runner_exit=0)
+            if with_usage:
+                row["usage"] = self.usage()
+            server.index.state(row)
+            self.assertIn(rid, server.index.ended)
+
+    def test_invalid_json_usage_is_rejected_before_posting(self):
+        for key, value in (("non_cached_input_tokens", True), ("output_tokens", -1),
+                           ("estimated_cost_usd", float("nan")), ("model", SECRET_VALUES[0]), ("model", "fixture\x1b")):
+            row = self.usage(); row["models"][0][key] = value
+            self.assertFalse(ISSUE.valid_usage(row))
+            api = ISSUE.ServerAPI(ISSUE.Workspace(REPO, "/tmp", False))
+            with mock.patch.object(api, "request") as request, self.assertRaises(ISSUE.Refused):
+                api.record(dict(issue=f"{REPO}#1", usage=row))
+            request.assert_not_called()
+
+    def test_state_usage_is_bound_to_execution_cli_and_not_other_states(self):
+        server = self.server(); rid = next(iter(server.running))
+        request = server.running[rid]["request"]
+        server.index.request_rows[rid] = request
+        row = dict(schema_version=1, request_id=rid, issue=request["issue"], state="finished", runner_exit=0,
+                   usage=self.usage("claude"))
+        with self.assertRaises(ValueError): server.index.state(row)
+        self.assertNotIn(rid, server.index.ended)
+        prepared = {**server.index.prepared[rid], "usage": self.usage()}
+        with self.assertRaises(ValueError): server.index.state(prepared)
+        resolved = dict(schema_version=1, request_id=rid, issue=request["issue"], state="resolved", usage=self.usage())
+        with self.assertRaises(ValueError): server.index.state(resolved)
+        row["usage"] = self.usage()
+        server.index.state(row)
+        self.assertIn(rid, server.index.ended)
+
+    def test_invalid_or_foreign_child_usage_cannot_invalidate_confirmed_end(self):
+        for value in ({"private": SECRET_VALUES[0]}, self.usage("claude")):
+            server = self.server(); rid, worker = next(iter(server.running.items()))
+            worker.update(event_buffer=b"", started=True)
+            row = dict(event="ended", at=1, time="2026-12-15 12:00", work="PASS", cli="PASS",
+                       posting="SUCCESS", launched=True, valid=True, exit=0, usage=value)
+            server.display_events(worker, json.dumps(row).encode() + b"\n")
+            self.assertFalse(worker["event_invalid"])
+            self.assertEqual(worker["end"]["usage"]["reason"], "invalid_metadata")
+            saved = []
+            with mock.patch.object(server.api, "record", side_effect=lambda record, **kw: saved.append(record)):
+                self.collect(server)
+            self.assertEqual(saved[0]["runner_exit"], 0)
+            self.assertEqual(saved[0]["usage"]["reason"], "invalid_metadata")
+            self.assertIn(rid, server.index.ended)
+
+    def test_usage_state_unknown_post_is_reconciled_without_reposting(self):
+        server = self.server(); rid, worker = next(iter(server.running.items()))
+        worker["end"] = dict(exit=0, usage=self.usage())
+        saved = []
+        def lost(row, *, progress):
+            saved.append(row); progress["phase"] = "post"
+            raise ISSUE.Refused("response lost")
+        with mock.patch.object(server.api, "record", side_effect=lost) as post:
+            self.collect(server)
+            expected = saved[0]
+            wrong = json.loads(json.dumps(expected)); wrong["usage"]["models"][0]["output_tokens"] += 1
+            with mock.patch.object(server.api, "comments", return_value=([server_comment(wrong, state=True)], 0)):
+                server.pending_ends[rid]["check_at"] = 0
+                self.collect(server)
+            self.assertIn(rid, server.pending_ends)
+            with mock.patch.object(server.api, "comments", return_value=([server_comment(expected, state=True)], 0)):
+                server.pending_ends[rid]["check_at"] = 0
+                self.collect(server)
+            self.assertEqual(post.call_count, 1)
+        self.assertNotIn(rid, server.pending_ends)
+        self.assertEqual(expected["usage"], worker["end"]["usage"])
+
+    def test_usage_frame_partial_writes_preserve_exact_json(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        item = dict(work_result="PASS", posting="SUCCESS", execution_result="PASS", launch_started=True,
+                    model="fixture-model")
+        ISSUE.collect_token_usage(item, "codex", dict(input_tokens=100, cached_input_tokens=60, output_tokens=20))
+        real_write = os.write
+        with mock.patch.object(ISSUE.os, "write", side_effect=lambda fd, data: real_write(fd, data[:17])):
+            ISSUE.server_display_event(SimpleNamespace(server_event_fd=write, cli="codex"), "ended", item, 0)
+        row = json.loads(os.read(read, 4096))
+        self.assertEqual(row["usage"], ISSUE.usage_record(item, "codex"))
+        self.assertEqual(row["exit"], 0)
+
+    def test_oversized_usage_is_explicitly_unavailable_without_losing_end(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        item = dict(work_result="PASS", posting="SUCCESS", execution_result="PASS", launch_started=True,
+                    token_usage=dict(models=[("fixture-" + str(n).ljust(190, "x"), dict(input=1, output=1)) for n in range(400)],
+                                     scope="current run", coverage="parent thread only", attribution="configured model", complete=True))
+        ISSUE.server_display_event(SimpleNamespace(server_event_fd=write, cli="codex"), "ended", item, 0)
+        row = json.loads(os.read(read, 4096))
+        self.assertEqual(row["usage"]["reason"], "metadata_too_large")
+        self.assertEqual(row["exit"], 0)
+        self.assertEqual(row["usage"]["models"], [])
+
+
 class NotificationReceipts(unittest.TestCase):
     server = PendingControls.server
     control = PendingControls.control
@@ -4502,6 +4683,66 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
                 self.assertEqual(exits[good["request_id"]],0)
                 self.assertIn("Model capacity unavailable",self.output(out))
         self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),4)
+
+    def test_server_dates_use_local_zone_without_changing_api_boundary(self):
+        from urllib.parse import parse_qs, urlsplit
+        for zone, expected in (("Asia/Tokyo", "2026-12-09 08:59:59 JST"),
+                               ("UTC", "2026-12-08 23:59:59 UTC"),
+                               ("America/Los_Angeles", "2026-12-08 15:59:59 PST")):
+            with self.subTest(zone=zone):
+                self.env["TZ"] = zone
+                before = len(self.calls())
+                proc, stream = self.start_server()
+                self.wait_for(lambda: any("since=" in a for row in self.calls()[before:]
+                                          if row["tool"] == "gh" for a in row["args"]))
+                self.stop_server(proc, stream)
+                output = self.output(stream)
+                self.assertIn("monitoring updates since " + expected, output)
+                self.assertNotIn("monitoring updates since 2026-12-08T23:59:59Z", output)
+                queries = [parse_qs(urlsplit(arg).query) for row in self.calls()[before:]
+                           if row["tool"] == "gh" for arg in row["args"]
+                           if arg.startswith(f"/repos/{REPO}/issues/comments?") and "since=" in arg]
+                self.assertTrue(queries)
+                self.assertTrue(all(q["since"] == ["2026-12-08T23:59:59Z"] for q in queries))
+                self.assertFalse(self.launches())
+
+    def test_usage_is_in_each_finished_state_and_not_in_agent_report_headers(self):
+        final = "報告原文\r\nISSUE_REPORT: " + json.dumps({**REPORT, "result": "PARTIAL"})
+        self.control(final=final, token_notifications=[dict(method="thread/tokenUsage/updated", params=dict(
+            threadId=SID, turnId="turn-one", tokenUsage=dict(total=dict(inputTokens=100, cachedInputTokens=60, outputTokens=20))))],
+            usage_result=dict(modelUsage={"fixture-claude": dict(inputTokens=40, cacheReadInputTokens=60,
+                                      cacheCreationInputTokens=10, outputTokens=20, costUSD=0.125)}))
+        proc, stream = self.start_server("--max-running", "2")
+        self.submit(server_request_row(1, 1))
+        self.submit(server_request_row(2, 2, cli="claude", action="resume", session_id=SID))
+        self.wait_for(lambda: len(self.states("finished")) == 2)
+        self.stop_server(proc, stream)
+        states = {row["issue"]: row for row in self.states("finished")}
+        codex, claude = states[f"{REPO}#1"]["usage"], states[f"{REPO}#2"]["usage"]
+        self.assertEqual(codex["scope"], "run")
+        self.assertEqual(claude["scope"], "session_cumulative")
+        self.assertTrue(all(row["runner_exit"] == 0 for row in states.values()))
+        self.assertIn("Work result: PARTIAL", self.output(stream))
+        for value in (codex, claude):
+            self.assertEqual(value["status"], "reported")
+            self.assertEqual(value["models"][0]["non_cached_input_tokens"], 40)
+            self.assertEqual(value["models"][0]["output_tokens"], 20)
+        self.assertEqual(claude["models"][0]["estimated_cost_usd"], 0.125)
+        reports = [row["body"] for row in self.data()["comments"] if "- Runner request: " in row["body"]]
+        self.assertEqual(len(reports), 2)
+        for report in reports:
+            self.assertNotIn("- Tokens:", report)
+            self.assertTrue(report.endswith("\n\n" + final))
+
+    def test_missing_usage_still_records_confirmed_end_as_unavailable(self):
+        proc, stream = self.start_server()
+        self.submit(server_request_row())
+        self.wait_for(lambda: len(self.states("finished")) == 1)
+        self.stop_server(proc, stream)
+        row = self.states("finished")[0]
+        self.assertEqual(row["runner_exit"], 0)
+        self.assertEqual(row["usage"]["status"], "unavailable")
+        self.assertEqual(row["usage"]["reason"], "not_reported")
 
     def test_delayed_requests_survive_poll_clock_advances_without_reexecution(self):
         self.data(lambda row:row.update(advance_comment_clock=True,visible_after_scan={"129":8,"130":8}))

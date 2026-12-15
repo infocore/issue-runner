@@ -38,7 +38,7 @@
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
     親CLIの正規イベントでモデル混雑を確認すると当回のRunnerだけを停止する。モデル切替や再実行は行わない。
     利用枠通知が届くと残量とリセット予定を表示し、残量20%・10%・0%で警告する。
-    CLIが返したモデル別トークン内訳を終了表示と報告ヘッダへ追加する。取得範囲と欠落を明記し、追加推論は行わない。
+    CLIが返したモデル別トークン内訳を終了表示とサーバ終了STATEへ追加する。取得範囲と欠落を明記し、追加推論は行わない。
     子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
@@ -83,7 +83,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -93,6 +93,11 @@ RAW_REPORT = re.compile(r'(?i)ISSUE_REPORT\s*:|["\\]+schema_version["\\]+\s*:')
 REPORT_PREFIX = "ISSUE_REPORT: "
 GH_STDERR_BYTE_LIMIT = 24_000
 CLI_STDERR_BYTE_LIMIT = 16_384
+SERVER_EVENT_BYTE_LIMIT = 65_536
+USAGE_METRICS = (("non_cached_input_tokens", "non_cached_input"), ("cache_read_input_tokens", "cache_read"),
+                 ("cache_write_input_tokens", "cache_write"), ("cache_write_5m_input_tokens", "cache_write_5m"),
+                 ("cache_write_1h_input_tokens", "cache_write_1h"), ("output_tokens", "output"),
+                 ("reasoning_output_tokens", "reasoning"), ("estimated_cost_usd", "cost_usd"))
 REPORT_MARKER = re.compile(r" {0,3}(?:>[ \t]*)*ISSUE_REPORT[ \t]*:", re.I)
 REPORT_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 HIDDEN_LINE = "Output hidden for safety"
@@ -667,7 +672,7 @@ def collect_token_usage(item, cli, value, *, resumed=False, model=None, baseline
 
 
 def token_usage_lines(item):
-    """終了表示と投稿ヘッダで共通の、価格区分別の暫定使用量を返す。"""
+    """終了表示用に価格区分別の暫定使用量を返す。"""
     usage = item.get("token_usage")
     if not usage:
         return ["Tokens: unavailable (not reported by native CLI)"] if item.get("launch_started") else []
@@ -688,6 +693,75 @@ def token_usage_lines(item):
             parts.append(f"CLI estimated cost USD {row['cost_usd']:.6f} (not billed cost)")
         lines.append("Tokens: " + name + " / " + " / ".join(parts))
     return lines
+
+
+def unavailable_usage(cli=None, reason="not_reported"):
+    """使用量の欠落をゼロと区別する、本文を含まないJSON記録を返す。"""
+    return dict(status="unavailable", source="native_cli", cli=cli if cli in LABELS else None,
+                scope="unknown", coverage="unknown", model_attribution="unknown", provisional=True,
+                models=[], reason=reason)
+
+
+def valid_usage(value):
+    """終了STATE用の使用量を、固定キー・列挙値・安全な数値とモデル名だけに制限する。"""
+    common = {"status", "source", "cli", "scope", "coverage", "model_attribution", "provisional", "models"}
+    try:
+        if (not isinstance(value, dict) or value.get("source") != "native_cli" or value.get("provisional") is not True
+                or value.get("cli") not in (None, "codex", "claude") or not isinstance(value.get("models"), list)):
+            return False
+        if value.get("status") == "unavailable":
+            return (set(value) == common | {"reason"} and value["models"] == []
+                    and value.get("scope") == value.get("coverage") == value.get("model_attribution") == "unknown"
+                    and value["reason"] in ("not_reported", "not_started", "not_received", "invalid_metadata", "metadata_too_large"))
+        if (set(value) != common or value["status"] not in ("reported", "partial") or value["cli"] is None
+                or value["scope"] not in ("run", "turn", "session_cumulative")
+                or value["coverage"] not in ("parent_only", "reported_agent_tree")
+                or value["model_attribution"] not in ("reported", "configured_or_requested", "unattributed")
+                or not value["models"]):
+            return False
+        fields = {name for name, _ in USAGE_METRICS} | {"model", "input_total_tokens"}
+        for row in value["models"]:
+            if (not isinstance(row, dict) or set(row) != fields
+                    or row["model"] is not None and (not public_metadata(row["model"]) or RAW_REPORT.search(row["model"]))):
+                return False
+            for key in fields - {"model"}:
+                number = row[key]
+                if number is None:
+                    continue
+                if key == "estimated_cost_usd":
+                    if type(number) not in (int, float) or not 0 <= number <= 1e12 or not math.isfinite(number):
+                        return False
+                elif type(number) is not int or not 0 <= number <= 2**63 - 1:
+                    return False
+        return True
+    except (Refused, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
+def usage_record(item, cli):
+    """既存の観測値を、サーバの終了STATEに載せる共通JSONへ変換する。"""
+    usage = item.get("token_usage")
+    if not usage:
+        return unavailable_usage(cli, "not_reported" if item.get("launch_started") else "not_started")
+    scope = usage["scope"]
+    scope = "run" if scope.startswith("current run") else "turn" if scope == "current turn only" else "session_cumulative"
+    attribution = usage["attribution"]
+    attribution = ("reported" if attribution == "CLI-reported models" else "unattributed"
+                   if "unavailable" in attribution else "configured_or_requested")
+    record = dict(status="reported" if usage["complete"] else "partial", source="native_cli", cli=cli,
+                  scope=scope, coverage="parent_only" if usage["coverage"].startswith(("parent thread", "main agent only")) else "reported_agent_tree",
+                  model_attribution=attribution, provisional=True, models=[])
+    for model, counts in usage["models"]:
+        row = {key: counts.get(name) for key, name in USAGE_METRICS}
+        total = (counts.get("input") if cli == "codex" else
+                 sum(counts[key] for key in ("input", "cache_read", "cache_write"))
+                 if all(key in counts for key in ("input", "cache_read", "cache_write")) else None)
+        row.update(model=None if model == "unattributed model" else model,
+                   input_total_tokens=total if type(total) is int and 0 <= total <= 2**63 - 1 else None)
+        record["models"].append(row)
+    if all(row["model"] is None for row in record["models"]):
+        record["model_attribution"] = "unattributed"
+    return record if valid_usage(record) else unavailable_usage(cli, "invalid_metadata")
 
 
 def color(value, tone):
@@ -711,6 +785,17 @@ def terminal_text(value):
     return value.replace("\r\n", "\n").rstrip()
 
 
+def console_time(value=None, *, short=False):
+    """Runnerが生成する表示日時を、ローカル時刻の共通書式で返す。"""
+    stamp = datetime.now() if value is None else datetime.fromtimestamp(value)
+    return stamp.astimezone().strftime("%Y-%m-%d %H:%M" if short else "%Y-%m-%d %H:%M:%S %Z")
+
+
+def runner_message(message, icon="ℹ️", *, issue="unresolved"):
+    """通常ログとhelp・版表示で共通のRunner識別書式を返す。"""
+    return "🔗 " + icon + " [" + issue + "] " + message
+
+
 def runner_line(message, icon="ℹ️", tone="36", *, issue="unresolved"):
     """Runnerの一行を共通の識別子と種別で表示する。"""
     if issue not in ("runner", "unresolved"):
@@ -719,7 +804,7 @@ def runner_line(message, icon="ℹ️", tone="36", *, issue="unresolved"):
             issue = f"{repo}#{number}" if repo and public_metadata(issue) else "unresolved"
         except (TypeError, ValueError):
             issue = "unresolved"
-    print(color("🔗 " + icon + " [" + issue + "] " + terminal_text(message), tone), flush=True)
+    print(color(runner_message(terminal_text(message), icon, issue=issue), tone), flush=True)
 
 
 def emit(label, value="", tone="36", *, icon="ℹ️", issue="unresolved"):
@@ -809,7 +894,7 @@ def display_rate_limits(item, cli, info, *, issue):
         reset_text = "reset time unavailable"
         if reset is not None:
             try:
-                stamp = datetime.fromtimestamp(reset).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+                stamp = console_time(reset)
             except (OverflowError, OSError, ValueError):
                 continue
             seconds = reset - time.time()
@@ -1098,7 +1183,7 @@ class Parser(argparse.ArgumentParser):
         """helpと版表示にもRunnerの識別子を付ける。"""
         if message:
             for line in message.rstrip("\n").split("\n"):
-                print("🔗 ℹ️ [runner] " + line, file=file or sys.stdout)
+                print(runner_message(line, issue="runner"), file=file or sys.stdout)
 
     def error(self, message):
         """解析器が受け取った不正な入力値を表示せず、指定方法を案内して停止する。"""
@@ -1175,7 +1260,7 @@ def parse_args(argv):
                            "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
                            "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"
                            "Subagent messages do not acknowledge Runner input or supply the parent run's final report.\n"
-                           "CLI-reported token categories and available per-model estimates appear at exit and in the report header.\n"
+                           "CLI-reported tokens appear at exit and in server finished STATE usage JSON, never in the report header.\n"
                            "Usage is provisional; resume totals may include earlier runs. Missing usage never blocks publication.\n"
                            "If posting is uncertain, check the Issue before resending.\n"
                            "Server: Linux, one OS user/repository, foreground; interval minimum 30 seconds, default 60 seconds.\n"
@@ -1202,7 +1287,9 @@ def parse_args(argv):
                            "After half the Idle timeout, each successful scan doubles the interval up to 300 seconds or the configured interval, whichever is larger.\n"
                            "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
                            "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
-                           "Fixed events show local time, #ISSUE and event/status; old events drop by whole entries.\n"
+                           "Fixed events show local HH:MM, adding MM/DD on date changes, then #ISSUE and event/status.\n"
+                           "Old fixed events drop by whole entries.\n"
+                           "Runner-generated dates use the local time zone; GitHub API timestamps and native text are preserved.\n"
                            "Prepared requests are never replayed. For UNKNOWN, confirm actual termination before a resolved state record.\n"
                            "No local persistent server state, model calls, automatic retries or work evaluation.")
     parser.add_argument("issue", metavar="ISSUE", nargs="?", help="number, OWNER/REPO#NUMBER or GitHub Issue URL")
@@ -2298,7 +2385,6 @@ def markdown_comment(options, item, target):
     for key, label in (("model", "Requested model"), ("effort", "Requested effort"), ("used_model", "Observed model")):
         if public_metadata(item.get(key)):
             lines.append(f"- {label}: {item[key]}")
-    lines.extend("- " + line for line in token_usage_lines(item))
     return "\n".join(lines) + "\n\n" + item["final"]
 
 
@@ -2445,7 +2531,7 @@ def terminal_finish(options, item, outcome):
                        else "publication body was not generated")
             runner_line("Report body: " + message, issue=issue)
 
-    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    stamp = console_time()
     runner_line(f"Time: {stamp} (elapsed {elapsed_time(item['seconds'])})", issue=issue)
     if hidden_body:
         runner_line("Report body: hidden on terminal because it contains control or invisible characters", issue=issue)
@@ -2466,7 +2552,7 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
     descriptor = getattr(options, "server_event_fd", None)
     if descriptor is None:
         return
-    row = dict(event=event, at=time.monotonic_ns(), time=datetime.now().astimezone().strftime("%H:%M"))
+    row = dict(event=event, at=time.monotonic_ns(), time=console_time(short=True))
     if receipt is not None:
         row.update(receipt)
     if item is not None:
@@ -2476,8 +2562,18 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
                    cli="PASS" if item.get("execution_result") == "PASS" else "FAIL",
                    posting=posting if posting in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN) else UNKNOWN,
                    launched=bool(item.get("launch_started")), valid=not bool(item.get("report_error")), exit=outcome)
+        if event == "ended":
+            row["usage"] = usage_record(item, getattr(options, "cli", None))
     try:
-        os.write(descriptor, json.dumps(row, ensure_ascii=True).encode() + b"\n")
+        raw = json.dumps(row, ensure_ascii=True, allow_nan=False).encode() + b"\n"
+        if len(raw) > SERVER_EVENT_BYTE_LIMIT and event == "ended":
+            row["usage"] = unavailable_usage(getattr(options, "cli", None), "metadata_too_large")
+            raw = json.dumps(row, ensure_ascii=True).encode() + b"\n"
+        while raw:
+            count = os.write(descriptor, raw)
+            if count <= 0:
+                raise OSError("Cannot write server event")
+            raw = raw[count:]
     except OSError:
         pass
     if event == "ended":
@@ -2492,6 +2588,7 @@ class ServerConsole:
     def __init__(self, stream):
         self.stream = stream
         self.events = deque(maxlen=64)
+        self.before_event_day = None
         self.size = None
         self.active = False
         self.line_open = False
@@ -2519,7 +2616,12 @@ class ServerConsole:
 
     def line(self, columns):
         """ASCIIだけのイベントを単位ごと落とし、折返し用の最後の一桁を使わない。"""
-        values = [value for _, value in self.events]
+        values = []
+        previous_day = self.before_event_day[1] if self.before_event_day else None
+        for _, day, clock, number, label in self.events:
+            stamp = day[5:7] + "/" + day[8:10] + " " + clock if previous_day and day != previous_day else clock
+            values.append(f"{stamp} #{number} {label}")
+            previous_day = day
         if self.no_pending_work:
             values.append("Idle")
         while values and len(" -> ".join(values)) > columns - 1:
@@ -2581,8 +2683,13 @@ class ServerConsole:
                 self.enabled = False
 
     def event(self, number, label, stamp, when):
-        values = sorted([*self.events, (when, f"{stamp} #{number} {label}")], key=lambda value: value[0])[-64:]
-        self.events = deque(values, maxlen=64)
+        # 日付は発生時に保持し、再描画や遅れて到着する終端でもイベント順に判定する。
+        day, clock = stamp.split(" ") if " " in stamp else (console_time()[:10], stamp)
+        values = sorted([*self.events, (when, day, clock, number, label)], key=lambda value: value[0])
+        for dropped in values[:-64]:
+            if self.before_event_day is None or dropped[0] >= self.before_event_day[0]:
+                self.before_event_day = (dropped[0], dropped[1])
+        self.events = deque(values[-64:], maxlen=64)
         self.dirty = True
         before = self.size
         self.resize()
@@ -2852,6 +2959,8 @@ class ServerAPI:
 
     def record(self, row, *, progress=None):
         """最小の状態コメントを一度投稿し、既存の完全読戻しで確認する。"""
+        if "usage" in row and not valid_usage(row["usage"]):
+            raise Refused("Invalid usage metadata")
         repo, number = issue_ref(row["issue"])
         if repo != self.target.repo:
             raise Refused("Server record destination mismatch")
@@ -2902,7 +3011,7 @@ class ServerIndex:
             self.control_state(row)
             return
         extra = ({"action", "body_sha256", "target_request_id", "exclusive_with"} if state == "prepared" else
-                 {"runner_exit", "notification"} if state == "finished" else
+                 {"runner_exit", "notification", "usage"} if state == "finished" else
                  {"notification", "target_request_id", "body_sha256", "message_id"} if state == "receipt" else set())
         if (row.keys() - common - extra or not common <= row.keys() or repo != self.repo
                 or row["issue"] != f"{repo}#{number}" or type(row.get("schema_version")) is not int or row["schema_version"] != 1):
@@ -2959,8 +3068,14 @@ class ServerIndex:
                     if rid in self.notification_states and self.notification_states[rid] != row:
                         raise ValueError()
                     self.notification_states[rid] = row
-                elif set(row) != common | {"runner_exit"} or type(row["runner_exit"]) is not int:
+                elif (set(row) not in (common | {"runner_exit"}, common | {"runner_exit", "usage"})
+                      or type(row["runner_exit"]) is not int):
                     raise ValueError()
+                elif "usage" in row:
+                    known_cli = self.request_rows.get(rid, {}).get("cli")
+                    if (not valid_usage(row["usage"])
+                            or known_cli and row["usage"]["cli"] not in (None, known_cli)):
+                        raise ValueError()
             self.ended.add(rid)
         else:
             raise ValueError()
@@ -3170,7 +3285,7 @@ class IssueServer:
         """管理側で確定した固定ラベルだけをイベント行へ追加する。"""
         if self.console:
             self.console.event(issue_ref(request["issue"])[1], label,
-                               datetime.now().astimezone().strftime("%H:%M"), time.monotonic_ns())
+                               console_time(short=True), time.monotonic_ns())
 
     def commit_control(self):
         """完全読戻ししたSTATEと待機列の変更を、同じ冪等処理で確定する。"""
@@ -3406,7 +3521,7 @@ class IssueServer:
                                                 pass_fds=(event_write,),
                                                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
                     except OSError:
-                        self.record(request, "finished", runner_exit=2)
+                        self.record(request, "finished", runner_exit=2, usage=unavailable_usage(request["cli"], "not_started"))
                         raise Refused("Cannot start the Runner worker") from None
                     channel = os.fdopen(event_read, "rb", buffering=0)
                     self.running[rid] = dict(proc=proc, request=request, buffer=b"", channel=channel,
@@ -3477,7 +3592,7 @@ class IssueServer:
             if self.console:
                 row = worker["end"]
                 label = "UNKNOWN"
-                stamp = datetime.now().astimezone().strftime("%H:%M")
+                stamp = console_time(short=True)
                 when = time.monotonic_ns()
                 if row and not worker["event_invalid"] and row["exit"] == code:
                     stamp, when = row["time"], row["at"]
@@ -3487,6 +3602,9 @@ class IssueServer:
                              "UNKNOWN:INVALID_REPORT" if not row["valid"] else work)
                 self.console.event(issue_ref(worker["request"]["issue"])[1], "Ended " + label, stamp, when)
             row = dict(schema_version=1, request_id=rid, issue=worker["request"]["issue"], state="finished", runner_exit=code)
+            end = worker["end"]
+            row["usage"] = (end["usage"] if end and not worker["event_invalid"] and end["exit"] == code and "usage" in end
+                            else unavailable_usage(worker["request"]["cli"], "not_received"))
             self.pending_ends[rid] = dict(request=worker["request"], row=row, attempted=False, progress={}, check_at=0)
         self.record_ends()
 
@@ -3522,7 +3640,8 @@ class IssueServer:
                     self.index.state(row)
                 else:
                     entry["attempted"] = True
-                    self.record(entry["request"], "finished", runner_exit=row["runner_exit"], progress=progress)
+                    fields = {key: row[key] for key in ("runner_exit", "usage") if key in row}
+                    self.record(entry["request"], "finished", progress=progress, **fields)
                 del self.pending_ends[rid]
             except (Refused, OSError, ValueError, TypeError) as exc:
                 entry["check_at"] = time.monotonic() + getattr(self.options, "poll_interval", 60)
@@ -3534,20 +3653,23 @@ class IssueServer:
         data = worker["event_buffer"] + chunk
         lines = data.split(b"\n")
         worker["event_buffer"] = lines.pop()
-        if len(worker["event_buffer"]) > 4096:
+        if len(worker["event_buffer"]) > SERVER_EVENT_BYTE_LIMIT:
             worker["event_invalid"] = True
             worker["event_buffer"] = b""
         if eof and worker["event_buffer"]:
             worker["event_invalid"] = True
         for raw in lines:
             try:
-                if len(raw) > 4096:
+                if len(raw) > SERVER_EVENT_BYTE_LIMIT:
                     raise ValueError()
                 row = json.loads(raw, object_pairs_hook=unique_json)
                 basic = {"event", "at", "time"}
                 if (not isinstance(row, dict) or type(row.get("at")) is not int or row["at"] < 1
-                        or not isinstance(row.get("time"), str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", row["time"])):
+                        or not isinstance(row.get("time"), str)
+                        or not re.fullmatch(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2} )?(?:[01][0-9]|2[0-3]):[0-5][0-9]", row["time"])):
                     raise ValueError()
+                if " " in row["time"]:
+                    datetime.strptime(row["time"], "%Y-%m-%d %H:%M")
                 if row.get("event") == "started" and set(row) == basic:
                     if not worker["started"] and self.console:
                         self.console.event(issue_ref(worker["request"]["issue"])[1], "Started", row["time"], row["at"])
@@ -3563,10 +3685,15 @@ class IssueServer:
                                   notify_rejected="Notify REJECTED", notify_stale="Notify STALE", notify_unknown="Notify UNKNOWN")
                     if self.console:
                         self.console.event(issue_ref(worker["request"]["issue"])[1], labels[row["event"]], row["time"], row["at"])
-                elif (row.get("event") == "ended" and set(row) == basic | {"work", "cli", "posting", "launched", "valid", "exit"}
+                elif (row.get("event") == "ended" and set(row) in (
+                        basic | {"work", "cli", "posting", "launched", "valid", "exit"},
+                        basic | {"work", "cli", "posting", "launched", "valid", "exit", "usage"})
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
                       and row["cli"] in ("PASS", "FAIL") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
                       and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
+                    if "usage" in row and (not valid_usage(row["usage"])
+                                            or row["usage"]["cli"] not in (None, worker["request"]["cli"])):
+                        row["usage"] = unavailable_usage(worker["request"]["cli"], "invalid_metadata")
                     if worker["end"] is not None and worker["end"] != row:
                         raise ValueError()
                     worker["end"] = row
@@ -3610,13 +3737,14 @@ def run_server(options):
                 return 0
             raise
         since = datetime.fromtimestamp(initial_stamp - 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        local_since = console_time(initial_stamp - 1)
         pending = index.bootstrap(rows)
         if not server.stopping:
             server.waiting.extend(pending)
         console = ServerConsole(sys.stdout)
         server.console = console
         sys.stdout = console
-        runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; restored {len(server.waiting)} pending requests; monitoring updates since {since}", "🚀", issue="runner")
+        runner_line(f"Started: server for {target.repo}; slots {options.max_running}; interval {options.poll_interval}s; restored {len(server.waiting)} pending requests; monitoring updates since {local_since}", "🚀", issue="runner")
         server.idle_since = None
         server.refresh_status()
         next_poll = time.monotonic() + options.poll_interval

@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.7のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.8のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -337,7 +337,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bb
 01:00 #123 Started -> 01:05 #123 Notify ACCEPTED -> 01:05 #123 Notify ACK -> 01:20 #123 Ended PARTIAL -> Idle
 ```
 
-固定行には時刻・Issue番号・イベント・判定の順で表示し、要求UUIDは表示しません。要求UUIDは内部照合・追加通知の宛先・GitHubの要求／状態記録と報告ヘッダに保持します。同じIssueの連続実行を厳密に区別する場合は、GitHubの要求IDを確認してください。開始は子Runnerが標準CLIプロセスを実際に起動した時点、終了は子Runnerの終了・出力回収時に表示します。時刻は既存の終了表示と同じローカルタイムゾーンです。子から匿名パイプで固定項目だけを受け、通常ログを解析しません。表示通知の欠落・不整合は固定行をUNKNOWNにするだけで、実行・投稿の判定を変更しません。CLI受領の記録は、同じパイプの識別情報を照合できた正規受領イベントだけを証拠とします。
+固定行には時刻・Issue番号・イベント・判定の順で表示し、要求UUIDは表示しません。時刻は通常`HH:MM`、直前のイベントと日付が変わる最初のイベントだけ`MM/DD HH:MM`とします。最初のイベントは`HH:MM`です。日付は発生時のローカル日付を保持し、再描画やリサイズでは変えません。要求UUIDは内部照合・追加通知の宛先・GitHubの要求／状態記録と報告ヘッダに保持します。同じIssueの連続実行を厳密に区別する場合は、GitHubの要求IDを確認してください。開始は子Runnerが標準CLIプロセスを実際に起動した時点、終了は子Runnerの終了・出力回収時に表示します。時刻は既存の終了表示と同じローカルタイムゾーンです。子から匿名パイプで固定項目だけを受け、通常ログを解析しません。表示通知の欠落・不整合は固定行をUNKNOWNにするだけで、実行・投稿の判定を変更しません。CLI受領の記録は、同じパイプの識別情報を照合できた正規受領イベントだけを証拠とします。
 
 | 終了イベントの例 | 意味 |
 | --- | --- |
@@ -439,7 +439,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.7の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.8の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -461,6 +461,8 @@ Issue Runner 0.2.7の案内は `🔗`（Runner共通）・種別絵文字・`[ow
 各行の `[owner/repo#番号]` は、当回に照合した対象です。独立した `Issue:` 行は設けません。`Session` は今回起動したCLIとその会話IDで、未起動は `not started`、起動後にIDを確認できなかった場合は `ID unconfirmed` です。
 
 `Time` は端末のタイムゾーンでの終了時刻、`elapsed` は起動からの経過時間です。時間・分・秒は `h`・`m`・`s` で表し、中断・起動前停止でも同じ行に表示します。モデル・推論レベルなどの公開可能な詳細は投稿済みコメントのヘッダで確認できます。Runnerが付加する投稿ヘッダは英語で、AIの最終報告原文は変更しません。
+
+Runnerが生成する日時は、サーバ起動時の`monitoring updates since`、終了時刻、利用枠のリセット時刻、固定イベント時刻を含め、OSまたは`TZ`環境変数のローカルタイムゾーンに従います。日付を含む表示は`2026-12-15 11:35:29 JST`の形式です。GitHub APIで照合・送受信する日時はUTCのまま扱い、標準CLIやAgentの原文に含まれる日時は書き換えません。
 
 ### 7.2 メッセージの分類
 
@@ -521,7 +523,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.7
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.8
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -611,7 +613,7 @@ Runnerによる定期取得、追加のモデル要求、外部API連携、認�
 
 ### 7.6 トークン使用量と概算費用
 
-標準CLIが返す利用量をメモリ上で保持し、手動・サーバ実行とも終了要約の`Tokens:`行とGitHub報告のRunnerヘッダ末尾へ追加します。既存ヘッダの項目・順序、Agentの最終報告原文、`ISSUE_REPORT`のschemaは変えません。新しいオプション、追加の推論・有料API、利用量取得の定期通信、独自の保存ファイルは不要です。利用枠の残量を示す`Usage:`とは別の情報です。
+標準CLIが返す利用量をメモリ上で保持し、手動・サーバ実行とも終了要約の`Tokens:`行に表示します。サーバ実行では、既存の終了`ISSUE_RUNNER_STATE`の`usage`へJSONで記録します。報告ヘッダへトークン情報は記載しません。既存ヘッダのその他の項目・順序、Agentの最終報告原文、`ISSUE_REPORT`のschemaは変えません。手動実行はSTATEを生成せず、使用量はコンソールだけに表示します。新しいオプション、追加の推論・有料API、利用量取得の定期通信、独自の保存ファイルは不要です。利用枠の残量を示す`Usage:`とは別の情報です。
 
 | 項目 | Codex | Claude Code |
 | --- | --- | --- |
@@ -638,6 +640,31 @@ Claude Codeは、対象実行に対応する`result.modelUsage`の最新値を�
 未取得・不正な項目は`unavailable`とし、ゼロに補完しません。使用量全体がなければ`Tokens: unavailable (not reported by native CLI)`です。中断・異常終了時は最後に取得した値を`partial CLI-reported`として表示できる範囲で残します。異常終了結果が累積値をゼロ化した場合も先行値を保全し、完全な使用量と扱いません。使用量の欠落だけで作業結果・終了コード・投稿可否を変更しません。
 
 トークン数・CLIの概算費用は暫定的な観測値です。子Agentの取得範囲、resumeの過去分、有効期間が未分類のキャッシュ作成、通信失敗時の未受信分等があるため、請求額の保証には使いません。5分・1時間のキャッシュ作成数は合計しても総数に届かない場合があり、欠落をゼロとみなしません。価格の異なる区分は適用する単価と照合し、推論・キャッシュ等の内数を重ねて加算しないでください。定額契約の支払額とAPI単価換算額も別です。Runnerに価格表は内蔵しません。[Codex App Server](https://learn.chatgpt.com/docs/app-server)・[Claudeの費用追跡](https://code.claude.com/docs/en/agent-sdk/cost-tracking)・[モデル別の使用量](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)で提供側の定義を確認できます。
+
+
+サーバの終了STATEは、要求ID・終了値と使用量を同じ一行JSONで記録します。次は説明用の数値です。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0,"usage":{"status":"reported","source":"native_cli","cli":"claude","scope":"run","coverage":"reported_agent_tree","model_attribution":"reported","provisional":true,"models":[{"model":"example-model","input_total_tokens":6200,"non_cached_input_tokens":1000,"cache_read_input_tokens":5000,"cache_write_input_tokens":200,"cache_write_5m_input_tokens":null,"cache_write_1h_input_tokens":null,"output_tokens":300,"reasoning_output_tokens":null,"estimated_cost_usd":0.012345}]}}
+```
+
+`usage`の定義は次のとおりです。
+
+| 項目 | 値と意味 |
+| --- | --- |
+| `status` | `reported`はCLIの正常完了時に取得した値、`partial`は中断・欠落等を含む先行観測値、`unavailable`は取得不能。作業PASSや請求額の確定を意味しない |
+| `scope` | `run`は当回分、`turn`は当該turn分、`session_cumulative`は過去実行を含む可能性のある累積、`unknown`は不明 |
+| `coverage` | `parent_only`は親Agent分、`reported_agent_tree`はCLIが報告した親・子Agent分、`unknown`は不明 |
+| `model_attribution` | `reported`はCLIが返したモデル別集計、`configured_or_requested`は設定・要求モデルへの暫定帰属、`unattributed`／`unknown`は帰属不明 |
+| `source`・`cli`・`provisional` | 取得元`native_cli`、CLI種別、暫定値であること。CLI自体が不明な場合は`null` |
+| `models` | モデルごとのトークン内訳とCLI概算USD。モデル名不明・未取得の数値は`null`。ゼロとは区別する |
+| `reason` | `unavailable`時のみ。`not_started`、`not_reported`、`not_received`、`invalid_metadata`、`metadata_too_large` |
+
+`input_total_tokens`はキャッシュを含む入力総数、`non_cached_input_tokens`は通常入力です。キャッシュ読取・作成は入力総数の内数であり、推論は出力総数の内数です。取得不能時は`models:[]`とし、未知の使用量をゼロへ補完しません。`runner_exit`・作業判定・報告投稿結果は使用量の有無から推測しません。
+
+子Runnerは、正規CLIイベントで取得した値を既存の匿名パイプの終了イベントへ載せます。サーバは管理中の子・要求・CLI種別を照合し、同じ終了STATEに一度投稿して全文を読み戻します。通常ログの文字列解析、追加モデル要求、独自DBやファイルは使いません。使用量だけが不正・未着の場合は、その欠落理由を記録し、確認済みの終了値を変更しません。内部の1イベントは最大64KiBで、使用量メタデータが超過した場合は`metadata_too_large`にします。この制約はAgentの報告原文には適用しません。
+
+終了STATEの送信・読戻しが不明な場合は、使用量を含む同じJSON全体を要求IDで照合し、同じ記録を自動再投稿しません。既存コメントを編集して使用量を追記することもありません。`usage`は任意項目で、付いていない終了STATEも読み取れます。`usage`を含む記録の読取りには、この形式に対応する実体が必要です。更新はサーバと全子Runnerの終端確認後に行い、記録形式を読めない実体へ戻して起動しないでください。
 
 ## 8. 開発・保守
 
