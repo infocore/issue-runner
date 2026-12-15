@@ -38,7 +38,8 @@
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
     親CLIの正規イベントでモデル混雑を確認すると当回のRunnerだけを停止する。モデル切替や再実行は行わない。
     利用枠通知が届くと残量とリセット予定を表示し、残量20%・10%・0%で警告する。
-    CLIの使用量フィールドを終了表示とサーバ終了STATEの共通usage JSONへ転記する。
+    親CLIの利用上限エラーを確認して失敗した実行は、終了表示と固定行でUSAGE_LIMITに分類する。
+    CLIの使用量は終了表示で桁区切りのサマリ、サーバ終了STATEではネイティブJSONとして示す。
     Codexの親・子threadは別記し、Claudeのresultはそのまま使う。合算・換算・料金計算は行わない。
     子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
@@ -84,7 +85,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.10"
+VERSION = "0.2.11"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -798,7 +799,7 @@ def usage_record(item, cli):
 
 
 def token_usage_lines(item):
-    """計算や換算をせず、端末用JSONとして観測値を表示する。"""
+    """ネイティブJSONを変えず、取得済みの件数だけを端末用に整形する。"""
     usage = item.get("token_usage")
     if item.get("token_usage_hidden"):
         return ["Tokens: unavailable (unsafe or invalid native metadata)"]
@@ -806,7 +807,53 @@ def token_usage_lines(item):
         return ["Tokens: unavailable (not reported by native CLI)"] if item.get("launch_started") else []
     if not valid_usage(usage):
         return ["Tokens: unavailable (unsafe or invalid native metadata)"]
-    return ["Tokens: native CLI values / " + json.dumps(usage, ensure_ascii=True, separators=(",", ":"))]
+    def counts(data, fields):
+        if not isinstance(data, dict):
+            return ""
+        values = []
+        for name, label in fields:
+            if name in data:
+                value = data[name]
+                text = format(value, ",") if type(value) in (int, float) else "unavailable"
+                values.append(label + " " + text)
+        return " / ".join(values)
+
+    camel = (("totalTokens", "total"), ("inputTokens", "input"), ("cachedInputTokens", "cached"), ("cacheWriteInputTokens", "cache write"),
+             ("outputTokens", "output"), ("reasoningOutputTokens", "reasoning"))
+    snake = (("total_tokens", "total"), ("input_tokens", "input"), ("cached_input_tokens", "cached"), ("cache_write_input_tokens", "cache write"),
+             ("cache_creation_input_tokens", "cache write"),
+             ("cache_read_input_tokens", "cache read"), ("output_tokens", "output"))
+    lines = []
+    for row in usage["records"]:
+        data = row["data"]
+        if usage["cli"] == "codex":
+            if row["event"] == "thread/tokenUsage/updated":
+                native = data.get("tokenUsage")
+                detail = counts(native.get("total") if isinstance(native, dict) else None, camel)
+                scope = "subagent cumulative" if "parent_thread_id" in row else "thread cumulative"
+            else:
+                detail = counts(data.get("usage"), snake)
+                scope = "CLI reported"
+            if detail:
+                model = next((label + " " + row[key] for key, label in (("configured_model", "configured"),
+                             ("requested_model", "requested")) if public_metadata(row.get(key))), None)
+                lines.append(" / ".join(filter(None, ("Tokens: Codex", scope, model, detail))))
+        else:
+            models = data.get("modelUsage")
+            fields = (("inputTokens", "input"), ("cacheReadInputTokens", "cache read"),
+                      ("cacheCreationInputTokens", "cache write"), ("outputTokens", "output"), ("thinkingTokens", "thinking"))
+            model_lines = []
+            if isinstance(models, dict):
+                for model, values in models.items():
+                    detail = counts(values, fields)
+                    if detail:
+                        name = model if public_metadata(model) else "model unavailable"
+                        model_lines.append("Tokens: Claude Code / CLI cumulative / " + name + " / " + detail)
+            if model_lines:
+                lines.extend(model_lines)
+            elif detail := counts(data.get("usage"), snake):
+                lines.append("Tokens: Claude Code / main-agent turn / " + detail)
+    return lines or ["Tokens: unavailable (not reported by native CLI)"]
 
 
 def color(value, tone):
@@ -833,7 +880,7 @@ def terminal_text(value):
 def console_time(value=None, *, short=False):
     """Runnerが生成する表示日時を、ローカル時刻の共通書式で返す。"""
     stamp = datetime.now() if value is None else datetime.fromtimestamp(value)
-    return stamp.astimezone().strftime("%Y-%m-%d %H:%M" if short else "%Y-%m-%d %H:%M:%S %Z")
+    return stamp.astimezone().strftime("%Y-%m-%d %H:%M" if short else "%Y/%m/%d %H:%M:%S %Z")
 
 
 def runner_message(message, icon="ℹ️", *, issue="unresolved"):
@@ -1479,6 +1526,7 @@ def handle_event(item, event, options):
         display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
     if options.cli == "claude" and (kind, event.get("subtype")) == ("system", "init"):
         claude_usage_init(item, event)
+    note_usage_limit(item, options.cli, event)
     terminal = kind in ("turn.completed", "turn.failed") if options.cli == "codex" else kind == "result"
     if terminal:
         item["terminal_count"] += 1
@@ -1490,6 +1538,7 @@ def handle_event(item, event, options):
                 collect_token_usage(item, "codex", event)
             if kind == "turn.failed":
                 item["event_failure"] = "turn failure reported (turn.failed)"
+                note_usage_limit(item, "codex", event, failed=True)
         else:
             if id_key not in event:
                 item["response_valid"] = False
@@ -1506,12 +1555,15 @@ def handle_event(item, event, options):
                 item["final"] = result
             if subtype != "success" or is_error is not False:
                 item["event_failure"] = "error reported in final event"
+                note_usage_limit(item, "claude", event, failed=is_error is True or
+                                 isinstance(subtype, str) and subtype.startswith("error"))
             usage = event.get("modelUsage")
             if item["response_valid"] and isinstance(usage, dict) and len(usage) == 1:
                 item["used_model"] = next(iter(usage))
     if options.cli == "codex":
         if kind == "error":
             item.setdefault("event_failure", "runtime error reported (error)")
+            note_usage_limit(item, "codex", event, failed=True)
         row = event.get("item")
         typ = row.get("type") if isinstance(row, dict) else None
         assistant = kind == "item.completed" and typ == "agent_message"
@@ -1542,6 +1594,39 @@ def handle_event(item, event, options):
         if diagnostic not in history:
             history.append(diagnostic)
     stop_for_capacity(item, event, options.cli, issue=issue)
+
+
+def usage_limit_error(cli, event):
+    """正規エラーの分類だけで利用上限を識別し、HTTP値や本文から推測しない。"""
+    if event.get("parent_tool_use_id") is not None or event.get("agent_id") or event.get("subagent_retry"):
+        return False
+    if cli == "codex":
+        error = event.get("error")
+        return (event.get("type") in ("error", "turn.failed") and isinstance(error, dict)
+                and error.get("codexErrorInfo") == "usageLimitExceeded")
+    if event.get("type") == "assistant":
+        return event.get("error") == "rate_limit"
+    info = event.get("rate_limit_info")
+    return (event.get("type") == "rate_limit_event" and isinstance(info, dict) and info.get("status") == "rejected"
+            and (info.get("errorCode") == "credits_required" or info.get("rateLimitType") in (
+                "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included")))
+
+
+def note_usage_limit(item, cli, event, *, failed=False):
+    """照合済み親イベントの上限通知と実失敗を分け、回復後の成功を失敗に変えない。"""
+    if not item.get("session_id"):
+        return
+    if cli == "claude":
+        if (event.get("session_id") != item["session_id"] or event.get("parent_tool_use_id") is not None
+                or event.get("agent_id") or event.get("subagent_retry")):
+            return
+        if event.get("type") == "assistant":
+            item["usage_limit_observed"] = usage_limit_error(cli, event)
+        elif usage_limit_error(cli, event):
+            item["usage_limit_observed"] = True
+    if failed and (usage_limit_error(cli, event) or cli == "claude" and item.get("usage_limit_observed")):
+        item["cli_failure_kind"] = "USAGE_LIMIT"
+        item["event_failure"] = "Usage limit reached"
 
 
 def model_capacity_error(cli, event):
@@ -2276,6 +2361,7 @@ def execute_updates(options, item, target, executable, source):
                                 raise Refused("Codex completion conflicts with pending requests ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                             if turn.get("status") != "completed":
+                                note_usage_limit(item, "codex", dict(type="turn.failed", error=turn.get("error")), failed=True)
                                 codex_error_diagnostic(item, "Codex turn did not complete", turn.get("error"), issue=issue)
                                 raise Refused("Codex turn did not complete ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
@@ -2297,6 +2383,7 @@ def execute_updates(options, item, target, executable, source):
                                                    params.get("error"), issue=issue, icon="⚠️" if retry else "❌")
                             stop_for_capacity(item, dict(type="error", error=params.get("error")), "codex", issue=issue)
                             if not retry:
+                                note_usage_limit(item, "codex", dict(type="error", error=params.get("error")), failed=True)
                                 raise Refused("Codex error notification ("
                                               + codex_protocol_detail(event, rpc, sid, turn_id) + ")")
                     else:
@@ -2322,6 +2409,7 @@ def execute_updates(options, item, target, executable, source):
                             elif reported != sid:
                                 raise Refused("Claude Code event and start session ID mismatch")
                         kind = event.get("type")
+                        note_usage_limit(item, "claude", event)
                         if model_capacity_error("claude", event) and event.get("session_id") == sid:
                             diagnostic = claude_event(event, issue=issue)
                             if diagnostic:
@@ -2370,6 +2458,8 @@ def execute_updates(options, item, target, executable, source):
                             collect_token_usage(item, "claude", event)
                             shut_reception()
                             if failed:
+                                note_usage_limit(item, "claude", event, failed=event.get("is_error") is True or
+                                                 isinstance(event.get("subtype"), str) and event["subtype"].startswith("error"))
                                 raise Refused("Claude Code reported execution failure ("
                                               + claude_protocol_detail(event, pending, sid) + ")")
                             claude_event(event, issue=issue)
@@ -2524,6 +2614,9 @@ def terminal_finish(options, item, outcome):
 
     title = {0: "✅ Completed", 2: "❌ Not started", 130: "⏹️ Interrupted"}.get(outcome,
                 "⚠️ Unknown" if posting == UNKNOWN else "❌ Rejected" if posting == "REJECTED" else "❌ Failed")
+    if (outcome == 3 and posting not in (UNKNOWN, "REJECTED") and item["execution_result"] != "PASS"
+            and item.get("cli_failure_kind") == "USAGE_LIMIT"):
+        title = "❌ Usage limit reached"
 
     if not outcome and item.get("cli_error"):
         emit("CLI diagnostic", item["cli_error"], "33", icon="⚠️", issue=issue)
@@ -2540,6 +2633,8 @@ def terminal_finish(options, item, outcome):
         report_stopped = stage in ("Publication safety check", "Final response read", "Current response validation") or item.get("report_error")
         if launched and (item["execution_result"] != "PASS" or report_stopped):
             runner_line(f"CLI execution: {cli} / {cli_status(item)}", issue=issue)
+        if item["execution_result"] != "PASS" and item.get("cli_failure_kind") == "USAGE_LIMIT":
+            runner_line("Failure type: Usage limit reached (USAGE_LIMIT)", "❌", issue=issue)
         if item.get("termination_requested"):
             runner_line("CLI cleanup: Runner requested child termination after stopping this run", "⚠️", issue=issue)
         if launched and not item.get("session_id") and options and options.resume:
@@ -2604,7 +2699,8 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
         work = item.get("work_result")
         posting = item.get("posting")
         row.update(work=work if isinstance(work, str) and work in RESULTS and not item.get("report_error") else UNKNOWN,
-                   cli="PASS" if item.get("execution_result") == "PASS" else "FAIL",
+                   cli="PASS" if item.get("execution_result") == "PASS" else
+                       "USAGE_LIMIT" if item.get("cli_failure_kind") == "USAGE_LIMIT" else "FAIL",
                    posting=posting if posting in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN) else UNKNOWN,
                    launched=bool(item.get("launch_started")), valid=not bool(item.get("report_error")), exit=outcome)
         if event == "ended":
@@ -3638,7 +3734,8 @@ class IssueServer:
                 if row and not worker["event_invalid"] and row["exit"] == code:
                     stamp, when = row["time"], row["at"]
                     work = "NOT_ACCEPTED" if row["work"] == "未受入" else row["work"] if row["work"] in RESULTS else "UNKNOWN"
-                    label = ("NOT_STARTED" if not row["launched"] else work + ":CLI_ERR" if row["cli"] != "PASS" else
+                    label = ("NOT_STARTED" if not row["launched"] else work + ":USAGE_LIMIT" if row["cli"] == "USAGE_LIMIT" else
+                             work + ":CLI_ERR" if row["cli"] != "PASS" else
                              work + ":REPORT_ERR" if row["posting"] != "SUCCESS" else
                              "UNKNOWN:INVALID_REPORT" if not row["valid"] else work)
                 self.console.event(issue_ref(worker["request"]["issue"])[1], "Ended " + label, stamp, when)
@@ -3730,7 +3827,7 @@ class IssueServer:
                         basic | {"work", "cli", "posting", "launched", "valid", "exit"},
                         basic | {"work", "cli", "posting", "launched", "valid", "exit", "usage"})
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
-                      and row["cli"] in ("PASS", "FAIL") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
+                      and row["cli"] in ("PASS", "FAIL", "USAGE_LIMIT") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
                       and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
                     if "usage" in row and (not valid_usage(row["usage"]) or row["usage"]["cli"] != worker["request"]["cli"]):
                         row["usage"] = unavailable_usage(worker["request"]["cli"])

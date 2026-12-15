@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.10のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.11のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -344,6 +344,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bb
 | `Ended PASS` / `Ended PARTIAL` / `Ended FAIL` / `Ended UNKNOWN` | 報告済みの作業判定。Runner終了0をPASSへ置換しない |
 | `Ended PASS:REPORT_ERR` | 作業判定はPASSだが、報告投稿・読戻しは正常完了していない |
 | `Ended UNKNOWN:CLI_ERR` | 標準CLIの正常完了を確認できない |
+| `Ended UNKNOWN:USAGE_LIMIT` | 親CLIの正規エラーで利用上限を確認し、実行が失敗した |
 | `Ended UNKNOWN:INVALID_REPORT` | 投稿原文は保持し、構造化した作業判定は不成立 |
 | `Ended NOT_STARTED` | CLI起動前に停止 |
 | `Notify ACCEPTED` / `Notify ACK` | Runner受付／CLI受領。作業反映・完了は未確認 |
@@ -439,7 +440,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.10の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.11の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -462,7 +463,7 @@ Issue Runner 0.2.10の案内は `🔗`（Runner共通）・種別絵文字・`[o
 
 `Time` は端末のタイムゾーンでの終了時刻、`elapsed` は起動からの経過時間です。時間・分・秒は `h`・`m`・`s` で表し、中断・起動前停止でも同じ行に表示します。モデル・推論レベルなどの公開可能な詳細は投稿済みコメントのヘッダで確認できます。Runnerが付加する投稿ヘッダは英語で、AIの最終報告原文は変更しません。
 
-Runnerが生成する日時は、サーバ起動時の`monitoring updates since`、終了時刻、利用枠のリセット時刻、固定イベント時刻を含め、OSまたは`TZ`環境変数のローカルタイムゾーンに従います。日付を含む表示は`2026-12-15 11:35:29 JST`の形式です。GitHub APIで照合・送受信する日時はUTCのまま扱い、標準CLIやAgentの原文に含まれる日時は書き換えません。
+Runnerが生成する日時は、サーバ起動時の`monitoring updates since`、終了時刻、利用枠のリセット時刻、固定イベント時刻を含め、OSまたは`TZ`環境変数のローカルタイムゾーンに従います。通常の日時表示は`YYYY/MM/DD HH:MM:SS TZ`（例：`2026/12/15 11:35:29 JST`）です。固定イベント行は`HH:MM`、日付境界だけ`MM/DD HH:MM`の短縮表示です。GitHub APIで照合・送受信する日時はUTCのまま扱い、標準CLIやAgentの原文に含まれる日時は書き換えません。
 
 ### 7.2 メッセージの分類
 
@@ -484,6 +485,7 @@ Runnerが生成する日時は、サーバ起動時の`monitoring updates since`
 | `🏁 Finished: ... \| ⚠️ Unknown` | 終了値や結果が未確認 |
 | `🏁 Finished: Runner \| ⏹️ Interrupted` | Runner中断 |
 | `🏁 Finished: Runner \| ❌ Not started` | 起動前停止 |
+| `🏁 Finished: Runner \| ❌ Usage limit reached` | 利用上限による失敗。終了コードは3、`Failure type: Usage limit reached (USAGE_LIMIT)`も表示 |
 | `ℹ️ ...` | 案内・識別情報・CLI出力の見出し |
 | `📥 Update accepted ...` | Runnerが追加通知を受理。CLI受領は未確認 |
 | `📨 CLI received the update ...` | CLIが追加指示を受領。作業反映・完了は未確認 |
@@ -523,7 +525,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.10
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.11
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -563,7 +565,11 @@ ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の�
 
 CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
 
-Claudeの失敗resultでは、エラー理由に加えて `subtype=success, is_error=true` のようにイベントの種別とエラーフラグを表示します。`success` はsubtypeの値であり、`is_error=true` ならCLIの失敗として扱います。作業結果のPASSを意味しません。利用上限などの原因はAPIエラーや利用制限の診断で確認してください。
+Claudeの失敗resultでは、エラー理由に加えて `subtype=success, is_error=true` のようにイベントの種別とエラーフラグを表示します。`success` はsubtypeの値であり、`is_error=true` ならCLIの失敗として扱います。作業結果のPASSを意味しません。親APIの利用上限エラーを確認して失敗した場合は、`Usage limit reached`と`USAGE_LIMIT`で識別します。CLIプロセス終了値が0でも、この分類とRunner終了3を維持します。
+
+利用上限の分類はCodexの`usageLimitExceeded`、Claudeの親`assistant.error: rate_limit`、または5時間・週間等の枠が明示された拒否通知／`credits_required`を根拠とします。Claudeの通知は、照合済みの親resultが失敗した場合にだけ終了分類へ反映します。回復して正常完了した場合は成功のままです。Codexは当回thread・turnの再試行しないエラーまたは失敗turnを分類し、`willRetry: true`は標準CLIに委譲します。HTTP 429だけの通知、`rateLimitExceeded`、`allowed_warning`、モデル混雑、ツール本文や子Agentからは親の利用上限を推測しません。分類情報を取得できない経路では`CLI_ERR`を使います。
+
+リセット予定がCLIから通知されれば既存の`Usage:`表示とCLI診断で確認できます。Runnerによるリセット時刻の推定、期限待ちの自動resume、自動再実行、モデルや課金方式の切替はありません。利用上限でも、作業判定・原文投稿・読戻しは既存条件で別々に扱い、投稿結果不明や明示拒否を利用上限の表示で隠しません。GitHubの終了STATEは既存の`runner_exit`とネイティブ`usage`を使い、コンソールの分類用にschema_versionや公開JSON項目を変更しません。
 
 別由来のClaude失敗resultは `Finished: Claude Code internal turn | ❌ Failed` と表示し、当回入力に対応する失敗と区別します。警告・ツール失敗・内部turn失敗の表示だけでは、作業判定・Runner終了値・投稿可否を変更しません。CLIの当回完了と報告検査は独立して確認します。
 
@@ -590,7 +596,7 @@ Codexの追加通知対応経路では、JSON-RPCの応答IDと通知を区別�
 
 Codexが当回のthread・turnについて `error` 通知を出しても、モデル混雑を除き、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。親スレッド内のターン不一致、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
 
-モデル混雑は利用枠の残量とは別です。Codexの当回thread・turnのエラー分類`serverOverloaded`、Claudeの当回sessionの`system/api_retry`で`error: overloaded`またはHTTP 529を確認すると、そのRunnerだけを終了3で停止し、当回の子CLIを後片付けします。Codexの`--no-accept-updates`／`--last`経路はJSONエラーに分類コードがないため、標準の説明`Selected model is at capacity. Please try a different model.`がある場合に限ります。ツール本文や子Agentの説明から親の混雑を推測しません。通常の通信再試行、HTTP 503だけの通知、利用枠の警告はこの停止対象ではありません。利用枠通知は表示だけに使います。ClaudeのHTTP 529と429の区別は[公式APIエラー仕様](https://platform.claude.com/docs/en/api/errors)に従います。
+モデル混雑は利用枠の残量とは別です。Codexの当回thread・turnのエラー分類`serverOverloaded`、Claudeの当回sessionの`system/api_retry`で`error: overloaded`またはHTTP 529を確認すると、そのRunnerだけを終了3で停止し、当回の子CLIを後片付けします。Codexの`--no-accept-updates`／`--last`経路はJSONエラーに分類コードがないため、標準の説明`Selected model is at capacity. Please try a different model.`がある場合に限ります。ツール本文や子Agentの説明から親の混雑を推測しません。通常の通信再試行、HTTP 503だけの通知、利用枠の警告はこの停止対象ではありません。利用枠通知だけでは実行を止めず、実際にCLIが失敗したときの終了分類に使います。ClaudeのHTTP 529と429の区別は[公式APIエラー仕様](https://platform.claude.com/docs/en/api/errors)に従います。
 
 停止時は`Reason: Native CLI execution: Model capacity unavailable`、取得済みsession、CLI実終了値と後片付けの有無を表示します。CLI終了0を作業PASSに変換せず、当回の正常完了・最終報告が確定しなければ未投稿・作業判定不能です。他IssueのRunnerとサーバ受付は継続します。Runnerは別モデルへ切り替えず、作業を再実行せず、通知受付をCLIの割込みとみなしません。利用者が保存済み会話と実終端・実行済み副作用を確認した後、必要ならモデルと新しい要求IDを明示してstart／resumeを登録してください。
 
@@ -611,11 +617,25 @@ Codexが当回のthread・turnについて `error` 通知を出しても、モ�
 
 Runnerによる定期取得、追加のモデル要求、外部API連携、認証情報の読取り、常駐監視や永続保存は行いません。表示の有無は作業判定・終了コード・投稿可否を変更せず、利用枠の表示をGitHub報告へ追記しません。確認したい時点の利用枠は、標準CLIの対話画面でCodexの`/status`、Claudeの`/usage`も利用できます。
 
-### 7.6 CLIから取得した使用量のJSON
+### 7.6 使用量のサマリとJSON
 
 Codex・Claude Codeから届いた利用量フィールドを、計算せずに出力します。Runnerはトークン数の合算、親子合算、モデル別集計、resume前後の差分計算、キャッシュ区分の換算、料金計算を行いません。フィールド名・値・欠落・明示的な`null`を、CLIイベントの正規JSONデコード後の状態で保持します。JSONの空白、エスケープ表記、キーの順序を含む通信原文のバイト列を保存する機能ではありません。
 
-終了画面の`Tokens: native CLI values / {...}`と、サーバ実行の終了`ISSUE_RUNNER_STATE`の`usage`に同じ形式を使います。手動実行はコンソール表示だけです。報告ヘッダやAgentの`ISSUE_REPORT`へ使用量を追加せず、Agentの最終報告原文・一回投稿・完全読戻しの契約を維持します。利用枠の残量を示す`Usage:`とは別です。
+終了画面の`Tokens:`は人向けのサマリ、サーバ実行の終了`ISSUE_RUNNER_STATE.usage`はネイティブJSONです。手動実行のコンソールもサマリを使います。表示の整形はGitHubに登録するJSONのフィールド・値を変更しません。報告ヘッダやAgentの`ISSUE_REPORT`へ使用量を追加せず、Agentの最終報告原文・一回投稿・完全読戻しの契約を維持します。利用枠の残量を示す`Usage:`とは別です。
+
+#### コンソールのサマリ
+
+取得した総数・入力・キャッシュ読込／書込・出力・推論トークン数を桁区切りで表示します。総数`total`もCLIが返した場合だけ表示します。Codexはthreadごと、Claude CodeはCLIが返したモデルごとに分け、合計の作成や料金計算は行いません。`cached`・`reasoning`・`thinking`等の内数を他の表示値へ加算しません。例は表示形式を示す合成値です。
+
+```text
+🔗 ℹ️ [owner/repo#123] Tokens: Codex / thread cumulative / configured example-model / input 1,234,567 / cached 1,000,000 / output 9,000
+🔗 ℹ️ [owner/repo#123] Tokens: Codex / subagent cumulative / requested child-model / input 50,000 / output 1,000
+🔗 ℹ️ [owner/repo#123] Tokens: Claude Code / CLI cumulative / example-model / input 1,000 / cache read 2,000,000 / cache write 50,000 / output 20,000
+```
+
+Codexの`thread cumulative`・`subagent cumulative`は各threadの累計、通知受付なしの`CLI reported`は標準execの報告値です。`configured`は観測した設定モデル、未取得時の`requested`は要求モデルを示します。Claudeの`CLI cumulative`は子Agentを含むCLI累計で、再開前の利用量を含む場合があります。モデル別情報がなければ、取得した親Agentのturn使用量を`main-agent turn`で表示します。いずれも今回1回だけの費用を表しません。
+
+取得できない数値は`unavailable`、存在しない任意区分は省略します。CLIが明示した0は0として表示します。`last`・`baseline_data`・モデルやeffortの識別情報・追加のネイティブフィールド等は、サーバの終了STATEで確認します。コンソール用に使用量の差分や親子合計を算出せず、JSON全文も表示しません。
 
 #### 両CLI共通の外枠
 

@@ -193,7 +193,8 @@ if tool=="codex":
         final.write_text(control.get("codex_final",text))
     terminal=dict(type="turn.failed" if control.get("failed_event") else "turn.completed")
 else:
-    event(type="assistant",session_id=sid,message=dict(content=[dict(type="text",text=text)]))
+    if not control.get("missing_response"):
+        event(type="assistant",session_id=sid,message=dict(content=[dict(type="text",text=text)]))
     terminal=dict(type="result",subtype="success",is_error=False,session_id=control.get("result_sid",sid),result=text,
                   modelUsage={control.get("observed_model","claude-opus-4-20250514"): {}})
     if control.get("missing_result_id"):del terminal["session_id"]
@@ -272,9 +273,19 @@ class Fixture(unittest.TestCase):
     def posts(self):
         return [row for row in self.calls() if row["args"][:2] == ["issue", "comment"]]
 
+    def usage_channel_args(self):
+        if not getattr(self, "capture_usage", False):
+            return [], ()
+        channel = tempfile.TemporaryFile(); self.addCleanup(channel.close)
+        self.usage_channel = channel
+        control = json.loads((self.base / "control.json").read_text())
+        digest = hashlib.sha256(control.get("body", "合成指示").encode()).hexdigest()
+        return ["--request-id", SID, "--body-sha256", digest, "--server-event-fd", str(channel.fileno())], (channel.fileno(),)
+
     def invoke(self, *args, expected=0, cwd=None):
-        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *(() if "--notify" in args else ("--no-accept-updates",)), *args], cwd=cwd or self.root,
-                                env=self.env, capture_output=True, text=True, timeout=12)
+        extra, descriptors = self.usage_channel_args() if "--notify" not in args else ([], ())
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *extra, *(() if "--notify" in args else ("--no-accept-updates",)), *args], cwd=cwd or self.root,
+                                env=self.env, pass_fds=descriptors, capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         return result.stdout
@@ -289,6 +300,13 @@ class Fixture(unittest.TestCase):
         self.assertFalse(native_body)
 
 class Integration(Fixture):
+    def test_finish_time_uses_local_slash_format_for_both_clis(self):
+        self.env["TZ"] = "Asia/Tokyo"
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                text = self.invoke("1", "--cli", cli)
+                self.assertRegex(text, r"Time: [0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} JST \(elapsed ")
+
     def test_unconfirmed_resume_keeps_requested_id_separate_and_shows_runner_version(self):
         self.control(cli_fail=True)
         output=self.invoke("1","--cli","codex","--resume",OTHER,expected=3)
@@ -316,10 +334,6 @@ class Integration(Fixture):
                         summary = out.split(ISSUE.SUMMARY_RULE)[1].strip().splitlines()
                         sid = OTHER if operation[:1] == ("--resume",) else SID
                         tokens = "Tokens: unavailable (not reported by native CLI)"
-                        if cli == "claude":
-                            raw = dict(cli="claude", records=[dict(event="result", data=dict(
-                                session_id=sid, modelUsage={"claude-opus-4-20250514":{}}, subtype="success"), input_format="text")])
-                            tokens = "Tokens: native CLI values / " + json.dumps(raw, ensure_ascii=True, separators=(",", ":"))
                         self.assertEqual(summary[:-1], [
                             "🔗 🏁 [fixture/one#1] Finished: Runner | ✅ Completed (exit 0)",
                             f"🔗 ℹ️ [fixture/one#1] Session: {ISSUE.LABELS[cli]} / {sid}",
@@ -1010,7 +1024,7 @@ class Integration(Fixture):
             self.assertNotIn(sha, out)
             self.assert_summary(out, "Completed")
             self.assertIn("[fixture/one#1]", out)
-            summary = "\n".join(line for line in out.splitlines() if "Tokens: native CLI values / " not in line)
+            summary = "\n".join(line for line in out.splitlines() if "] Tokens: " not in line)
             self.assertNotIn("fixture-model", summary)
             self.assertIn(f"Session: {ISSUE.LABELS[cli]} / {SID}", out)
             self.assertIn("GitHub report: posted and verified " + reference(identifier=300), out)
@@ -1214,6 +1228,146 @@ class Integration(Fixture):
 
 
 
+class UsageLimits(unittest.TestCase):
+    """利用上限の正規エラーと、警告・再試行・子の通知を区別する。"""
+
+    def test_native_classification_does_not_interpret_arbitrary_messages_or_http_codes(self):
+        for cli, event, expected in (
+            ("codex", dict(type="error", error=dict(codexErrorInfo="usageLimitExceeded")), True),
+            ("codex", dict(type="turn.failed", error=dict(codexErrorInfo="usageLimitExceeded")), True),
+            ("codex", dict(type="error", error=dict(codexErrorInfo="rateLimitExceeded", httpStatusCode=429)), False),
+            ("codex", dict(type="error", error=dict(codexErrorInfo="serverOverloaded")), False),
+            ("codex", dict(type="error", message="You've hit your usage limit"), False),
+            ("codex", dict(type="item.completed", item=dict(error=dict(codexErrorInfo="usageLimitExceeded"))), False),
+            ("claude", dict(type="assistant", error="rate_limit"), True),
+            ("claude", dict(type="assistant", error="billing_error"), False),
+            ("claude", dict(type="system", subtype="api_retry", error="rate_limit", error_status=429), False),
+            ("claude", dict(type="assistant", message=dict(content="You've hit your 5-hour limit")), False),
+            ("claude", dict(type="rate_limit_event", rate_limit_info=dict(status="allowed_warning", rateLimitType="five_hour")), False),
+            ("claude", dict(type="rate_limit_event", rate_limit_info=dict(status="rejected", rateLimitType="five_hour")), True),
+            ("claude", dict(type="rate_limit_event", rate_limit_info=dict(status="rejected", rateLimitType="seven_day")), True),
+            ("claude", dict(type="rate_limit_event", rate_limit_info=dict(status="rejected", errorCode="credits_required")), True),
+            ("claude", dict(type="rate_limit_event", rate_limit_info=dict(status="rejected")), False),
+            ("claude", dict(type="user", message=dict(content=[dict(type="tool_result", content="rate_limit")])), False),
+        ):
+            with self.subTest(cli=cli, event=event):
+                self.assertEqual(ISSUE.usage_limit_error(cli, event), expected)
+        for field in (dict(parent_tool_use_id="tool-child"), dict(agent_id="child"), dict(subagent_retry=True)):
+            self.assertFalse(ISSUE.usage_limit_error("claude", dict(type="assistant", error="rate_limit", **field)))
+
+    def test_receiving_a_limit_does_not_fail_a_run_until_native_failure(self):
+        item = dict(session_id=SID)
+        event = dict(type="assistant", session_id=SID, error="rate_limit")
+        ISSUE.note_usage_limit(item, "claude", event)
+        self.assertNotIn("cli_failure_kind", item)
+        self.assertNotIn("event_failure", item)
+        ISSUE.note_usage_limit(item, "claude", dict(type="result", session_id=SID, is_error=True), failed=True)
+        self.assertEqual(item["cli_failure_kind"], "USAGE_LIMIT")
+        self.assertEqual(item["event_failure"], "Usage limit reached")
+
+    def test_recovery_or_a_different_api_error_does_not_keep_a_stale_limit(self):
+        for following in (dict(type="assistant", session_id=SID),
+                          dict(type="assistant", session_id=SID, error="server_error")):
+            item = dict(session_id=SID)
+            ISSUE.note_usage_limit(item, "claude", dict(type="assistant", session_id=SID, error="rate_limit"))
+            ISSUE.note_usage_limit(item, "claude", following)
+            ISSUE.note_usage_limit(item, "claude", dict(type="result", session_id=SID, is_error=True), failed=True)
+            self.assertNotIn("cli_failure_kind", item)
+
+    def test_unrelated_warning_does_not_erase_a_confirmed_limit_error(self):
+        item = dict(session_id=SID)
+        ISSUE.note_usage_limit(item, "claude", dict(type="assistant", session_id=SID, error="rate_limit"))
+        ISSUE.note_usage_limit(item, "claude", dict(type="rate_limit_event", session_id=SID,
+                               rate_limit_info=dict(status="allowed_warning", rateLimitType="seven_day")))
+        ISSUE.note_usage_limit(item, "claude", dict(type="result", session_id=SID, is_error=True), failed=True)
+        self.assertEqual(item["cli_failure_kind"], "USAGE_LIMIT")
+
+    def test_missing_foreign_and_child_sessions_do_not_set_parent_failure(self):
+        for sid, fields in ((None, dict(session_id=SID)), (SID, dict(session_id=OTHER)),
+                            (SID, dict(session_id=SID, agent_id="child")),
+                            (SID, dict(session_id=SID, parent_tool_use_id="child"))):
+            item = dict(session_id=sid)
+            ISSUE.note_usage_limit(item, "claude", dict(type="assistant", error="rate_limit", **fields), failed=True)
+            self.assertNotIn("cli_failure_kind", item)
+
+
+class UsageLimitExecution(Fixture):
+    """既存の終了・原文投稿契約を維持したまま利用上限を表示する。"""
+    capture_usage = True
+
+    def test_native_failures_show_a_limit_without_reinterpreting_process_exit_zero(self):
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                event = (dict(type="error", error=dict(codexErrorInfo="usageLimitExceeded", message="fixture quota"))
+                         if cli == "codex" else dict(type="assistant", session_id=SID, error="rate_limit",
+                             message=dict(content=[dict(type="text", text="You've hit your 5-hour limit")])) )
+                self.control(events=[event], missing_response=True, failed_event=cli=="codex", codex_final="",
+                             terminal=dict(subtype="success", is_error=True, result=None) if cli=="claude" else {})
+                text = self.invoke("1", "--cli", cli, expected=3)
+                self.assertIn("Finished: Runner | ❌ Usage limit reached (exit 3)", text)
+                self.assertIn("Failure type: Usage limit reached (USAGE_LIMIT)", text)
+                self.assertIn("Process exit 0", text)
+                self.assertIn("GitHub report: not sent", text)
+                self.assertFalse(self.posts())
+
+    def test_recovered_native_claude_request_keeps_successful_report(self):
+        self.control(events=[dict(type="assistant", session_id=SID, error="rate_limit"),
+                             dict(type="assistant", session_id=SID, message=dict(content=[]))])
+        text = self.invoke("1", "--cli", "claude")
+        self.assertIn("Finished: Runner | ✅ Completed (exit 0)", text)
+        self.assertNotIn("Failure type:", text)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_usage_limit_does_not_hide_unknown_publication_or_resend_report(self):
+        event = dict(type="error", error=dict(codexErrorInfo="usageLimitExceeded", message="fixture quota"))
+        self.control(events=[event], failed_event=True, post="lost")
+        text = self.invoke("1", expected=3)
+        self.assertIn("Finished: Runner | ⚠️ Unknown (exit 3)", text)
+        self.assertIn("Failure type: Usage limit reached (USAGE_LIMIT)", text)
+        self.assertIn("GitHub report: outcome unknown", text)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_updates_classify_parent_quota_and_preserve_latest_claude_usage(self):
+        for cli in ("codex", "claude"):
+            with self.subTest(cli=cli):
+                if cli == "codex":
+                    self.control(codex_events=[dict(method="error", params=dict(threadId=SID, turnId="turn-one",
+                                 willRetry=False, error=dict(codexErrorInfo="usageLimitExceeded", message="fixture quota")))])
+                else:
+                    self.control(claude_events=[dict(type="assistant", session_id=SID, error="rate_limit",
+                                 message=dict(content=[dict(type="text", text="You've hit your 5-hour limit")]))],
+                                 usage_result=dict(subtype="success", is_error=True, usage=dict(input_tokens=0), modelUsage={},
+                                                   total_cost_usd=0, num_turns=1, duration_ms=3544, duration_api_ms=0))
+                proc, stream = Updates.start_updates(self, cli)
+                self.assertEqual(proc.wait(timeout=8), 3)
+                stream.seek(0); text = stream.read().decode()
+                self.assertIn("Finished: Runner | ❌ Usage limit reached (exit 3)", text)
+                self.assertIn("Failure type: Usage limit reached (USAGE_LIMIT)", text)
+                if cli == "claude":
+                    row = TokenUsageExecution.raw_usage(self, text)["records"][0]
+                    self.assertEqual(row["data"]["usage"], dict(input_tokens=0))
+                    self.assertEqual(row["data"]["subtype"], "success")
+                self.assertFalse(self.posts())
+
+    def test_unclassified_codex_retry_and_child_limits_do_not_become_parent_limits(self):
+        self.control(codex_events=[dict(method="error", params=dict(threadId=SID, turnId="turn-one", willRetry=True,
+                     error=dict(codexErrorInfo="rateLimitExceeded", message="fixture retry")))])
+        proc, stream = Updates.start_updates(self, "codex")
+        text = Updates.finish_updates(self, proc, stream)
+        self.assertNotIn("USAGE_LIMIT", text)
+        self.assertIn("Codex native retry", text)
+
+    def test_failed_codex_turn_uses_its_native_quota_code(self):
+        self.control(codex_events=[dict(method="turn/completed", params=dict(threadId=SID,
+                     turn=dict(id="turn-one", status="failed", error=dict(codexErrorInfo="usageLimitExceeded",
+                                                                                  message="fixture quota"), items=[])))])
+        proc, stream = Updates.start_updates(self, "codex")
+        self.assertEqual(proc.wait(timeout=8), 3)
+        stream.seek(0); text = stream.read().decode()
+        self.assertIn("Failure type: Usage limit reached (USAGE_LIMIT)", text)
+        self.assertFalse(self.posts())
+
+
 class Contracts(unittest.TestCase):
     def test_capacity_classification_excludes_quota_transport_tools_and_children(self):
         phrase="Selected model is at capacity. Please try a different model."
@@ -1294,7 +1448,7 @@ class Contracts(unittest.TestCase):
         self.assertEqual(text.count("remaining unavailable"),1)
         self.assertNotIn("15% remaining",text)
         self.assertIn("current availability unconfirmed",text)
-        stamp=ISSUE.datetime.fromtimestamp(2000000000).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        stamp=ISSUE.datetime.fromtimestamp(2000000000).astimezone().strftime("%Y/%m/%d %H:%M:%S %Z")
         self.assertIn(stamp,text)
         for unsafe in (dict(limitId=SECRET_VALUES[0],primary=dict(usedPercent=80,resetsAt=2000000000)),
                        dict(primary=dict(usedPercent=float('nan'),resetsAt=float('inf'))),
@@ -2075,7 +2229,9 @@ class Updates(Fixture):
             (self.bin / name).write_text(f"#!{sys.executable}\n" + UPDATE_MOCK)
         output = tempfile.TemporaryFile()
         self.addCleanup(output.close)
-        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "1", "--cli", cli, *args], cwd=self.root, env=self.env,
+        extra, descriptors = self.usage_channel_args()
+        proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), *extra, "1", "--cli", cli, *args], cwd=self.root, env=self.env,
+                                pass_fds=descriptors,
                                 stdout=output, stderr=subprocess.STDOUT)
         def cleanup():
             if proc.poll() is None:
@@ -2778,13 +2934,60 @@ class TokenUsage(unittest.TestCase):
             text = "\n".join(ISSUE.token_usage_lines(item))
             self.assertEqual(text, "Tokens: unavailable (unsafe or invalid native metadata)")
 
-    def test_console_json_preserves_native_values_and_contains_no_control_characters(self):
+    def test_console_summary_preserves_native_values_and_contains_no_control_characters(self):
         item = {}
         ISSUE.collect_token_usage(item, "claude", self.claude())
+        before = ISSUE.usage_record(item, "claude")
         text = ISSUE.token_usage_lines(item)[0]
-        self.assertTrue(text.startswith("Tokens: native CLI values / "))
-        self.assertEqual(json.loads(text.split(" / ", 1)[1]), ISSUE.usage_record(item, "claude"))
+        self.assertEqual(text, "Tokens: Claude Code / CLI cumulative / fixture-model / input 40 / cache read 60 / cache write 10 / output 20")
+        self.assertEqual(before, ISSUE.usage_record(item, "claude"))
         self.assertFalse(ISSUE.control_detail(text))
+
+    def test_codex_console_uses_cumulative_counts_without_adding_last_baseline_or_children(self):
+        fixture = SubagentUsage()
+        item = dict(launch_started=True)
+        parent = fixture.usage(SID, "current", 1234567)
+        parent["params"]["tokenUsage"]["last"]["inputTokens"] = 8888888
+        ISSUE.collect_token_usage(item, "codex", parent, metadata=dict(configured_model="parent-model",
+                                  baseline_data=fixture.usage(SID, "previous", 987654)["params"]))
+        ISSUE.collect_token_usage(item, "codex", fixture.usage(OTHER, "child", 765432),
+                                  metadata=dict(parent_thread_id=SID, requested_model="child-model"))
+        before = ISSUE.usage_record(item, "codex")
+        lines = ISSUE.token_usage_lines(item)
+        self.assertEqual(lines, [
+            "Tokens: Codex / thread cumulative / configured parent-model / input 1,234,567 / cached 20 / output 10",
+            "Tokens: Codex / subagent cumulative / requested child-model / input 765,432 / cached 20 / output 10"])
+        self.assertEqual(ISSUE.usage_record(item, "codex"), before)
+
+    def test_claude_console_keeps_models_separate_and_does_not_calculate_cost(self):
+        item = {}
+        event = dict(type="result", usage=dict(input_tokens=999999), total_cost_usd=12.345,
+                     modelUsage={"model-a":dict(inputTokens=1000, cacheReadInputTokens=2000, outputTokens=50, costUSD=8),
+                                 "model-b":dict(inputTokens=200, cacheCreationInputTokens=3000, outputTokens=40, thinkingTokens=20, costUSD=4.345)})
+        ISSUE.collect_token_usage(item, "claude", event)
+        before = ISSUE.usage_record(item, "claude")
+        self.assertEqual(ISSUE.token_usage_lines(item), [
+            "Tokens: Claude Code / CLI cumulative / model-a / input 1,000 / cache read 2,000 / output 50",
+            "Tokens: Claude Code / CLI cumulative / model-b / input 200 / cache write 3,000 / output 40 / thinking 20"])
+        self.assertEqual(ISSUE.usage_record(item, "claude"), before)
+
+    def test_console_does_not_replace_unknown_with_zero_or_print_unknown_structures(self):
+        item = {}
+        ISSUE.collect_token_usage(item, "claude", dict(type="result", usage=dict(input_tokens=None, output_tokens=0,
+                                                                                  future_field=dict(value=98765))))
+        self.assertEqual(ISSUE.token_usage_lines(item), ["Tokens: Claude Code / main-agent turn / input unavailable / output 0"])
+        self.assertIsNone(ISSUE.usage_record(item, "claude")["records"][0]["data"]["usage"]["input_tokens"])
+
+    def test_native_codex_console_marks_reported_scope_and_keeps_cache_write_value(self):
+        item = {}
+        event = self.codex(cache_write_input_tokens=2000)
+        ISSUE.collect_token_usage(item, "codex", event)
+        self.assertEqual(ISSUE.token_usage_lines(item), ["Tokens: Codex / CLI reported / input 100 / cached 60 / cache write 2,000 / output 20"])
+
+    def test_console_uses_native_total_without_deriving_it_from_other_counts(self):
+        item = {}
+        ISSUE.collect_token_usage(item, "codex", self.codex(total_tokens=54321))
+        self.assertEqual(ISSUE.token_usage_lines(item), ["Tokens: Codex / CLI reported / total 54,321 / input 100 / cached 60 / output 20"])
 
     def test_usage_does_not_change_report_header_or_original(self):
         options = SimpleNamespace(cli="codex", number=1, request_id=None)
@@ -3048,18 +3251,23 @@ class ResumedUsage(unittest.TestCase):
 
 class TokenUsageExecution(Fixture):
     """両CLIの通常・通知経路で、生の利用量と原報告を照合する。"""
+    capture_usage = True
     start_updates = Updates.start_updates
     finish_updates = Updates.finish_updates
 
-    def raw_console(self, output):
-        line = next(line for line in output.splitlines() if "Tokens: native CLI values / " in line)
-        return json.loads(line.split("Tokens: native CLI values / ", 1)[1])
+    def raw_usage(self, output):
+        self.assertNotIn('"records":[', output)
+        self.usage_channel.seek(0)
+        rows = [json.loads(line) for line in self.usage_channel.read().splitlines()]
+        ended = [row for row in rows if row["event"] == "ended"]
+        self.assertEqual(len(ended), 1)
+        return ended[0]["usage"]
 
     def test_codex_native_preserves_counters_and_one_exact_post(self):
         native = dict(input_tokens=1000, cached_input_tokens=800, output_tokens=100, reasoning_output_tokens=40)
         self.control(terminal=dict(usage=native))
         output = self.invoke("1", "--model", "fixture-model", "--effort", "high")
-        row = self.raw_console(output)["records"][0]
+        row = self.raw_usage(output)["records"][0]
         self.assertEqual(row["data"], dict(usage=native))
         self.assertEqual((row["requested_model"], row["requested_effort"]), ("fixture-model", "high"))
         self.assertTrue({"configured_model", "configured_effort", "baseline_data"}.isdisjoint(row))
@@ -3070,7 +3278,7 @@ class TokenUsageExecution(Fixture):
         native = {"model-a": dict(inputTokens=10, outputTokens=5, costUSD=0.01), "model-b": dict(inputTokens=20, outputTokens=6)}
         self.control(terminal=dict(modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01))
         output = self.invoke("1", "--cli", "claude", "--resume", SID)
-        data = self.raw_console(output)["records"][0]["data"]
+        data = self.raw_usage(output)["records"][0]["data"]
         self.assertEqual(data, dict(session_id=SID, modelUsage=native, usage=dict(input_tokens=9), total_cost_usd=0.01,
                                     subtype="success"))
         self.assertEqual(len(self.posts()), 1)
@@ -3079,7 +3287,7 @@ class TokenUsageExecution(Fixture):
         native = dict(input_tokens=1000, output_tokens=100)
         self.control(terminal=dict(usage=native))
         output = self.invoke("1", "--resume", SID)
-        self.assertEqual(self.raw_console(output)["records"][0]["data"]["usage"], native)
+        self.assertEqual(self.raw_usage(output)["records"][0]["data"]["usage"], native)
 
     def test_codex_updates_keep_latest_native_params_and_ignore_foreign_or_old_turns(self):
         fixture = SubagentUsage()
@@ -3088,7 +3296,7 @@ class TokenUsageExecution(Fixture):
                      fixture.usage(OTHER, "turn-one", 999999), fixture.usage(SID, "old-turn", 888888)])
         proc, stream = self.start_updates("codex")
         output = self.finish_updates(proc, stream)
-        self.assertEqual(self.raw_console(output)["records"][0]["data"], latest["params"])
+        self.assertEqual(self.raw_usage(output)["records"][0]["data"], latest["params"])
         self.assertNotIn("999999", output); self.assertNotIn("888888", output)
 
     def test_codex_resume_replay_does_not_change_current_raw_usage(self):
@@ -3098,7 +3306,7 @@ class TokenUsageExecution(Fixture):
                      params=dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))])
         proc, stream = self.start_updates("codex", "--resume", SID)
         output = self.finish_updates(proc, stream)
-        row = self.raw_console(output)["records"][0]
+        row = self.raw_usage(output)["records"][0]
         self.assertEqual(row["data"], latest["params"])
         self.assertEqual(row["baseline_data"], dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))
 
@@ -3111,7 +3319,7 @@ class TokenUsageExecution(Fixture):
                          id=SID, model="thread-model", reasoningEffort="low")))])
         proc, stream = self.start_updates("codex", "--resume", SID, "--model", "requested-model", "--effort", "high")
         output = self.finish_updates(proc, stream)
-        row = self.raw_console(output)["records"][0]
+        row = self.raw_usage(output)["records"][0]
         self.assertEqual((row["requested_model"], row["requested_effort"]), ("requested-model", "high"))
         self.assertEqual((row["configured_model"], row["configured_effort"]), ("configured-model", "medium"))
         self.assertEqual(row["baseline_data"], dict(threadId=SID, turnId="prior-turn", tokenUsage=dict(total=before)))
@@ -3122,7 +3330,7 @@ class TokenUsageExecution(Fixture):
         self.control(token_notifications=[latest], thread_settings=dict(reasoningEffort=None))
         proc, stream = self.start_updates("codex", "--resume", SID)
         output = self.finish_updates(proc, stream)
-        row = self.raw_console(output)["records"][0]
+        row = self.raw_usage(output)["records"][0]
         self.assertEqual(row["data"], latest["params"])
         self.assertIsNone(row["configured_effort"])
         self.assertNotIn("baseline_data", row)
@@ -3133,7 +3341,7 @@ class TokenUsageExecution(Fixture):
         self.control(claude_init=dict(model="configured-model", claude_code_version="2.1.346", effort="high"),
                      terminal=fields)
         output = self.invoke("1", "--cli", "claude", "--model", "requested-model", "--effort", "low")
-        row = self.raw_console(output)["records"][0]
+        row = self.raw_usage(output)["records"][0]
         self.assertEqual((row["requested_model"], row["requested_effort"]), ("requested-model", "low"))
         self.assertEqual((row["configured_model"], row["claude_code_version"], row["input_format"]),
                          ("configured-model", "2.1.346", "text"))
@@ -3147,7 +3355,7 @@ class TokenUsageExecution(Fixture):
         self.control(claude_init=dict(model="configured-model", claude_code_version="2.1.346"), usage_result=native)
         proc, stream = self.start_updates("claude", "--model", "requested-model", "--effort", "medium")
         output = self.finish_updates(proc, stream)
-        row = self.raw_console(output)["records"][0]
+        row = self.raw_usage(output)["records"][0]
         self.assertEqual((row["input_format"], row["claude_code_version"]), ("stream-json", "2.1.346"))
         self.assertEqual((row["requested_model"], row["requested_effort"], row["configured_model"]),
                          ("requested-model", "medium", "configured-model"))
@@ -3172,7 +3380,7 @@ class TokenUsageExecution(Fixture):
         proc, stream = self.start_updates("claude")
         self.control(body="追加指示", **settings); self.invoke("1", "--notify")
         output = self.finish_updates(proc, stream)
-        data = self.raw_console(output)["records"][0]["data"]
+        data = self.raw_usage(output)["records"][0]["data"]
         self.assertEqual(data["modelUsage"], native)
         self.assertEqual(data["usage"], dict(input_tokens=12))
         self.assertEqual(data["total_cost_usd"], 0.02)
@@ -3191,8 +3399,8 @@ class TokenUsageExecution(Fixture):
             threadId=SID, turnId="turn-one", fromModel="fixture-model", toModel="other-model"))])
         proc, stream = self.start_updates("codex")
         output = self.finish_updates(proc, stream)
-        self.assertEqual(self.raw_console(output)["records"][0]["model"], "fixture-model")
-        self.assertEqual(self.raw_console(output)["records"][0]["data"], latest["params"])
+        self.assertEqual(self.raw_usage(output)["records"][0]["model"], "fixture-model")
+        self.assertEqual(self.raw_usage(output)["records"][0]["data"], latest["params"])
 
     def test_foreign_native_session_cannot_supply_usage(self):
         self.control(wrong_event_id=True, terminal=dict(modelUsage={"foreign-model": dict(inputTokens=999999)}))
@@ -3858,6 +4066,26 @@ class ServerDisplay(unittest.TestCase):
             server.display_events(worker,json.dumps(bad).encode()+b"\n")
         self.assertTrue(worker["event_invalid"]);self.assertEqual(server.console.event.call_count,1)
 
+    def test_usage_limit_end_is_structured_and_keeps_legacy_end_frames_readable(self):
+        target = ISSUE.Workspace(REPO,"/tmp",False)
+        server = ISSUE.IssueServer(SimpleNamespace(), target, None, None)
+        self.addCleanup(server.selector.close)
+        read, write = os.pipe(); self.addCleanup(os.close, read)
+        item = dict(work_result=ISSUE.UNKNOWN, posting="NOT_POSTED", launch_started=True,
+                    execution_result="FAIL", cli_failure_kind="USAGE_LIMIT")
+        ISSUE.server_display_event(SimpleNamespace(server_event_fd=write, cli="claude"), "ended", item, 3)
+        raw = os.read(read, 65536)
+        worker = dict(request=server_request_row(cli="claude"), event_buffer=b"", started=True, end=None, event_invalid=False)
+        server.display_events(worker, raw)
+        self.assertFalse(worker["event_invalid"])
+        self.assertEqual(worker["end"]["cli"], "USAGE_LIMIT")
+        self.assertEqual(worker["end"]["exit"], 3)
+        legacy = json.loads(raw); legacy["cli"] = "FAIL"
+        worker.update(end=None, event_buffer=b"")
+        server.display_events(worker, json.dumps(legacy).encode()+b"\n")
+        self.assertFalse(worker["event_invalid"])
+        self.assertEqual(worker["end"]["cli"], "FAIL")
+
     def test_end_display_distinguishes_work_cli_and_publication(self):
         target=ISSUE.Workspace(REPO,"/tmp",False)
         cases=[("PASS","PASS","SUCCESS",True,True,0,"Ended PASS"),
@@ -3865,6 +4093,7 @@ class ServerDisplay(unittest.TestCase):
                ("FAIL","PASS","SUCCESS",True,True,0,"Ended FAIL"),
                ("PASS","PASS",ISSUE.UNKNOWN,True,True,3,"Ended PASS:REPORT_ERR"),
                (None,"FAIL","NOT_POSTED",True,True,3,"Ended UNKNOWN:CLI_ERR"),
+               (None,"USAGE_LIMIT","NOT_POSTED",True,True,3,"Ended UNKNOWN:USAGE_LIMIT"),
                (ISSUE.UNKNOWN,"PASS","SUCCESS",True,False,3,"Ended UNKNOWN:INVALID_REPORT"),
                (None,"FAIL","NOT_POSTED",False,True,2,"Ended NOT_STARTED")]
         for work,cli,posting,launched,valid,code,expected in cases:
@@ -4967,11 +5196,33 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
                 self.assertIn("Model capacity unavailable",self.output(out))
         self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),4)
 
+    def test_usage_limit_preserves_sibling_run_and_does_not_add_public_state_fields(self):
+        for n, cli in enumerate(("codex", "claude")):
+            with self.subTest(cli=cli):
+                if cli == "codex":
+                    self.control(codex_events=[dict(method="error", params=dict(threadId=SID, turnId="turn-one",
+                                 willRetry=False, error=dict(codexErrorInfo="usageLimitExceeded", message="fixture quota")))])
+                else:
+                    self.control(claude_events=[dict(type="assistant", session_id=SID, error="rate_limit")],
+                                 usage_result=dict(subtype="success", is_error=True))
+                proc, out = self.start_server("--max-running", "2")
+                bad = server_request_row(n*2+1, n*2+1, cli=cli)
+                good = server_request_row(n*2+2, n*2+2, cli="claude" if cli=="codex" else "codex")
+                self.submit(bad); self.submit(good)
+                self.wait_for(lambda: len(self.states("finished")) == (n+1)*2)
+                self.stop_server(proc, out)
+                states = {row["request_id"]:row for row in self.states("finished")}
+                self.assertEqual(states[bad["request_id"]]["runner_exit"], 3)
+                self.assertEqual(states[good["request_id"]]["runner_exit"], 0)
+                self.assertEqual(set(states[bad["request_id"]]), {"schema_version", "request_id", "issue", "state", "runner_exit", "usage"})
+                self.assertIn("Failure type: Usage limit reached (USAGE_LIMIT)", self.output(out))
+        self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex", "claude")]), 4)
+
     def test_server_dates_use_local_zone_without_changing_api_boundary(self):
         from urllib.parse import parse_qs, urlsplit
-        for zone, expected in (("Asia/Tokyo", "2026-12-09 08:59:59 JST"),
-                               ("UTC", "2026-12-08 23:59:59 UTC"),
-                               ("America/Los_Angeles", "2026-12-08 15:59:59 PST")):
+        for zone, expected in (("Asia/Tokyo", "2026/12/09 08:59:59 JST"),
+                               ("UTC", "2026/12/08 23:59:59 UTC"),
+                               ("America/Los_Angeles", "2026/12/08 15:59:59 PST")):
             with self.subTest(zone=zone):
                 self.env["TZ"] = zone
                 before = len(self.calls())
