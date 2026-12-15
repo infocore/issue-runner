@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.6のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.7のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -439,7 +439,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.6の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.7の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -453,6 +453,7 @@ Issue Runner 0.2.6の案内は `🔗`（Runner共通）・種別絵文字・`[ow
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ✅ [owner/repo#123] GitHub report: posted and verified https://github.com/owner/repo/issues/123#issuecomment-123456
+🔗 ℹ️ [owner/repo#123] Tokens: unavailable (not reported by native CLI)
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 8m 37.8s)
 ━━━━━━━━━━━━━━━━━━━━
 ```
@@ -520,7 +521,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.6
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.7
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
@@ -607,6 +608,36 @@ Codexが当回のthread・turnについて `error` 通知を出しても、モ�
 値がない場合は`remaining unavailable`・`reset time unavailable`と表示するか、両方なければ表示しません。使用率が常に得られることや、5時間枠・週間枠の両方が毎回通知されることは保証しません。CLIから更新がない間、別端末の利用による残量変化も取得しません。Codexの`--no-accept-updates`と`--last`では利用枠表示を保証しません。
 
 Runnerによる定期取得、追加のモデル要求、外部API連携、認証情報の読取り、常駐監視や永続保存は行いません。表示の有無は作業判定・終了コード・投稿可否を変更せず、利用枠の表示をGitHub報告へ追記しません。確認したい時点の利用枠は、標準CLIの対話画面でCodexの`/status`、Claudeの`/usage`も利用できます。
+
+### 7.6 トークン使用量と概算費用
+
+標準CLIが返す利用量をメモリ上で保持し、手動・サーバ実行とも終了要約の`Tokens:`行とGitHub報告のRunnerヘッダ末尾へ追加します。既存ヘッダの項目・順序、Agentの最終報告原文、`ISSUE_REPORT`のschemaは変えません。新しいオプション、追加の推論・有料API、利用量取得の定期通信、独自の保存ファイルは不要です。利用枠の残量を示す`Usage:`とは別の情報です。
+
+| 項目 | Codex | Claude Code |
+| --- | --- | --- |
+| 通常入力 | `inputTokens`／`input_tokens`からキャッシュ読取分を引いた`non-cache input` | `inputTokens`／`input_tokens`。キャッシュ読取・作成は別区分 |
+| キャッシュ読取 | `cachedInputTokens`／`cached_input_tokens` | `cacheReadInputTokens`／`cache_read_input_tokens` |
+| キャッシュ作成 | `cacheWriteInputTokens`／`cache_write_input_tokens`。通常入力との課金区分は提供元に従う | `cacheCreationInputTokens`／`cache_creation_input_tokens` |
+| キャッシュ作成の有効期間 | 区別しない | CLIが返す場合に5分・1時間別を表示。いずれもキャッシュ作成総数の内数 |
+| 出力・推論 | 出力数と、取得できた推論の内数 | 出力数と、取得できた思考の内数 |
+| 概算費用 | Runnerで単価を補完・計算しない | モデル別`costUSD`を`CLI estimated cost USD`として表示。価格表不明の値は採用しない |
+
+Codexの通知対応経路では、当回のthread・turnが一致する`thread/tokenUsage/updated`の最新累積値を使います。別threadや前turnの値は加算しません。通知受付なしの経路では、正規の終了イベントの`usage`を使います。入力総数はキャッシュ読取を含むため別掲し、推論を出力へ重ねて加算しません。モデル名は設定・要求に基づく暫定的な対応で、実際の課金モデルの確定値ではありません。当回turnでモデル変更が通知された場合はモデル別の帰属を不明とします。対象は親threadのみで、子Agentの使用量を独自に収集・合算しません。
+
+Claude Codeは、対象実行に対応する`result.modelUsage`の最新値をモデルごとに保持します。追加通知等で複数のresultが届いても累積値を足し合わせません。子Agent分はCLIが当該フィールドへ含めた範囲で表示します。モデル別の値がなく`result.usage`だけ取得できた場合は、モデル不明・親Agentの当該turn分と明記します。途中のassistantメッセージから出力数を推測しません。
+
+新規会話は`current run`、resume・`--last`で当回分を分離できない値は`earlier runs may be included`と表示し、当回使用量と断定しません。Codexの通知対応resumeで開始前の同一thread累積値が取得でき、すべての対象カウンタを差分計算できる場合だけ`current run (resume baseline subtracted)`とします。履歴ファイルの独自解析や、基準値取得のための作業再実行は行いません。
+
+表示例の数値は説明用です。
+
+```text
+🔗 ℹ️ [owner/repo#123] Tokens: CLI-reported, provisional; current run cumulative; main agent and subagents reported by CLI; CLI-reported models
+🔗 ℹ️ [owner/repo#123] Tokens: example-model / non-cache input 1,000 / cache read 5,000 / cache write 200 / output 300 / CLI estimated cost USD 0.012345 (not billed cost)
+```
+
+未取得・不正な項目は`unavailable`とし、ゼロに補完しません。使用量全体がなければ`Tokens: unavailable (not reported by native CLI)`です。中断・異常終了時は最後に取得した値を`partial CLI-reported`として表示できる範囲で残します。異常終了結果が累積値をゼロ化した場合も先行値を保全し、完全な使用量と扱いません。使用量の欠落だけで作業結果・終了コード・投稿可否を変更しません。
+
+トークン数・CLIの概算費用は暫定的な観測値です。子Agentの取得範囲、resumeの過去分、有効期間が未分類のキャッシュ作成、通信失敗時の未受信分等があるため、請求額の保証には使いません。5分・1時間のキャッシュ作成数は合計しても総数に届かない場合があり、欠落をゼロとみなしません。価格の異なる区分は適用する単価と照合し、推論・キャッシュ等の内数を重ねて加算しないでください。定額契約の支払額とAPI単価換算額も別です。Runnerに価格表は内蔵しません。[Codex App Server](https://learn.chatgpt.com/docs/app-server)・[Claudeの費用追跡](https://code.claude.com/docs/en/agent-sdk/cost-tracking)・[モデル別の使用量](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)で提供側の定義を確認できます。
 
 ## 8. 開発・保守
 

@@ -320,6 +320,7 @@ class Integration(Fixture):
                             f"🔗 ℹ️ [fixture/one#1] Session: {ISSUE.LABELS[cli]} / {sid}",
                             "🔗 ℹ️ [fixture/one#1] Work result: PASS",
                             "🔗 ✅ [fixture/one#1] GitHub report: posted and verified " + reference(identifier=300),
+                            "🔗 ℹ️ [fixture/one#1] Tokens: unavailable (not reported by native CLI)",
                         ])
         self.assertFalse((self.home / ".local/state").exists())
         self.assertEqual(len(self.posts()), 12)
@@ -1174,6 +1175,7 @@ class Integration(Fixture):
                                 "- Requested effort: high"]
                     if cli == "claude":
                         expected.append("- Observed model: claude-opus-4-20250514")
+                    expected.append("- Tokens: unavailable (not reported by native CLI)")
                     self.assertEqual(lines, expected)
                     self.assertIn("GitHub report: posted and verified", out)
                     calls = self.calls()[before:]
@@ -1914,6 +1916,7 @@ def complete():
  if control.get("crash"):sys.exit(7)
  text=control.get("final","更新反映済み\nISSUE_REPORT: "+json.dumps({"schema_version":1,"result":"PASS"}))
  if codex:
+  for notice in control.get("token_notifications",[]):emit(notice)
   if control.get("async_notice"):
    emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="async-call",phase="final_answer",delivery="async",text="途中の確認"))))
   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="answer",phase="final_answer",text=text))))
@@ -1926,7 +1929,7 @@ def complete():
  else:
   if control.get("multiple_results") and len(users)>1:
    emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result="途中",
-             user_message_uuids=users[:1],queued_turn_count=1))
+             user_message_uuids=users[:1],queued_turn_count=1,**control.get("interim_usage",{})))
    del users[:1]
   result=dict(type="result",subtype="success",is_error=False,session_id=sid,result=text,
             user_message_uuids=[] if control.get("missing_mapping") and len(users)>1 else
@@ -1939,6 +1942,7 @@ def complete():
    result.update(subtype=control.get("error_result_subtype","error_during_execution"),is_error=True,
                  errors=["fixture provider error"],user_message_uuids=[])
   if control.get("singular_mismatch"):result["user_message_uuid"]="22222222-2222-4222-8222-222222222222"
+  result.update(control.get("usage_result",{}))
   emit(result)
 deadline=None
 while True:
@@ -1958,7 +1962,9 @@ while True:
   method=row.get("method")
   result={}
   if method=="initialized":continue
-  if method in ("thread/start","thread/resume"):result=dict(thread=dict(id=sid))
+  if method in ("thread/start","thread/resume"):result=dict(thread=dict(id=sid),model=control.get("model","fixture-model"))
+  if method=="thread/resume" and "token_baseline" in control:
+   emit(dict(method="thread/tokenUsage/updated",params=dict(threadId=sid,turnId="prior-turn",tokenUsage=dict(total=control["token_baseline"]))))
   if method=="turn/start":
    result=dict(turn=dict(id="turn-one"))
    deadline=time.monotonic()+1.8
@@ -2696,6 +2702,237 @@ def server_comment(row, identifier=1, *, state=False, author=7, created="2026-12
     return dict(id=identifier, body=(ISSUE.STATE_PREFIX if state else ISSUE.REQUEST_PREFIX) + " " + json.dumps(row,separators=(",",":")),
                 issue_url=f"https://api.github.com/repos/{REPO}/issues/{number}", html_url=reference(number, identifier),
                 user=dict(id=author, login="tester"), created_at=created, updated_at=created)
+
+
+class TokenUsage(unittest.TestCase):
+    """使用量の範囲・価格区分・欠落・安全なヘッダ追加を検証する。"""
+
+    def test_codex_cache_and_reasoning_are_subsets(self):
+        item = dict(model="fixture-model")
+        ISSUE.collect_token_usage(item, "codex", dict(input_tokens=1000, cached_input_tokens=600,
+                                  cache_write_input_tokens=20, output_tokens=200, reasoning_output_tokens=150))
+        row = item["token_usage"]["models"][0][1]
+        self.assertEqual(row["non_cached_input"], 400)
+        self.assertEqual(row["output"], 200)
+        text = "\n".join(ISSUE.token_usage_lines(item))
+        self.assertIn("input total (includes cache read) 1,000", text)
+        self.assertIn("reasoning 150 (included in output)", text)
+        self.assertIn("parent thread only", text)
+        self.assertIn("execution model not verified", text)
+
+    def test_resume_baseline_is_subtracted_only_when_complete_and_monotonic(self):
+        initial = dict(inputTokens=100, cachedInputTokens=50, outputTokens=20)
+        final = dict(inputTokens=150, cachedInputTokens=70, outputTokens=30)
+        item = {}
+        ISSUE.collect_token_usage(item, "codex", initial, baseline=True)
+        ISSUE.collect_token_usage(item, "codex", final, resumed=True)
+        row = item["token_usage"]["models"][0][1]
+        self.assertEqual((row["input"], row["cache_read"], row["output"]), (50, 20, 10))
+        self.assertIn("baseline subtracted", item["token_usage"]["scope"])
+        for base in ({}, dict(inputTokens=200, cachedInputTokens=70, outputTokens=30), dict(inputTokens=100)):
+            item = {}
+            ISSUE.collect_token_usage(item, "codex", base, baseline=True)
+            ISSUE.collect_token_usage(item, "codex", final, resumed=True)
+            self.assertIn("earlier runs may be included", item["token_usage"]["scope"])
+            self.assertEqual(item["token_usage"]["models"][0][1]["input"], 150)
+
+    def test_claude_latest_per_model_totals_are_not_summed(self):
+        item = {}
+        for number in (100, 100, 180):
+            ISSUE.collect_token_usage(item, "claude", dict(modelUsage={
+                "parent-model": dict(inputTokens=number, outputTokens=40, cacheReadInputTokens=700,
+                                     cacheCreationInputTokens=30, costUSD=0.125),
+                "child-model": dict(inputTokens=30, outputTokens=10)}))
+        models = dict(item["token_usage"]["models"])
+        self.assertEqual(models["parent-model"]["input"], 180)
+        self.assertEqual(models["parent-model"]["non_cached_input"], 180)
+        self.assertEqual(models["parent-model"]["cache_read"], 700)
+        self.assertEqual(models["child-model"]["output"], 10)
+        self.assertIn("subagents reported by CLI", item["token_usage"]["coverage"])
+
+    def test_claude_price_categories_keep_cache_ttl_and_optional_thinking(self):
+        item = {}
+        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture-model": dict(
+            inputTokens=20, outputTokens=30, thinkingTokens=12, cacheCreationInputTokens=100,
+            cacheCreationEphemeral5mInputTokens=40, cacheCreationEphemeral1hInputTokens=50, costUSD=0.125)}))
+        text = "\n".join(ISSUE.token_usage_lines(item))
+        self.assertIn("cache write 100", text)
+        self.assertIn("cache write 5m 40 (included in cache write)", text)
+        self.assertIn("cache write 1h 50 (included in cache write)", text)
+        self.assertIn("reasoning 12 (included in output)", text)
+        self.assertIn("CLI estimated cost USD 0.125000 (not billed cost)", text)
+        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture-model": dict(inputTokens=20, costUSD=0, costBasis="unknown")}), resumed=True)
+        self.assertNotIn("cost_usd", item["token_usage"]["models"][0][1])
+        self.assertIn("earlier runs may be included", item["token_usage"]["scope"])
+
+    def test_claude_fallback_usage_is_current_parent_turn_not_whole_run(self):
+        item = {}
+        ISSUE.collect_token_usage(item, "claude", dict(usage=dict(input_tokens=10, output_tokens=20,
+            cache_read_input_tokens=30, cache_creation_input_tokens=5,
+            cache_creation=dict(ephemeral_5m_input_tokens=5), output_tokens_details=dict(thinking_tokens=9))), resumed=True)
+        self.assertEqual(item["token_usage"]["scope"], "current turn only")
+        self.assertIn("main agent only", item["token_usage"]["coverage"])
+        self.assertEqual(item["token_usage"]["models"][0][1]["reasoning"], 9)
+
+    def test_malformed_counts_and_unsafe_names_are_not_printed(self):
+        for value in (None, [], "untrusted", dict(inputTokens=True, outputTokens=-1, costUSD=float("nan")),
+                      dict(inputTokens=1.5, outputTokens=2**80, costUSD=float("inf"))):
+            item = dict(launch_started=True)
+            ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture": value}))
+            self.assertEqual(ISSUE.token_usage_lines(item), ["Tokens: unavailable (not reported by native CLI)"])
+        for name in ("password=synthetic-private-value", "model\x1b[31m", "model\u200b", "ISSUE_REPORT: untrusted"):
+            item = {}
+            ISSUE.collect_token_usage(item, "claude", dict(modelUsage={name: dict(inputTokens=0, outputTokens=2)}))
+            text = "\n".join(ISSUE.token_usage_lines(item))
+            self.assertNotIn(name, text)
+            self.assertIn("unattributed model", text)
+            self.assertIn("non-cache input 0", text)
+            self.assertIn("cache read unavailable", text)
+            self.assertFalse(ISSUE.control_detail(text))
+
+    def test_crash_zeroed_totals_keep_last_observed_partial_usage(self):
+        item = {}
+        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture": dict(inputTokens=25, outputTokens=10)}))
+        ISSUE.collect_token_usage(item, "claude", dict(modelUsage={"fixture": dict(inputTokens=0, outputTokens=0)}))
+        self.assertEqual(item["token_usage"]["models"][0][1]["input"], 25)
+        self.assertTrue(item["token_usage"]["reset"])
+        self.assertIn("partial CLI-reported", "\n".join(ISSUE.token_usage_lines(item)))
+
+    def test_missing_final_usage_keeps_prior_snapshot_marked_incomplete(self):
+        for cli, value in (("codex", dict(input_tokens=10, output_tokens=5)),
+                           ("claude", dict(modelUsage={"fixture": dict(inputTokens=10, outputTokens=5)}))):
+            item = {}
+            ISSUE.collect_token_usage(item, cli, value)
+            ISSUE.collect_token_usage(item, cli, {})
+            self.assertTrue(item["token_usage"]["incomplete"])
+            self.assertEqual(item["token_usage"]["models"][0][1]["input"], 10)
+
+    def test_inconsistent_optional_subtotals_are_not_presented_as_valid(self):
+        row = ISSUE.token_counts(dict(inputTokens=10, outputTokens=2, thinkingTokens=5,
+                                     cacheCreationInputTokens=3, cacheCreationEphemeral5mInputTokens=2,
+                                     cacheCreationEphemeral1hInputTokens=2), "claude")
+        self.assertNotIn("reasoning", row)
+        self.assertNotIn("cache_write_5m", row)
+        self.assertNotIn("cache_write_1h", row)
+        self.assertEqual(row["cache_write"], 3)
+
+    def test_header_addition_preserves_existing_fields_and_exact_original(self):
+        options = SimpleNamespace(cli="codex", number=1, request_id=None)
+        final = "日本語\r\nISSUE_REPORT: " + json.dumps(REPORT)
+        item = dict(work_result="PASS", seconds=2, exit_code=0, session_id=SID, final=final, launch_started=True)
+        target = SimpleNamespace(repo=REPO)
+        before = ISSUE.markdown_comment(options, item, target)
+        ISSUE.collect_token_usage(item, "codex", dict(input_tokens=100, cached_input_tokens=60, output_tokens=20))
+        after = ISSUE.markdown_comment(options, item, target)
+        self.assertEqual(before.split("- Tokens:")[0], after.split("- Tokens:")[0])
+        self.assertTrue(after.endswith("\n\n" + final))
+        self.assertEqual(after.count("ISSUE_REPORT:"), 1)
+        self.assertIn("- Tokens:", after)
+
+
+class TokenUsageExecution(Fixture):
+    """両CLIの通常経路と通知経路を合成プロセスで照合する。"""
+    start_updates = Updates.start_updates
+    finish_updates = Updates.finish_updates
+
+    def test_codex_native_usage_header_and_one_exact_post(self):
+        self.control(terminal=dict(usage=dict(input_tokens=1000, cached_input_tokens=800, output_tokens=100)))
+        output = self.invoke("1", "--model", "fixture-model")
+        self.assertIn("non-cache input 200", output)
+        self.assertIn("CLI-reported, provisional; current run", output)
+        posted = (self.base / "posted.txt").read_text()
+        self.assertTrue(posted.endswith("実施内容\nISSUE_REPORT: " + json.dumps(REPORT, ensure_ascii=False)))
+        self.assertIn("- Tokens: fixture-model", posted)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_claude_native_multiple_models_and_resume_scope(self):
+        self.control(terminal=dict(modelUsage={"model-a": dict(inputTokens=10, outputTokens=5, costUSD=0.01),
+                                              "model-b": dict(inputTokens=20, outputTokens=6)}))
+        output = self.invoke("1", "--cli", "claude", "--resume", SID)
+        self.assertIn("Tokens: model-a / non-cache input 10", output)
+        self.assertIn("Tokens: model-b / non-cache input 20", output)
+        self.assertIn("earlier runs may be included", output)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_codex_native_resume_is_not_mislabeled_as_current_run(self):
+        self.control(terminal=dict(usage=dict(input_tokens=1000, output_tokens=100)))
+        output = self.invoke("1", "--resume", SID)
+        self.assertIn("session cumulative; earlier runs may be included", output)
+        self.assertNotIn("provisional; current run", output)
+
+    def test_codex_updates_ignore_foreign_usage_and_duplicate_totals(self):
+        def notice(thread, turn, count):
+            return dict(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
+                        tokenUsage=dict(total=dict(inputTokens=count, cachedInputTokens=20, outputTokens=10))))
+        self.control(token_notifications=[notice(SID, "turn-one", 100), notice(SID, "turn-one", 150),
+                     notice(SID, "turn-one", 150), notice(OTHER, "turn-one", 999999), notice(SID, "old-turn", 888888)])
+        proc, stream = self.start_updates("codex")
+        output = self.finish_updates(proc, stream)
+        self.assertIn("Tokens: fixture-model / non-cache input 130", output)
+        self.assertIn("input total (includes cache read) 150", output)
+        self.assertNotIn("999,999", output)
+        self.assertNotIn("888,888", output)
+
+    def test_codex_updates_resume_uses_prestart_baseline(self):
+        before = dict(inputTokens=100, cachedInputTokens=50, outputTokens=20)
+        after = dict(inputTokens=160, cachedInputTokens=70, outputTokens=30)
+        self.control(token_baseline=before, token_notifications=[dict(method="thread/tokenUsage/updated",
+                     params=dict(threadId=SID, turnId="turn-one", tokenUsage=dict(total=after)))])
+        proc, stream = self.start_updates("codex", "--resume", SID)
+        output = self.finish_updates(proc, stream)
+        self.assertIn("current run (resume baseline subtracted)", output)
+        self.assertIn("non-cache input 40", output)
+        self.assertIn("output 10", output)
+
+    def test_claude_updates_uses_final_cumulative_result(self):
+        self.control(usage_result=dict(modelUsage={"fixture-model": dict(inputTokens=42, outputTokens=12,
+                                      cacheReadInputTokens=80, cacheCreationInputTokens=5, costUSD=0.025)}))
+        proc, stream = self.start_updates("claude")
+        output = self.finish_updates(proc, stream)
+        self.assertIn("Tokens: fixture-model / non-cache input 42", output)
+        self.assertIn("CLI estimated cost USD 0.025000", output)
+        self.assertIn("- Tokens:", (self.base / "posted.txt").read_text())
+
+    def test_optional_invalid_usage_does_not_block_successful_report(self):
+        self.control(terminal=dict(modelUsage={"password=synthetic-private-value": dict(inputTokens=True, outputTokens=-1)}))
+        output = self.invoke("1", "--cli", "claude")
+        self.assertIn("Tokens: unavailable", output)
+        self.assertNotIn("synthetic-private-value", output)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_claude_multiple_turn_results_do_not_double_count_or_use_internal_result(self):
+        settings = dict(multiple_results=True,
+                        interim_usage=dict(modelUsage={"fixture": dict(inputTokens=100, outputTokens=10)}),
+                        usage_result=dict(modelUsage={"fixture": dict(inputTokens=150, outputTokens=20)}),
+                        claude_events=[dict(type="result", session_id=SID, uuid=OTHER, origin=dict(kind="task-notification"),
+                                            subtype="success", is_error=False, result="private internal result", user_message_uuids=[],
+                                            modelUsage={"private-child": dict(inputTokens=999999, outputTokens=999999)})])
+        self.control(**settings)
+        proc, stream = self.start_updates("claude")
+        self.control(body="追加指示", **settings)
+        self.invoke("1", "--notify")
+        output = self.finish_updates(proc, stream)
+        self.assertIn("Tokens: fixture / non-cache input 150", output)
+        self.assertNotIn("non-cache input 250", output)
+        self.assertNotIn("private-child", output)
+        self.assertNotIn("999,999", output)
+
+    def test_codex_reroute_does_not_attribute_aggregate_to_requested_model(self):
+        self.control(token_notifications=[dict(method="thread/tokenUsage/updated", params=dict(threadId=SID,
+                     turnId="turn-one", tokenUsage=dict(total=dict(inputTokens=100, outputTokens=20)))),
+                     dict(method="model/rerouted", params=dict(threadId=SID, turnId="turn-one", fromModel="fixture-model", toModel="other-model"))])
+        proc, stream = self.start_updates("codex")
+        output = self.finish_updates(proc, stream)
+        self.assertIn("multiple models; per-model attribution unavailable", output)
+        self.assertIn("Tokens: unattributed model", output)
+        self.assertNotIn("Tokens: fixture-model", output)
+
+    def test_foreign_native_session_cannot_supply_usage(self):
+        self.control(wrong_event_id=True, terminal=dict(modelUsage={"foreign-model": dict(inputTokens=999999, outputTokens=999999)}))
+        output = self.invoke("1", "--cli", "claude", expected=3)
+        self.assertNotIn("foreign-model", output)
+        self.assertNotIn("999,999", output)
+        self.assertFalse(self.posts())
 
 
 class ServerContracts(unittest.TestCase):
