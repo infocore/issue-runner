@@ -632,7 +632,7 @@ class Integration(Fixture):
                 stamp = out.split("🔗 ℹ️ [unresolved] Time: ", 1)[1].split(" (elapsed", 1)[0]
                 local, zone = stamp.rsplit(" ", 1)
                 self.assertEqual(zone, label)
-                timestamp = datetime.fromisoformat(local + offset).timestamp()
+                timestamp = datetime.strptime(local + offset, "%Y/%m/%d %H:%M:%S%z").timestamp()
                 self.assertLessEqual(before, timestamp)
                 self.assertLessEqual(timestamp, time.time())
                 self.assertIn("[unresolved]", out)
@@ -1222,10 +1222,121 @@ class Integration(Fixture):
         self.assertEqual(lines[start + 1], f"🔗 🏁 [{ref}] Finished: Runner | {icon} {title} (exit {code})")
         stamps = [line for line in lines[start:] if line.startswith(f"🔗 ℹ️ [{ref}] Time: ")]
         self.assertEqual(len(stamps), 1)
-        self.assertRegex(stamps[0], r"^🔗 ℹ️ \[" + re.escape(ref) + r"\] Time: \d{4}-\d\d-\d\d \d\d:\d\d:\d\d .+ \(elapsed .+\.\ds\)$")
+        self.assertRegex(stamps[0], r"^🔗 ℹ️ \[" + re.escape(ref) + r"\] Time: \d{4}/\d\d/\d\d \d\d:\d\d:\d\d .+ \(elapsed .+\.\ds\)$")
         self.assertEqual(lines[-1], ISSUE.SUMMARY_RULE)
         self.assert_runner_prefix(output, ref)
 
+
+
+class AuthorizationStates(unittest.TestCase):
+    """権限の状態語と資格情報を、公開・表示に共通する境界で確認する。"""
+
+    def test_permission_status_report_counterexample_is_preserved(self):
+        for value in ('状態 {"restart_authorization":"UNCONFIRMED"}',
+                      'restart_authorization=UNCONFIRMED', "restart_authorization='UNCONFIRMED'",
+                      '--restart-authorization UNCONFIRMED',
+                      '```json\n[{"deployment_authorization":"NOT_GRANTED"}]\n```',
+                      r'{"restart_authoriz\u0061tion":"UNCONF\u0049RMED"}'):
+            with self.subTest(value=value):
+                self.assertFalse(ISSUE.has_secret(value))
+                self.assertEqual(ISSUE.publication_bytes(value), value.encode())
+                self.assertEqual(ISSUE.terminal_text(value), value)
+                self.assertNotEqual(ISSUE.cli_diagnostic('warning: '+value), ISSUE.HIDDEN_LINE)
+
+    def test_fixed_state_vocabulary_does_not_authorize_operations_or_change_work_result(self):
+        for state in ISSUE.AUTHORIZATION_STATES:
+            for name in ('restart_authorization', 'deployment-authorization', 'WRITE_AUTHORIZATION'):
+                body = json.dumps({name:state}) + '\nISSUE_REPORT: ' + json.dumps({**REPORT,'result':'PARTIAL'})
+                with self.subTest(name=name,state=state):
+                    self.assertEqual(ISSUE.publication_bytes(body), body.encode())
+                    self.assertEqual(ISSUE.parse_report(body), 'PARTIAL')
+
+    def test_credential_fields_and_authorization_headers_are_not_status_fields(self):
+        for name in ('password', 'token', 'access_token', 'api_key', 'Authorization', 'proxy-authorization',
+                     'proxy_authorization', 'HTTP_AUTHORIZATION', 'request_header_authorization',
+                     'restart_authorization_sha256'):
+            for state in ('UNCONFIRMED', 'GRANTED'):
+                with self.subTest(name=name,state=state):
+                    value=json.dumps({name:state})
+                    self.assertTrue(ISSUE.has_secret(value))
+                    self.assertEqual(ISSUE.terminal_text(value), ISSUE.HIDDEN_LINE)
+
+    def test_unknown_strings_and_malformed_members_remain_refused(self):
+        for value in ('synthetic-private-value', 'UNCONFIRMED_EXTRA', 'unconfirmed', 'null', '$EXAMPLE', '${EXAMPLE}'):
+            data=json.dumps({'restart_authorization':value})
+            with self.subTest(value=value):self.assertTrue(ISSUE.has_secret(data))
+        for data in ('{"restart_authorization":"UNCONFIRMED",}', '{"restart_authorization":"UNCONFIRMED"',
+                     'restart_authorization="UNCONFIRMED', 'restart_authorization=UNCONFIRMED:private',
+                     'restart_authorization="UNCONFIRMED"private', 'restart_authorization=UNCONFIRMED/private',
+                     '{"restart_authorization":"UNCONFIRMED","restart_authorization":"GRANTED"}'):
+            with self.subTest(data=data):self.assertTrue(ISSUE.has_secret(data))
+
+    def test_status_match_cannot_hide_adjacent_signatures_or_other_credentials(self):
+        safe='{"restart_authorization":"UNCONFIRMED"}'
+        token=SECRET_VALUES[5]
+        for data in (safe+' '+token, token+' '+safe,
+                     json.dumps({'restart_authorization':'UNCONFIRMED','password':'synthetic-private-value'}),
+                     json.dumps({token+'_authorization':'UNCONFIRMED'}),
+                     'operation_'+token+'_authorization=UNCONFIRMED',
+                     json.dumps({'restart_authorization':token}),
+                     json.dumps({'restart_authorization':'UNCONFIRMED','note':token})):
+            with self.subTest(length=len(data)):
+                self.assertTrue(ISSUE.has_secret(data))
+                with self.assertRaises(ISSUE.ReportError):ISSUE.publication_bytes(data)
+                self.assertEqual(ISSUE.terminal_text(data), ISSUE.HIDDEN_LINE)
+
+    def test_control_split_credentials_are_checked_even_next_to_a_status(self):
+        for char in ('\u200b','\u200c','\x00','\u202e'):
+            token=SECRET_VALUES[5][:3]+char+SECRET_VALUES[5][3:]
+            data=json.dumps({'restart_authorization':'UNCONFIRMED','note':token},ensure_ascii=False)
+            with self.subTest(codepoint=ord(char)),self.assertRaises(ISSUE.ReportError) as exc:
+                ISSUE.publication_bytes(data)
+            self.assertEqual(exc.exception.code,'secret')
+
+
+class AuthorizationStateExecution(Fixture):
+    """両CLIからの権限状態報告を原文で投稿し、秘密混在時は未送信にする。"""
+
+    def final(self):
+        return '合成の状態報告\n{"restart_authorization":"UNCONFIRMED"}\nISSUE_REPORT: '+json.dumps({**REPORT,'result':'PARTIAL'})
+
+    def test_native_paths_post_exact_partial_report_and_read_back_once(self):
+        final=self.final()
+        for cli in ('codex','claude'):
+            with self.subTest(cli=cli):
+                self.control(bad_report=True,prose=final,progress='{"restart_authorization":"UNCONFIRMED"}')
+                before=len(self.calls());text=self.invoke('1','--cli',cli)
+                self.assertIn('Work result: PARTIAL',text)
+                self.assertIn('GitHub report: posted and verified',text)
+                self.assertTrue((self.base/'posted.txt').read_bytes().endswith(final.encode()))
+                calls=self.calls()[before:]
+                self.assertEqual(sum(r['args'][:2]==['issue','comment'] for r in calls),1)
+                self.assertEqual(sum(r['args'][:1]==['api'] for r in calls),1)
+
+    def test_mixed_secret_hides_whole_event_and_never_posts(self):
+        final=self.final().replace('合成の状態報告','合成の状態報告 password=synthetic-private-value')
+        for cli in ('codex','claude'):
+            with self.subTest(cli=cli):
+                self.control(bad_report=True,prose=final,
+                             progress='{"restart_authorization":"UNCONFIRMED","password":"synthetic-private-value"}')
+                text=self.invoke('1','--cli',cli,expected=3)
+                self.assertIn('Secret detected',text)
+                self.assertNotIn('synthetic-private-value',text)
+                self.assertFalse(self.posts())
+
+    def check_updates(self,cli):
+        final=self.final();self.control(final=final)
+        proc,stream=Updates.start_updates(self,cli)
+        text=Updates.finish_updates(self,proc,stream)
+        self.assertIn('Work result: PARTIAL',text)
+        self.assertTrue((self.base/'posted.txt').read_bytes().endswith(final.encode()))
+        self.assertEqual(sum(r['args'][:1]==['api'] for r in self.calls()),1)
+
+    def test_codex_updates_preserve_original_report(self):
+        self.check_updates('codex')
+
+    def test_claude_updates_preserve_original_report(self):
+        self.check_updates('claude')
 
 
 class UsageLimits(unittest.TestCase):

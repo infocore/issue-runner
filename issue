@@ -43,6 +43,7 @@
     Codexの親・子threadは別記し、Claudeのresultはそのまま使う。合算・換算・料金計算は行わない。
     子Agentの通知は親の受領・完了と分離し、当回の親CLIの最終応答だけを報告する。
     安全検査で止まったら、理由とセッションを確認し、標準CLIの保存済み会話で原本を読む。
+    操作名付きauthorizationの既知の状態語は資格情報と区別する。これは操作の承認にはならない。
     認証・課金・設定・会話履歴・再開は標準CLIに委ね、Runnerは独自に永続管理しない。
     サーバは既定60秒・最小30秒の間隔で新しい構造化要求を取得する。Ctrl+Cで受付を止め、子の終端を待つ。
     起動時は全履歴から未着手要求を復元し、以後は固定した取得下限と既知IDで新着と重複を照合する。
@@ -85,7 +86,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.11"
+VERSION = "0.2.12"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -110,6 +111,10 @@ CREDENTIAL_VALUE = (
     r"|'[^'\r\n]+(?:'|(?=[\r\n]|\Z))|[A-Za-z0-9_./+=~!%?@#-]++(?![ \t]*[\[(]))"
 )
 JSON_CREDENTIAL_KEY = re.compile(CREDENTIAL_NAME, re.I)
+AUTHORIZATION_STATE_NAME = re.compile(r"(?:[a-z0-9]+[_-])+authorization", re.I)
+AUTHORIZATION_STATES = frozenset(("UNKNOWN", "UNCONFIRMED", "PENDING", "REQUIRED", "NOT_REQUIRED",
+                                "NOT_APPLICABLE", "NOT_GRANTED", "NOT_APPROVED", "NOT_AUTHORIZED",
+                                "DENIED", "GRANTED", "APPROVED", "AUTHORIZED"))
 SECRET_PATTERN = re.compile(
     r"-----BEGIN (?P<key_type>(?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----[\s\S]*?"
     r"(?:-----END (?P=key_type)-----|\Z)"
@@ -120,9 +125,12 @@ SECRET_PATTERN = re.compile(
     r"|(?i:\b[a-z][a-z0-9+.-]*://[^\s/?#<>:\"'`@]+:[^\s/?#<>\"'`@]+@"
     r"|\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:bearer|basic)[ \t]+[A-Za-z0-9_./+=~-]+"
     r"|\bbearer[ \t]+[A-Za-z0-9_./+=~-]{8,}(?=[ \t]*[\r\n\"'`]|\Z)"
-    r"|\b(?:set-)?cookie[ \t]*:[ \t]*[^\s;=]+=[^\r\n]+"
-    rf"|(?<![\w/-])(?:--)?{CREDENTIAL_NAME}[\"'`*]{{0,2}}[ \t]*(?:=|[:：])[ \t]*{CREDENTIAL_VALUE}"
-    rf"|(?<![\w/-])--{CREDENTIAL_NAME}[ \t]+{CREDENTIAL_VALUE})"
+    r"|\b(?:set-)?cookie[ \t]*:[ \t]*[^\s;=]+=[^\r\n]+)"
+)
+CREDENTIAL_ASSIGNMENT = re.compile(
+    rf"(?<![\w/-])(?:(?:--)?(?P<assigned_name>{CREDENTIAL_NAME})[\"'`*]{{0,2}}[ \t]*(?:=|[:：])[ \t]*"
+    rf"(?P<assigned_value>{CREDENTIAL_VALUE})|--(?P<option_name>{CREDENTIAL_NAME})[ \t]+(?P<option_value>{CREDENTIAL_VALUE}))",
+    re.I,
 )
 REPORT_ERRORS = {
     "missing_report": "Missing final ISSUE_REPORT",
@@ -400,6 +408,36 @@ def cli_value(name, value):
     return [name + "=" + value] if value.startswith("-") else [name, value]
 
 
+def authorization_state(name, value):
+    """操作名付きの権限状態だけを区別し、認証ヘッダや任意の値は除外しない。"""
+    return (isinstance(name, str) and AUTHORIZATION_STATE_NAME.fullmatch(name) is not None
+            and not any(part in ("http", "proxy", "header", "headers")
+                        for part in name.lower().replace("-", "_").split("_")[:-1])
+            and isinstance(value, str) and value in AUTHORIZATION_STATES)
+
+
+def pattern_has_secret(value):
+    """秘密署名は全文で検査し、資格情報の代入には項目と値の文脈を適用する。"""
+    if SECRET_PATTERN.search(value):
+        return True
+    for match in CREDENTIAL_ASSIGNMENT.finditer(value):
+        name = match["assigned_name"] or match["option_name"]
+        literal = match["assigned_value"] or match["option_value"]
+        text = literal
+        if AUTHORIZATION_STATE_NAME.fullmatch(name):
+            if literal.startswith('"'):
+                try:
+                    text = json.loads(literal)
+                except (ValueError, RecursionError):
+                    return True
+            elif literal.startswith("'"):
+                text = literal[1:-1] if literal.endswith("'") else None
+        complete = match.end() == len(value) or value[match.end()].isspace() or value[match.end()] in ",}])`|;"
+        if not complete or not authorization_state(name, text):
+            return True
+    return False
+
+
 def json_text_has_secret(value):
     """文章中のJSONを候補の先頭から読み、原文・復号値・資格情報欄を検査する。"""
     credential_string = False
@@ -409,7 +447,8 @@ def json_text_has_secret(value):
     def inspect_object(pairs):
         nonlocal credential_string
         fields = unique_json(pairs)
-        if any(isinstance(v, str) and v and JSON_CREDENTIAL_KEY.fullmatch(k) for k, v in pairs):
+        if any(isinstance(v, str) and v and JSON_CREDENTIAL_KEY.fullmatch(k) and not authorization_state(k, v)
+               for k, v in pairs):
             credential_string = True
         return fields
 
@@ -472,17 +511,17 @@ def json_text_has_secret(value):
         if credential_string:
             return True
     append(value[end:], validated=False)
-    return (credential_string or SECRET_PATTERN.search("".join(parts)) is not None
-            or ("\\" in value and SECRET_PATTERN.search("".join(decoded)) is not None))
+    return (credential_string or pattern_has_secret("".join(parts))
+            or ("\\" in value and pattern_has_secret("".join(decoded))))
 
 
 def has_secret(value):
     """生の署名とJSONの文字列・資格情報文脈を、表示と公開で共通に検査する。"""
     if '"' in value and ":" in value:
         return json_text_has_secret(value)
-    if SECRET_PATTERN.search(value):
+    if pattern_has_secret(value):
         return True
-    return "\\" in value and SECRET_PATTERN.search(decoded_json_text(value)) is not None
+    return "\\" in value and pattern_has_secret(decoded_json_text(value))
 
 
 def has_control(value):
@@ -1348,6 +1387,7 @@ def parse_args(argv):
                            "Outside Git, qualify the repository. --last uses the native path without updates; check the session.\n"
                            "Runner messages use 🔗 + a type icon + [OWNER/REPO#NUMBER] + English; native CLI text stays in its original language.\n"
                            "Unsafe terminal output is hidden. Reports pass secret and UTF-8 checks, then are posted unchanged once and read back in full.\n"
+                           "Recognized operation authorization states are not credentials; passwords, tokens and authorization headers remain checked.\n"
                            "If validation stops, check the reason and session, then read the native CLI's saved conversation.\n"
                            "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
                            "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"

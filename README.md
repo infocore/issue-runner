@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.11のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.12のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -440,7 +440,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.11の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.12の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -455,7 +455,7 @@ Issue Runner 0.2.11の案内は `🔗`（Runner共通）・種別絵文字・`[o
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ✅ [owner/repo#123] GitHub report: posted and verified https://github.com/owner/repo/issues/123#issuecomment-123456
 🔗 ℹ️ [owner/repo#123] Tokens: unavailable (not reported by native CLI)
-🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 8m 37.8s)
+🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 8m 37.8s)
 ━━━━━━━━━━━━━━━━━━━━
 ```
 
@@ -525,10 +525,10 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.11
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.12
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
-🔗 ℹ️ [owner/repo#123] Time: 2026-12-04 09:15:42 JST (elapsed 12.3s)
+🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
 🔗 ℹ️ [owner/repo#123] Report body (full, safety checked; rejected)
 ━━━━━━━━━━━━━━━━━━━━
 〈実際の画面では、ここに投稿用のヘッダとAIの回答全文が入ります〉
@@ -540,6 +540,18 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 報告本文の不可視文字・制御文字は送信拒否の理由にしません。`Report text warning`で位置などを案内し、本文は削除・置換・正規化・改行変換せず、UTF-8の原文をそのまま送ります。たとえば`U+200C, category Cf, count 1, first in report text at line 33, character 424 (1-based code points)`は、投稿用ヘッダを除いた最終回答の位置です。行・行内位置は1始まりで、LFで次の行に進みます。タブ、結合文字、絵文字も各コードポイントで数えるため、端末の表示幅やUTF-8バイト数とは異なります。警告だけで作業結果やRunner終了値は変えません。GitHub側の拒否・読戻し不一致は送信結果として別に扱います。
 
 端末に直接表示しない文字について、件数と最初の位置を示します。原文にその文字がなくてもJSONエスケープの復号で現れれば、復号文字列全体での検出件数と、最初に検出した文字列内の位置を示します。構造化報告の文字列は、キーを含めた出現順の番号で識別します。該当行やキー名は表示しません。エスケープ表記自体はUTF-8で送れる文字列なので、そのまま投稿対象になります。秘密情報を検出した場合と、原文がUTF-8として送信できない場合は未送信で停止します。UTF-8として解釈できないバイト列にはUnicode位置を付けません。
+
+秘密検査は資格情報と操作の権限状態を区別します。操作名を`_`または`-`で前置した`*_authorization`項目に、次の大文字の状態語が完全な値として入る場合は、資格情報の実値とは扱いません。
+
+`UNKNOWN`、`UNCONFIRMED`、`PENDING`、`REQUIRED`、`NOT_REQUIRED`、`NOT_APPLICABLE`、`NOT_GRANTED`、`NOT_APPROVED`、`NOT_AUTHORIZED`、`DENIED`、`GRANTED`、`APPROVED`、`AUTHORIZED`。
+
+```json
+{"restart_authorization":"UNCONFIRMED","deployment_authorization":"NOT_GRANTED"}
+```
+
+妥当なJSONの復号キー・値と、文章・コマンド例の完全な代入値に同じ区別を適用します。状態語の一部だけの一致、不完全な引用、未知の値、不正JSONの資格情報メンバーには適用しません。パスワード・トークン・APIキー、単独の`Authorization`、および名前に`http`・`proxy`・`header`・`headers`の区切られた要素を含む認証項目は引き続き検査します。`*_authorization_sha256`も状態項目ではありません。秘密署名・秘密鍵・認証ヘッダ等は全文で独立して調べるため、状態語の前後や別項目にある秘密も非表示・未送信の対象です。
+
+この区別は公開・表示のための文字列分類です。`GRANTED`等の記載から操作権限を付与したり、作業結果をPASSへ変更したりしません。原報告の書換え・自動再送・作業の再実行は行いません。
 
 停止時は`Runner version`で実行した版を確認します。正本と導入実体は別なので、`command -v issue`・`issue --version`・`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"`も照合してください。セッション未確定のresumeでは`Requested resume`に要求先を表示しますが、当回の実セッションを確認できたという意味ではありません。
 
@@ -773,7 +785,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 - 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、通知受付を使わないCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告にはUTF-8で送信可能な日本語・Markdownを使います。不可視文字や制御文字は警告対象で、本文の送信拒否条件にはしません。端末表示・引数・識別情報の文字検査は別に維持します。不要な不可視文字やANSIエスケープを挿入せず、説明には `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントの正規のJSONデコードで取得した原文を、削除・置換・正規化・改行変換・再生成せず投稿します。
-- 送信前に原文とJSON文字列の復号表現を検査します。制御文字を除いた検査用表現も既存の秘密検査へ渡し、既知の資格情報が不可視文字で分断された場合も検査します。検査用JSON文字列は再エスケープして文脈を保ち、投稿原文とは分離します。既知の資格情報署名、秘密鍵、パスワード付きURL、資格情報の実値代入などが対象です。妥当なJSONでは未設定の値 `null` と文字列の値を区別します。資格情報欄の空でない文字列は、文字列の `"null"` やシェル変数参照に似た表記も実値として検査します。シェル代入の変数参照はその文脈で扱います。長いファイル名やハッシュだけでは拒否しません。同一イベントの表示断片はまとめて検査します。署名のない未知の秘密や、独立したイベント間に分かれた断片には検出の保証がありません。公開してよい内容だけを報告してください。
+- 送信前に原文とJSON文字列の復号表現を検査します。制御文字を除いた検査用表現も既存の秘密検査へ渡し、既知の資格情報が不可視文字で分断された場合も検査します。検査用JSON文字列は再エスケープして文脈を保ち、投稿原文とは分離します。秘密署名の全文検査と資格情報の代入検査を共通経路で行い、[権限状態の文字列](#73-異常時の診断と報告本文)は項目名・完全な値・文脈で区別します。既知の資格情報署名、秘密鍵、パスワード付きURL、資格情報の実値代入などが対象です。妥当なJSONでは未設定の値 `null` と文字列の値を区別します。資格情報欄の空でない文字列は、文字列の `"null"` やシェル変数参照に似た表記も実値として検査します。シェル代入の変数参照はその文脈で扱います。長いファイル名やハッシュだけでは拒否しません。同一イベントの表示断片はまとめて検査します。署名のない未知の秘密や、独立したイベント間に分かれた断片には検出の保証がありません。公開してよい内容だけを報告してください。
 - JSONの開始候補は本文中の引用符の位置にかかわらず探し、標準デコーダで一つの値を読みます。成功した範囲内の入れ子や文字列を別の候補として再走査しません。曖昧な長い候補の再試行が検査予算を超えた場合やデコーダの深さ制限に達した場合は、保守的に非表示・未送信とします。Codex・Claudeの単一表示、複数断片、診断、モデル等の表示値、最終送信は同じ秘密判定を通ります。
 - ヘッダと原文を連結し、所属・対象・秘密の検査を経て、OPEN状態を再確認します。同じIssueに一度送信して受領コメントのID・URL・本文を読み戻します。容量は標準CLI・OS・GitHub・ghの制約に従います。投稿が拒否された場合は投稿状態と表示可能な理由を示し、本文が端末表示にも安全な場合だけ全文を表示します。
 - 認証、権限、課金、設定、セッション、履歴、ログは標準CLI・OS・利用者に委ねます。Runnerは独自の永続管理ファイルを持ちません。サーバの要求・最小状態はGitHub、当回の受付・排他・実行枠はメモリと抽象ソケットで扱います。サーバの受付・FIFO・並列枠・明示されたIssue間排他は機械的な管理だけを行い、作業内容や成果を判断しません。
