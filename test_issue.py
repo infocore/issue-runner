@@ -5392,6 +5392,36 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         self.assertEqual(len(reports), 2)
         self.assertTrue(all("999999" not in row["body"] for row in reports))
 
+    def check_quota_publication(self,publish):
+        final='原報告の完全保持\r\nISSUE_REPORT: '+json.dumps(REPORT)
+        self.control(quota_events=True,final=final)
+        proc,stream=self.start_server('--max-running','2',*(() if publish else ('--no-publish-rate-limits',)))
+        self.submit(server_request_row(1,1));self.submit(server_request_row(2,2,cli='claude',action='resume',session_id=SID))
+        self.wait_for(lambda:len(self.states('finished'))==2);self.stop_server(proc,stream)
+        states=self.states('finished');self.assertEqual(len(states),2)
+        for state in states:
+            self.assertEqual(state['runner_exit'],0);self.assertTrue(ISSUE.valid_usage(state['usage']))
+            self.assertEqual('rate_limits' in state,publish)
+            if publish:
+                self.assertTrue(ISSUE.valid_rate_limits(state['rate_limits']))
+                windows=state['rate_limits']['windows'];self.assertEqual(len(windows),2)
+                self.assertEqual(windows[0]['remaining_percent'],0)
+        comments=self.data()['comments']
+        records=[row['body'] for row in comments if row['body'].startswith(ISSUE.STATE_PREFIX)]
+        self.assertTrue(records);self.assertTrue(all('\n' not in text for text in records))
+        reports=[row['body'] for row in comments if '- Runner request: ' in row['body']]
+        self.assertEqual(len(reports),2)
+        self.assertTrue(all(body.endswith('\n\n'+final) and 'rate_limits' not in body for body in reports))
+        self.assertTrue(all('rate_limits' not in row for row in self.states('prepared')))
+        self.assertFalse(any(flag in row['args'] for row in self.launches()
+                             for flag in ('--publish-rate-limits','--no-publish-rate-limits')))
+
+    def test_quota_publication_can_be_disabled_without_changing_existing_records(self):
+        self.check_quota_publication(False)
+
+    def test_concurrent_cli_quotas_reach_finished_states_by_default(self):
+        self.check_quota_publication(True)
+
     def test_missing_usage_keeps_confirmed_exit_without_fabricated_counts(self):
         self.control(usage_result={})
         proc, stream = self.start_server(); self.submit(server_request_row())
@@ -5915,6 +5945,306 @@ if _native_ordinal>1:
         new,log=self.start_server();self.submit(server_request_row(2),identifier=2000)
         self.wait_for(lambda:"previous execution UNKNOWN" in self.output(log));self.stop_server(new,log)
         self.assertEqual(len(self.states("prepared")),1)
+
+
+class RateLimitObservations(unittest.TestCase):
+    """表示抑制とは独立した最新観測と、共有枠の取得範囲を確認する。"""
+    @staticmethod
+    def snapshot(cli="codex"):
+        return dict(cli=cli, windows=[dict(bucket="codex" if cli=="codex" else "claude",
+                    window="primary" if cli=="codex" else "five_hour", window_minutes=300,
+                    used_percent=30, remaining_percent=70, resets_at=2000000000, observed_at=1900000000,
+                    source="account/rateLimits/updated" if cli=="codex" else "rate_limit_event")])
+
+    @staticmethod
+    def observe(item, cli, info, at=1900000000):
+        with redirect_stdout(io.StringIO()) as output, mock.patch.object(ISSUE.time,"time",return_value=at):
+            ISSUE.display_rate_limits(item,cli,info,issue=REPO+"#1")
+        return output.getvalue()
+
+    def test_codex_buckets_and_windows_are_independent_and_sorted(self):
+        item={}
+        self.observe(item,"codex",dict(limitId="other",primary=dict(usedPercent=5,windowDurationMins=300)))
+        self.observe(item,"codex",dict(limitId="codex",primary=dict(usedPercent=30,windowDurationMins=300,resetsAt=2000000000),
+                                     secondary=dict(usedPercent=90,windowDurationMins=10080,resetsAt=2000100000)))
+        value=ISSUE.rate_limits_record(item,"codex")
+        self.assertTrue(ISSUE.valid_rate_limits(value))
+        self.assertEqual([(r['bucket'],r['window']) for r in value['windows']],
+                         [('codex','primary'),('codex','secondary'),('other','primary')])
+        self.assertEqual(value['windows'][0],self.snapshot()['windows'][0])
+        self.assertEqual(value['windows'][1]['remaining_percent'],10)
+
+    def test_same_display_band_still_updates_observation_and_preserves_other_times(self):
+        item={};info=dict(limitId="codex",primary=dict(usedPercent=30,windowDurationMins=300,resetsAt=2000000000),
+                         secondary=dict(usedPercent=40,windowDurationMins=10080,resetsAt=2000100000))
+        first=self.observe(item,"codex",info,at=1900000000)
+        text=self.observe(item,"codex",dict(limitId="codex",primary=dict(usedPercent=35,windowDurationMins=300,resetsAt=2000000000)),at=1900000100)
+        self.assertEqual(first.count('Usage:'),2);self.assertEqual(text,'')
+        primary,secondary=ISSUE.rate_limits_record(item,"codex")['windows']
+        self.assertEqual((primary['used_percent'],primary['remaining_percent'],primary['observed_at']),(35,65,1900000100))
+        self.assertEqual(secondary['observed_at'],1900000000)
+
+    def test_partial_new_observation_never_borrows_previous_reset_or_duration(self):
+        item={};self.observe(item,"codex",dict(limitId="codex",primary=dict(usedPercent=30,windowDurationMins=300,resetsAt=2000000000)))
+        self.observe(item,"codex",dict(limitId="codex",primary=dict(usedPercent=35)),at=1900000100)
+        row=ISSUE.rate_limits_record(item,"codex")['windows'][0]
+        self.assertIsNone(row['resets_at']);self.assertIsNone(row['window_minutes'])
+        self.assertEqual(row['observed_at'],1900000100)
+        self.assertIsNone(ISSUE.rate_limits_record({},"codex"))
+
+    def test_percentage_zero_hundred_overage_and_invalid_values(self):
+        for cli in ('codex','claude'):
+            for native,expected in ((0,0),(1,100 if cli=='claude' else 1),(100,10000 if cli=='claude' else 100),
+                                    (130,13000 if cli=='claude' else 130),(None,None),(True,None),('30',None),
+                                    (float('nan'),None),(float('inf'),None),(-1,None),(10**400,None)):
+                with self.subTest(cli=cli,type=type(native).__name__):
+                    info=(dict(limitId='codex',primary=dict(usedPercent=native)) if cli=='codex' else
+                          dict(rateLimitType='five_hour',utilization=native))
+                    item={};self.observe(item,cli,info)
+                    row=ISSUE.rate_limits_record(item,cli)['windows'][0]
+                    self.assertEqual(row['used_percent'],expected)
+                    self.assertEqual(row['remaining_percent'],None if expected is None else max(0,100-expected))
+
+    def test_missing_invalid_and_past_reset_times_do_not_imply_recovery(self):
+        for reset in (None,False,0,-1,'2000000000',float('nan'),float('inf'),10**300,1000000000):
+            item={};self.observe(item,'codex',dict(limitId='codex',primary=dict(usedPercent=110,resetsAt=reset)))
+            row=ISSUE.rate_limits_record(item,'codex')['windows'][0]
+            self.assertEqual(row['resets_at'],1000000000 if reset==1000000000 else None)
+            self.assertEqual(row['remaining_percent'],0)
+        for minutes in (None,True,0,-1,300.5,'300',float('inf'),10**400):
+            item={};self.observe(item,'codex',dict(limitId='codex',primary=dict(usedPercent=30,windowDurationMins=minutes)))
+            self.assertIsNone(ISSUE.rate_limits_record(item,'codex')['windows'][0]['window_minutes'])
+
+    def test_claude_top_level_and_all_observed_unified_windows(self):
+        for key in ('five_hour','seven_day','seven_day_opus','seven_day_sonnet','seven_day_overage_included'):
+            for unified in (False,True):
+                info=(dict(unifiedWindows={key:dict(utilization=.25,resetsAt=2000000000)}) if unified else
+                      dict(rateLimitType=key,utilization=.25,resetsAt=2000000000))
+                item={};self.observe(item,'claude',info)
+                value=ISSUE.rate_limits_record(item,'claude');self.assertTrue(ISSUE.valid_rate_limits(value))
+                self.assertEqual(len(value['windows']),1);row=value['windows'][0]
+                self.assertEqual((row['bucket'],row['window'],row['used_percent'],row['remaining_percent']),('claude',key,25,75))
+                self.assertEqual(row['window_minutes'],300 if key=='five_hour' else 10080)
+
+    def test_unified_snapshot_precedes_top_level_without_field_merging(self):
+        item={};self.observe(item,'claude',dict(rateLimitType='five_hour',utilization=.9,resetsAt=2000000000,
+                 unifiedWindows=dict(five_hour=dict(utilization=.24),seven_day=dict(utilization=.13,resetsAt=2000100000))))
+        rows=ISSUE.rate_limits_record(item,'claude')['windows']
+        self.assertEqual([row['window'] for row in rows],['five_hour','seven_day'])
+        self.assertEqual(rows[0]['remaining_percent'],76);self.assertIsNone(rows[0]['resets_at'])
+        self.assertEqual(rows[1]['remaining_percent'],87)
+
+    def test_unreported_and_unsafe_identifiers_never_create_public_metadata(self):
+        for bucket in (None,'',SECRET_VALUES[0],'fixture@example.invalid','invalid\x1b',False,[]):
+            item={};self.observe(item,'codex',dict(limitId=bucket,primary=dict(usedPercent=30)))
+            self.assertIsNone(ISSUE.rate_limits_record(item,'codex'))
+        for info in (None,{},dict(rateLimitType='future_window',utilization=.5),dict(unifiedWindows={'future_window':{}})):
+            item={};self.observe(item,'claude',info);self.assertIsNone(ISSUE.rate_limits_record(item,'claude'))
+        item={};self.observe(item,'codex',dict(limitId='codex',primary=dict(usedPercent=30),accountId=SID,email='private@example.invalid',credits=SECRET_VALUES[0]))
+        text=json.dumps(ISSUE.rate_limits_record(item,'codex'))
+        for forbidden in (SID,'private@example.invalid',SECRET_VALUES[0],'accountId','credits'):self.assertNotIn(forbidden,text)
+
+    def test_snapshot_capacity_is_bounded_without_changing_display(self):
+        item={}
+        with mock.patch.object(ISSUE,'SERVER_EVENT_BYTE_LIMIT',600):
+            for i in range(5):self.observe(item,'codex',dict(limitId='bucket'+str(i),primary=dict(usedPercent=30)))
+            self.assertTrue(item['rate_limit_hidden']);self.assertEqual(item['rate_limit_observations'],{})
+            self.assertIsNone(ISSUE.rate_limits_record(item,'codex'))
+            self.assertIn('Usage:',self.observe(item,'codex',dict(limitId='last',primary=dict(usedPercent=90))))
+
+    def test_claude_only_confirmed_parent_session_is_recorded(self):
+        options=SimpleNamespace(cli='claude',resume=None)
+        quota=dict(type='rate_limit_event',rate_limit_info=dict(rateLimitType='five_hour',utilization=.3))
+        for item,event in ((dict(session_id=SID),quota),({},dict(quota,session_id=SID))):
+            with redirect_stdout(io.StringIO()):ISSUE.handle_event(item,event,options)
+            self.assertIsNone(ISSUE.rate_limits_record(item,'claude'))
+        item=dict(session_id=SID)
+        with redirect_stdout(io.StringIO()):ISSUE.handle_event(item,dict(quota,session_id=SID),options)
+        self.assertIsNotNone(ISSUE.rate_limits_record(item,'claude'))
+        previous=ISSUE.rate_limits_record(item,'claude')
+        with self.assertRaises(ISSUE.Refused):ISSUE.handle_event(item,dict(quota,session_id=OTHER),options)
+        self.assertEqual(ISSUE.rate_limits_record(item,'claude'),previous)
+        normalized='abcdefab-abcd-4abc-8abc-abcdefabcdef';item=dict(session_id=normalized)
+        with redirect_stdout(io.StringIO()):ISSUE.handle_event(item,dict(quota,session_id=normalized.upper()),options)
+        self.assertIsNotNone(ISSUE.rate_limits_record(item,'claude'))
+
+
+class RateLimitState(unittest.TestCase):
+    """付加情報と終端を分離し、記録・読戻し・再起動の一回性を確認する。"""
+    server=ExecutionEndRecords.server
+    collect=ExecutionEndRecords.collect
+
+    def ended(self, **extra):
+        return dict(event='ended',at=1,time='2026-12-17 12:00',work='PASS',cli='PASS',posting='SUCCESS',
+                    launched=True,valid=True,exit=0,usage=ISSUE.unavailable_usage('codex'),**extra)
+
+    def test_publish_options_are_server_only_exclusive_and_on_by_default(self):
+        self.assertTrue(ISSUE.parse_args(['--server','--repo',REPO]).publish_rate_limits)
+        self.assertTrue(ISSUE.parse_args(['--server','--repo',REPO,'--publish-rate-limits']).publish_rate_limits)
+        self.assertFalse(ISSUE.parse_args(['--server','--repo',REPO,'--no-publish-rate-limits']).publish_rate_limits)
+        for args in (['1','--publish-rate-limits'],['--publish-rate-limits'],['1','--no-publish-rate-limits'],
+                     ['--no-publish-rate-limits'],['--server','--repo',REPO,'--publish-rate-limits','--no-publish-rate-limits']):
+            with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
+
+    def test_documented_single_line_states_match_both_cli_structures(self):
+        section=SCRIPT.with_name('README.md').read_text().split('### 7.5 ',1)[1].split('### 7.6 ',1)[0]
+        examples=re.findall(r'^ISSUE_RUNNER_STATE: (\{[^\n]+\})$',section,re.M)
+        self.assertEqual(len(examples),2)
+        for raw in examples:
+            row=json.loads(raw);self.assertEqual(row['schema_version'],1)
+            self.assertTrue(ISSUE.valid_rate_limits(row['rate_limits']))
+            self.assertTrue(ISSUE.valid_usage(row['usage']))
+        self.assertEqual({json.loads(raw)['rate_limits']['cli'] for raw in examples},{'codex','claude'})
+
+    def test_internal_metadata_and_publish_option_do_not_change_usage_or_exit(self):
+        for publish,code in ((False,0),(True,0),(True,3)):
+            server=self.server();server.options.publish_rate_limits=publish
+            rid,worker=next(iter(server.running.items()));worker.update(event_buffer=b'',started=True)
+            limits=RateLimitObservations.snapshot();row=self.ended(rate_limits=limits)
+            if code:
+                row.update(exit=code,work='UNKNOWN',cli='USAGE_LIMIT',posting='NOT_POSTED')
+            worker['proc'].poll.return_value=code
+            server.display_events(worker,json.dumps(row).encode()+b'\n')
+            saved=[]
+            with mock.patch.object(server.api,'record',side_effect=lambda value,**kw:saved.append(value)):self.collect(server)
+            self.assertEqual(saved[0]['runner_exit'],code);self.assertEqual(saved[0]['usage'],row['usage'])
+            self.assertEqual('rate_limits' in saved[0],publish)
+            if publish:self.assertEqual(saved[0]['rate_limits'],limits)
+            self.assertIn(rid,server.index.ended)
+
+    def test_invalid_foreign_and_future_metadata_never_discard_confirmed_end(self):
+        bad=RateLimitObservations.snapshot();bad['windows'][0]['source']=SECRET_VALUES[0]
+        for limits in (None,{},bad,RateLimitObservations.snapshot('claude'),{'cli':'future','windows':[]}):
+            server=self.server();server.options.publish_rate_limits=True
+            _,worker=next(iter(server.running.items()));worker.update(event_buffer=b'',started=True)
+            server.display_events(worker,json.dumps(self.ended(rate_limits=limits)).encode()+b'\n')
+            self.assertFalse(worker['event_invalid']);self.assertNotIn('rate_limits',worker['end'])
+            saved=[]
+            with mock.patch.object(server.api,'record',side_effect=lambda value,**kw:saved.append(value)):self.collect(server)
+            self.assertEqual(saved[0]['runner_exit'],0);self.assertNotIn('rate_limits',saved[0])
+
+    def test_duplicate_optional_metadata_cannot_overwrite_end_or_mask_core_conflict(self):
+        server=self.server();_,worker=next(iter(server.running.items()));worker.update(event_buffer=b'',started=True)
+        row=self.ended(rate_limits=RateLimitObservations.snapshot())
+        server.display_events(worker,json.dumps(row).encode()+b'\n')
+        server.display_events(worker,json.dumps(self.ended(rate_limits={'invalid':True})).encode()+b'\n')
+        self.assertFalse(worker['event_invalid']);self.assertEqual(worker['end'],row)
+        server.display_events(worker,json.dumps({**row,'exit':3}).encode()+b'\n')
+        self.assertTrue(worker['event_invalid'])
+
+    def test_unconfirmed_exit_or_invalid_protocol_cannot_supply_quota(self):
+        for invalid,code in ((True,0),(False,3)):
+            server=self.server();server.options.publish_rate_limits=True
+            _,worker=next(iter(server.running.items()));worker['event_invalid']=invalid
+            worker['end']=self.ended(rate_limits=RateLimitObservations.snapshot())
+            worker['proc'].poll.return_value=code
+            saved=[]
+            with mock.patch.object(server.api,'record',side_effect=lambda value,**kw:saved.append(value)):self.collect(server)
+            self.assertEqual(saved[0]['runner_exit'],code);self.assertNotIn('rate_limits',saved[0])
+
+    def test_old_new_and_unusable_optional_history_are_terminal_without_reexecution(self):
+        for limits in (None,RateLimitObservations.snapshot(),{'cli':'future'},[SECRET_VALUES[0]]):
+            server=self.server();rid,worker=next(iter(server.running.items()))
+            row=dict(schema_version=1,request_id=rid,issue=worker['request']['issue'],state='finished',runner_exit=0)
+            if limits is not None:row['rate_limits']=limits
+            server.index.ingest([server_comment(row,100,state=True)])
+            self.assertIn(rid,server.index.ended)
+            self.assertEqual(server.index.ingest([server_comment(row,100,state=True)]),[])
+            with self.assertRaises(ValueError):server.index.state({**server.index.prepared[rid],'rate_limits':limits})
+
+    def test_validation_rejects_nonfinite_unknown_fields_duplicates_and_unsafe_names(self):
+        for name,value in (('used_percent',float('nan')),('remaining_percent',True),('observed_at',10**300),
+                           ('bucket',SECRET_VALUES[0]),('source','other'),('window','arbitrary'),('extra',0)):
+            row=RateLimitObservations.snapshot();row['windows'][0][name]=value
+            self.assertFalse(ISSUE.valid_rate_limits(row))
+        row=RateLimitObservations.snapshot();row['windows']*=2
+        self.assertFalse(ISSUE.valid_rate_limits(row))
+        for value in ({'cli':'other','windows':[]},dict(RateLimitObservations.snapshot(),extra=True)):
+            self.assertFalse(ISSUE.valid_rate_limits(value))
+
+    def test_post_validation_and_exact_single_line_readback(self):
+        server=self.server();rid,worker=next(iter(server.running.items()))
+        row=dict(schema_version=1,request_id=rid,issue=worker['request']['issue'],state='finished',runner_exit=0,
+                 rate_limits=RateLimitObservations.snapshot())
+        target=server.api.target;posted=[]
+        def request(path,*,body=None):
+            if body is not None:
+                posted.append(body);return dict(id=100,html_url=reference(identifier=100)),{}
+            return dict(id=100,html_url=reference(identifier=100),issue_url=f'https://api.github.com/repos/{REPO}/issues/1',body=posted[0]),{}
+        with mock.patch.object(server.api,'request',side_effect=request):server.api.record(row)
+        self.assertEqual(len(posted),1);self.assertNotIn('\n',posted[0])
+        self.assertEqual(ISSUE.server_json(posted[0],ISSUE.STATE_PREFIX),row)
+        for invalid in ({**row,'rate_limits':{'private':SECRET_VALUES[0]}},{**row,'state':'prepared'},
+                        {**row,'notification':'received'},{**row,'usage':ISSUE.unavailable_usage('claude')}):
+            with mock.patch.object(server.api,'request') as request,self.assertRaises(ISSUE.Refused):server.api.record(invalid)
+            request.assert_not_called()
+
+    def test_uncertain_post_preserves_snapshot_and_requires_exact_reconciliation(self):
+        server=self.server();server.options.publish_rate_limits=True
+        rid,worker=next(iter(server.running.items()));limits=RateLimitObservations.snapshot()
+        worker['end']=dict(exit=0,usage=ISSUE.unavailable_usage('codex'),rate_limits=limits)
+        saved=[]
+        def lost(row,*,progress):saved.append(row);progress['phase']='readback';raise ISSUE.Refused('readback lost')
+        with mock.patch.object(server.api,'record',side_effect=lost) as post:
+            self.collect(server);expected=saved[0]
+            different=json.loads(json.dumps(expected));different['rate_limits']['windows'][0]['observed_at']+=1
+            with mock.patch.object(server.api,'comments',return_value=([server_comment(different,100,state=True)],0)):
+                server.pending_ends[rid]['check_at']=0;self.collect(server)
+            self.assertIn(rid,server.pending_ends)
+            with mock.patch.object(server.api,'comments',return_value=([server_comment(expected,100,state=True)],0)):
+                server.pending_ends[rid]['check_at']=0;self.collect(server)
+            self.assertEqual(post.call_count,1)
+        self.assertNotIn(rid,server.pending_ends);self.assertEqual(expected['rate_limits'],limits)
+
+    def test_capacity_omits_quota_before_usage_and_preserves_complete_native_data(self):
+        item=dict(work_result='PASS',posting='SUCCESS',execution_result='PASS',launch_started=True)
+        ISSUE.collect_token_usage(item,'codex',TokenUsage().codex(extension='x'*3000))
+        RateLimitObservations.observe(item,'codex',dict(limitId='codex',primary=dict(usedPercent=30)))
+        usage=ISSUE.usage_record(item,'codex')
+        with tempfile.TemporaryFile() as stream:
+            with mock.patch.object(ISSUE,'SERVER_EVENT_BYTE_LIMIT',len(json.dumps(usage).encode())+400):
+                ISSUE.server_display_event(SimpleNamespace(server_event_fd=os.dup(stream.fileno()),cli='codex'),'ended',item,0)
+            stream.seek(0);raw=stream.read();row=json.loads(raw)
+        self.assertNotIn('rate_limits',row);self.assertEqual(row['usage'],usage);self.assertEqual(row['exit'],0)
+        self.assertEqual(raw.count(b'\n'),1)
+
+
+class RateLimitExecution(Fixture):
+    """既存の合成CLIを通し、利用枠の取得有無と報告原文を確認する。"""
+    capture_usage=True
+    start_updates=Updates.start_updates
+    finish_updates=Updates.finish_updates
+
+    def end(self):
+        self.usage_channel.seek(0)
+        return [json.loads(line) for line in self.usage_channel.read().splitlines() if json.loads(line)['event']=='ended'][0]
+
+    def check_update_route(self,cli):
+        self.control(quota_events=True)
+        proc,output=self.start_updates(cli);text=self.finish_updates(proc,output)
+        row=self.end();self.assertEqual(row['exit'],0);self.assertTrue(ISSUE.valid_rate_limits(row['rate_limits']))
+        windows=row['rate_limits']['windows'];self.assertEqual(len(windows),2)
+        self.assertEqual(windows[0]['remaining_percent'],0)
+        self.assertIn('Work result: PASS',text)
+        self.assertNotIn('rate_limits',(self.base/'posted.txt').read_text())
+
+    def test_codex_updates_deliver_latest_quota_once_without_changing_report(self):
+        self.check_update_route('codex')
+
+    def test_claude_updates_deliver_latest_quota_once_without_changing_report(self):
+        self.check_update_route('claude')
+
+    def test_codex_native_and_last_cannot_invent_quota(self):
+        for args in ((),('--last',)):
+            self.control();self.invoke('1',*args)
+            self.assertNotIn('rate_limits',self.end())
+
+    def test_claude_native_preserves_parent_scope_and_original_publication(self):
+        event=dict(type='rate_limit_event',session_id=SID,rate_limit_info=dict(rateLimitType='seven_day_opus',utilization=.25,resetsAt=2000000000))
+        self.control(events=[event]);self.invoke('1','--cli','claude')
+        row=self.end()['rate_limits']['windows'][0]
+        self.assertEqual((row['window'],row['used_percent'],row['remaining_percent']),('seven_day_opus',25,75))
+        self.assertEqual(len(self.posts()),1);self.assertNotIn('rate_limits',(self.base/'posted.txt').read_text())
 
 
 if __name__ == "__main__":

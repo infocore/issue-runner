@@ -192,7 +192,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.12のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.13のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -400,7 +400,7 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
              [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
        issue --server --repo OWNER/REPO [--work-root PATH]
              [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]
-             [--idle-timeout SECONDS]
+             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]
        issue -h | --help | --version
 ```
 
@@ -424,6 +424,8 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
 | `--max-running N` | サーバで任意、1 | 正の整数。2以上の並列実行に対応 |
 | `--poll-interval SECONDS` | サーバで任意、60 | 通常の監視間隔。秒単位、30未満は拒否 |
 | `--idle-timeout SECONDS` | サーバで任意、0 | 正の整数でIdle時間の後半から省通信し、期限で正常終了。0は無効、負数は拒否 |
+| `--publish-rate-limits` | サーバで任意、既定有効 | 観測済みの共有利用枠を実行終了STATEへ記録することを明示指定 |
+| `--no-publish-rate-limits` | サーバで任意 | 共有利用枠を実行終了STATEへ記録しない。有効化指定と同時指定不可。コンソール表示には影響しない |
 | `--exclude-issue NUMBER` | サーバで任意、繰返し可 | 管理用Issue等の明示除外 |
 | `--request-id UUID`, `--body-sha256 HEX` | サーバ子実行で対指定 | 要求対応ヘッダと転送本文SHA照合。通常の手動実行では不要 |
 
@@ -440,7 +442,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.12の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.13の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
@@ -525,7 +527,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.12
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.13
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
@@ -619,15 +621,57 @@ Codexが当回のthread・turnについて `error` 通知を出しても、モ�
 標準CLIから利用枠通知が届くと、報告された残量とリセット予定を表示します。Codexは通知対応経路の`account/rateLimits/updated`、Claudeは両経路の`rate_limit_event`を使います。Codexの使用率と枠の長さ、Claudeの`utilization`・`resetsAt`・取得できた`unifiedWindows`を読み、5時間枠は`5h`、週間枠は`7d`として表示します。枠の長さが確認できないCodex通知は`primary`・`secondary`で区別します。モデル別など別の枠が報告されれば、その区別も表示します。
 
 ```text
-🔗 ⚠️ [owner/repo#123] Usage: Codex / 5h / 10% remaining / resets 2026-12-05 20:30:00 JST (in 30m 0.0s)
-🔗 ℹ️ [owner/repo#123] Usage: Claude Code / 7d / 70% remaining / resets 2026-12-08 12:00:00 JST (in 64h 0m 0.0s)
+🔗 ⚠️ [owner/repo#123] Usage: Codex / 5h / 10% remaining / resets 2026/12/05 20:30:00 JST (in 30m 0.0s)
+🔗 ℹ️ [owner/repo#123] Usage: Claude Code / 7d / 70% remaining / resets 2026/12/08 12:00:00 JST (in 64h 0m 0.0s)
 ```
 
 `Usage`行は枠ごとの初回と残量20%・10%・0%の閾値に達したときに表示し、同じリセット期間の同じ警告は繰り返しません。CLI自身の利用制限エラー・警告は別に表示します。リセット予定は端末のタイムゾーンで表示します。リセットまでの時間は、今後作業できる残り時間ではありません。予定時刻を過ぎても、利用可能になったとは推測しません。
 
-値がない場合は`remaining unavailable`・`reset time unavailable`と表示するか、両方なければ表示しません。使用率が常に得られることや、5時間枠・週間枠の両方が毎回通知されることは保証しません。CLIから更新がない間、別端末の利用による残量変化も取得しません。Codexの`--no-accept-updates`と`--last`では利用枠表示を保証しません。
+値がない場合は`remaining unavailable`・`reset time unavailable`と表示するか、両方なければ表示しません。使用率が常に得られることや、5時間枠・週間枠の両方が毎回通知されることは保証しません。CLIから更新がない間、別端末の利用による残量変化も取得しません。Codexの`--no-accept-updates`と`--last`のexec経路では利用枠を取得せず、終了STATEの`rate_limits`も省略します。
 
-Runnerによる定期取得、追加のモデル要求、外部API連携、認証情報の読取り、常駐監視や永続保存は行いません。表示の有無は作業判定・終了コード・投稿可否を変更せず、利用枠の表示をGitHub報告へ追記しません。確認したい時点の利用枠は、標準CLIの対話画面でCodexの`/status`、Claudeの`/usage`も利用できます。
+サーバは既定で、子Runnerが受信した最新の利用枠を実行終了の`ISSUE_RUNNER_STATE`へ任意項目`rate_limits`として記録します。`--publish-rate-limits`は明示的な有効化指定です。記録を無効にする場合は`--no-publish-rate-limits`を指定します。両オプションの同時指定は拒否します。指定の有無でコンソール表示は変わりません。**アカウント等の共有契約に関する残量情報なので、公開リポジトリ等へ記録してよいか確認し、不要な場合は明示的に無効化してください。**
+
+```sh
+issue --server --repo owner/repo --max-running 2
+```
+
+利用枠情報をGitHubへ記録しない場合も、既存のコンソール表示は維持します。
+
+```sh
+issue --server --repo owner/repo --max-running 2 --no-publish-rate-limits
+```
+
+`rate_limits`は当回実行の消費量ではなく、当回に観測した共有枠・モデル別枠の最新値です。表示の閾値に達していない更新も保持し、同じ`bucket`・`window`の値を受信順に置き換えます。通知されなかった別の枠は、その枠を最後に観測した`observed_at`のまま保持します。別々の通知の数値を一つの観測へ合成せず、欠落した使用率・長さ・リセット予定を前の通知から補いません。実行間の状態継承や全通知の履歴保存はありません。
+
+Codexは`rateLimits.limitId`を`bucket`とし、`primary`・`secondary`を独立して記録します。報告された別bucketも分離します。`limitId`が取得できない通知をコンソールで表示できても、記録用のbucketは推定しません。Claudeは`bucket`を`claude`とし、`rateLimitType`または`unifiedWindows`に実際に存在した`five_hour`・`seven_day`・`seven_day_opus`・`seven_day_sonnet`・`seven_day_overage_included`だけを記録します。共有枠とモデル別枠を合算せず、報告のないモデル別枠を作りません。`unifiedWindows`内に同じ枠がある場合は、その枠全体を優先し、外側の数値で穴埋めしません。`unifiedWindows`は[公開実測](https://github.com/anthropics/claude-code/issues/91857)のある任意情報で、常に存在する公開仕様とはみなしません。Claudeの記録は照合済み親sessionからの通知に限ります。
+
+`rate_limits`の外枠は`cli`（`codex`または`claude`）と、空でない`windows`配列です。配列は`bucket`・`window`の順に整列し、同じ組の重複はありません。各要素は以下の8項目を持ちます。
+
+| 項目 | 型と意味 |
+| --- | --- |
+| `bucket` | 文字列。Codexが報告した`limitId`、またはClaudeの`claude` |
+| `window` | 文字列。Codexは`primary`・`secondary`、Claudeは上記の取得元識別子 |
+| `window_minutes` | 正の整数または`null`。Codexの`windowDurationMins`。Claudeは識別子の意味に従い5時間枠が300、週間枠が10080 |
+| `used_percent` | 非負の有限数または`null`。Codexの`usedPercent`、Claudeの比率`utilization`を100倍した百分率。100超も保持 |
+| `remaining_percent` | 非負の有限数または`null`。`max(0, 100 - used_percent)`。使用率不明なら推定せず`null` |
+| `resets_at` | 正の有限数または`null`。取得したリセット予定のUnix秒。過去時刻も保持し、枠の回復は推定しない |
+| `observed_at` | 正の有限数または`null`。その通知を受信したOS時刻のUnix秒。同じ通知の各枠では同じ値 |
+| `source` | Codexは`account/rateLimits/updated`、Claudeは`rate_limit_event` |
+
+欠落・不正型・非有限数・表現不能な日時は`null`とします。記録可能な枠を取得できなかった実行は`rate_limits`全体を省略します。枠の識別子は既存の公開可能メタデータ検査を通し、メールアドレスを含む識別子も記録しません。CLIイベント原文、アカウントID、認証情報、決済情報などを転載しません。保持は実行中のメモリ内だけで、内部イベントの既存容量制限を超える場合は利用枠情報を先に省略して`usage`を優先します。
+
+以下は構造説明用の例です。STATEは識別子・半角スペース・改行なしJSONの1行で投稿します。Codex・Claudeで同じ`rate_limits`構造を使い、既存の`usage`の内容は変更しません。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0,"usage":{"cli":"codex","records":[]},"rate_limits":{"cli":"codex","windows":[{"bucket":"codex","window":"primary","window_minutes":300,"used_percent":30,"remaining_percent":70,"resets_at":1797500000,"observed_at":1797490000,"source":"account/rateLimits/updated"},{"bucket":"codex","window":"secondary","window_minutes":10080,"used_percent":50,"remaining_percent":50,"resets_at":1798000000,"observed_at":1797489000,"source":"account/rateLimits/updated"}]}}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","issue":"owner/repo#124","state":"finished","runner_exit":0,"usage":{"cli":"claude","records":[]},"rate_limits":{"cli":"claude","windows":[{"bucket":"claude","window":"five_hour","window_minutes":300,"used_percent":24,"remaining_percent":76,"resets_at":1797500000,"observed_at":1797490000,"source":"rate_limit_event"},{"bucket":"claude","window":"seven_day_opus","window_minutes":10080,"used_percent":60,"remaining_percent":40,"resets_at":1798000000,"observed_at":1797490000,"source":"rate_limit_event"}]}}
+```
+
+付加先はstart/resumeによる実行の`state:finished`だけです。prepared・notify・receipt・update・cancel等のSTATE、Agentの最終報告原文、`ISSUE_REPORT`、報告ヘッダには追加しません。利用枠が不正・未取得でも、照合済みの正常な終了情報を破棄せず、作業判定・Runner終了値・投稿可否・並行実行制御を変えません。終了STATEの投稿・全文読戻し・結果不明時の同ID照合は既存経路を使い、数値や観測時刻まで完全一致を要求します。投稿結果不明時は再投稿せず、同一記録を照合します。
+
+`rate_limits`のない終了STATEと、付加情報が未対応・不正な終了STATEのどちらも、既存の照合済み終端を維持します。切戻し先の版が`rate_limits`付き終了STATEを読めるかを事前に確認してください。未対応の版で同じ履歴を監視する切戻しはできません。既存履歴の変更・削除・再投稿・実行し直しで互換性を確保しません。更新や対応版への切戻しは、サーバと全子Runnerの終端後に既存の配置手順で行います。
+
+Runnerによる定期的な利用枠取得、`account/rateLimits/read`の追加呼出し、専用CLI起動、追加AI推論、外部API連携、認証情報の直接読取り、常駐監視やローカル永続保存は行いません。確認したい時点の利用枠には標準CLIの対話画面も利用できます。
 
 ### 7.6 使用量のサマリとJSON
 

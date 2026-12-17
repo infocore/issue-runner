@@ -11,6 +11,7 @@
                 [--accept-updates | --no-accept-updates | --notify]
                 [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [-- 表示引数]
     issue --server --repo owner/repo [--max-running 2] [--poll-interval 60] [--idle-timeout 1800]
+                 [--publish-rate-limits | --no-publish-rate-limits]
     issue --help       使用法と引数
     issue --version    導入版
 
@@ -38,6 +39,7 @@
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
     親CLIの正規イベントでモデル混雑を確認すると当回のRunnerだけを停止する。モデル切替や再実行は行わない。
     利用枠通知が届くと残量とリセット予定を表示し、残量20%・10%・0%で警告する。
+    観測済みの共有利用枠は既定で終了STATEへ記録する。公開範囲を確認し、不要なら--no-publish-rate-limitsで無効にする。
     親CLIの利用上限エラーを確認して失敗した実行は、終了表示と固定行でUSAGE_LIMITに分類する。
     CLIの使用量は終了表示で桁区切りのサマリ、サーバ終了STATEではネイティブJSONとして示す。
     Codexの親・子threadは別記し、Claudeのresultはそのまま使う。合算・換算・料金計算は行わない。
@@ -86,7 +88,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.12"
+VERSION = "0.2.13"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -978,43 +980,138 @@ def show_cli_diagnostic(label, *parts, full=False, icon="❌", issue="unresolved
     return label + ": " + (diagnostic_text([detail]) if full else detail)
 
 
-def display_rate_limits(item, cli, info, *, issue):
-    """CLIが報告した利用枠を表示し、同じ期間の閾値警告を重複させない。"""
-    if not isinstance(info, dict):
-        return
-    state = item.setdefault("rate_limits", {})
+CLAUDE_RATE_WINDOWS = {"five_hour": (300, "5h"), "seven_day": (10080, "7d"),
+                       "seven_day_opus": (10080, "7d Opus"), "seven_day_sonnet": (10080, "7d Sonnet"),
+                       "seven_day_overage_included": (10080, "7d included")}
+
+
+def rate_limit_number(value, *, timestamp=False):
+    """欠落・不正な数値と表現不能な日時を、推測せずnullにする。"""
+    try:
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            return None
+        if timestamp:
+            if value <= 0:
+                return None
+            datetime.fromtimestamp(value).astimezone()
+        return value
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def rate_limit_windows(cli, info):
+    """既存通知の選択フィールドだけを、表示と終了記録で共通に正規化する。"""
+    if not isinstance(info, dict) or cli not in LABELS:
+        return []
     windows = []
     if cli == "codex":
-        bucket = info.get("limitId") or "codex"
-        if not public_metadata(bucket):
-            return
+        bucket = info.get("limitId") or None
+        if bucket is not None and (not public_metadata(bucket) or "@" in bucket):
+            return []
         for key in ("primary", "secondary"):
             window = info.get(key)
             if isinstance(window, dict):
                 minutes = window.get("windowDurationMins")
-                label = {300: "5h", 10080: "7d"}.get(minutes) if type(minutes) is int else None
-                windows.append((bucket, key, label, window.get("usedPercent"), window.get("resetsAt")))
+                minutes = minutes if type(minutes) is int and minutes > 0 and rate_limit_number(minutes) is not None else None
+                windows.append((bucket, key, minutes, window.get("usedPercent"), window.get("resetsAt")))
     else:
         unified = info.get("unifiedWindows")
+        present = set()
         if isinstance(unified, dict):
-            for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+            for key, (minutes, _) in CLAUDE_RATE_WINDOWS.items():
                 window = unified.get(key)
                 if isinstance(window, dict):
-                    windows.append(("claude", label, label, window.get("utilization"), window.get("resetsAt")))
+                    present.add(key)
+                    windows.append(("claude", key, minutes, window.get("utilization"), window.get("resetsAt")))
         key = info.get("rateLimitType")
-        label = {"five_hour": "5h", "seven_day": "7d", "seven_day_opus": "7d Opus",
-                 "seven_day_sonnet": "7d Sonnet", "seven_day_overage_included": "7d included"}.get(key) if isinstance(key, str) else None
-        if label and not any(row[2] == label for row in windows):
-            windows.append(("claude", label, label, info.get("utilization"), info.get("resetsAt")))
-    for bucket, key, label, used, reset in windows:
-        if type(used) not in (int, float) or (type(used) is float and not math.isfinite(used)) or used < 0:
-            used = None
-        elif cli == "claude":
-            used *= 100
-        remaining = max(0, 100 - used) if used is not None else None
+        if isinstance(key, str) and key in CLAUDE_RATE_WINDOWS and key not in present:
+            windows.append(("claude", key, CLAUDE_RATE_WINDOWS[key][0], info.get("utilization"), info.get("resetsAt")))
+    observed = rate_limit_number(time.time(), timestamp=True)
+    result = []
+    for bucket, key, minutes, used, reset in windows:
+        used = rate_limit_number(used)
+        if used is not None and cli == "claude":
+            used = rate_limit_number(used * 100)
+        stamp = rate_limit_number(reset, timestamp=True)
+        # 表現不能な日時を持つ通知の端末表示は抑制し、記録用の有効な数値は保持する。
+        displayable = not (type(reset) in (int, float) and reset > 0
+                           and (type(reset) is int or math.isfinite(reset)) and stamp is None)
+        result.append((dict(bucket=bucket, window=key, window_minutes=minutes, used_percent=used,
+                            remaining_percent=max(0, 100 - used) if used is not None else None,
+                            resets_at=stamp, observed_at=observed,
+                            source="account/rateLimits/updated" if cli == "codex" else "rate_limit_event"), displayable))
+    return result
+
+
+def valid_rate_limits(value):
+    """選択済みの利用枠メタデータだけを許し、終了判定とは独立して検査する。"""
+    try:
+        if (not isinstance(value, dict) or set(value) != {"cli", "windows"} or value["cli"] not in LABELS
+                or not isinstance(value["windows"], list) or not value["windows"]):
+            return False
+        keys = []
+        for row in value["windows"]:
+            if not isinstance(row, dict) or set(row) != {"bucket", "window", "window_minutes", "used_percent",
+                                                        "remaining_percent", "resets_at", "observed_at", "source"}:
+                return False
+            bucket, key = row["bucket"], row["window"]
+            if not public_metadata(bucket) or "@" in bucket or not isinstance(key, str):
+                return False
+            if value["cli"] == "codex":
+                if key not in ("primary", "secondary") or row["source"] != "account/rateLimits/updated":
+                    return False
+            elif bucket != "claude" or key not in CLAUDE_RATE_WINDOWS or row["source"] != "rate_limit_event":
+                return False
+            minutes = row["window_minutes"]
+            if minutes is not None and (type(minutes) is not int or minutes <= 0 or rate_limit_number(minutes) is None):
+                return False
+            for name in ("used_percent", "remaining_percent", "resets_at", "observed_at"):
+                if row[name] is not None and rate_limit_number(row[name], timestamp=name.endswith("_at")) is None:
+                    return False
+            used = row["used_percent"]
+            if row["remaining_percent"] != (max(0, 100 - used) if used is not None else None):
+                return False
+            keys.append((bucket, key))
+        text = json.dumps(value, ensure_ascii=True, allow_nan=False)
+        return (keys == sorted(set(keys)) and len(text.encode()) <= SERVER_EVENT_BYTE_LIMIT
+                and not (has_secret(text) or control_detail(text) or RAW_REPORT.search(text)))
+    except (Refused, ValueError, TypeError, KeyError, RecursionError, UnicodeError):
+        return False
+
+
+def rate_limits_record(item, cli):
+    """当回の各枠の最新観測だけを返し、未取得は項目ごと省略できるようにする。"""
+    try:
+        rows = item.get("rate_limit_observations", {})
+        value = dict(cli=cli, windows=[rows[key] for key in sorted(rows)])
+        return copy.deepcopy(value) if valid_rate_limits(value) else None
+    except (TypeError, ValueError, KeyError, RecursionError):
+        return None
+
+
+def display_rate_limits(item, cli, info, *, issue, record=True):
+    """最新観測を保持し、同じ期間の閾値警告の表示だけを抑制する。"""
+    windows = rate_limit_windows(cli, info)
+    if not windows:
+        return
+    if record and not item.get("rate_limit_hidden"):
+        observations = item.setdefault("rate_limit_observations", {})
+        for row, _ in windows:
+            if row["bucket"] is not None:
+                observations[(row["bucket"], row["window"])] = row
+        if observations and rate_limits_record(item, cli) is None:
+            observations.clear()
+            item["rate_limit_hidden"] = True
+    state = item.setdefault("rate_limit_display", {})
+    for row, displayable in windows:
+        if not displayable:
+            continue
+        bucket, key = row["bucket"] or "codex", row["window"]
+        label = (CLAUDE_RATE_WINDOWS[key][1] if cli == "claude" else
+                 {300: "5h", 10080: "7d"}.get(row["window_minutes"]))
+        remaining, reset = row["remaining_percent"], row["resets_at"]
         previous = state.get((bucket, key))
         label = label or (previous[2] if previous else key)
-        reset = reset if type(reset) in (int, float) and (type(reset) is int or math.isfinite(reset)) and reset > 0 else None
         if reset is None and previous:
             reset = previous[0]
         band = sum(remaining <= threshold for threshold in (20, 10, 0)) if remaining is not None else -1
@@ -1379,7 +1476,7 @@ def parse_args(argv):
                           "             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
                           "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
                           "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
-                          "             [--idle-timeout SECONDS]\n"
+                          "             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
                           "       %(prog)s -h | --help | --version",
                     epilog="Place display arguments after Runner arguments (the -- separator is optional).\n"
                            "  Codex: --color auto|always|never    Claude Code: --name NAME\n"
@@ -1391,6 +1488,7 @@ def parse_args(argv):
                            "If validation stops, check the reason and session, then read the native CLI's saved conversation.\n"
                            "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
                            "Quota display uses native events only (Codex App Server or Claude stream-json); no background polling.\n"
+                           "Observed shared quota windows are included only in server finished STATE by default; --no-publish-rate-limits disables publication.\n"
                            "Subagent messages do not acknowledge Runner input or supply the parent run's final report.\n"
                            "CLI-reported tokens appear at exit and in server finished STATE usage JSON, never in the report header.\n"
                            "Both CLIs share usage {cli,records}; each record preserves native fields in data.\n"
@@ -1433,6 +1531,11 @@ def parse_args(argv):
     parser.add_argument("--max-running", type=int, default=1, help="server execution slots (default: 1)")
     parser.add_argument("--poll-interval", type=int, default=60, help="server polling seconds (minimum: 30, default: 60)")
     parser.add_argument("--idle-timeout", type=int, default=0, help="reduce polling in the second half of Idle and exit after these seconds (0: disabled, default: 0)")
+    quotas = parser.add_mutually_exclusive_group()
+    quotas.add_argument("--publish-rate-limits", action="store_true", default=True,
+                        help="publish observed shared quota metadata in server finished STATE (default: on)")
+    quotas.add_argument("--no-publish-rate-limits", dest="publish_rate_limits", action="store_false",
+                        help="omit shared quota metadata from server finished STATE")
     parser.add_argument("--exclude-issue", type=int, action="append", default=[], help="server Issue exclusion; repeat as needed")
     parser.add_argument("--request-id", help="request UUID added to server worker reports")
     parser.add_argument("--body-sha256", help="expected SHA-256 of the exact Issue body before forwarding")
@@ -1468,7 +1571,8 @@ def parse_args(argv):
         options.repo = repo_name(*match.groups())
         update_address(Workspace(options.repo, "", False), 1)
         return options
-    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue", "--idle-timeout"}
+    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue", "--idle-timeout",
+                    "--publish-rate-limits", "--no-publish-rate-limits"}
     if not options.issue or any(t.partition("=")[0] in server_flags for t in runner):
         raise Refused("Server arguments require --server; manual execution requires ISSUE")
     if bool(options.request_id) != bool(options.body_sha256):
@@ -1563,7 +1667,8 @@ def handle_event(item, event, options):
         if expected is None:
             item["early_session_id"] = reported
     if options.cli == "claude" and kind == "rate_limit_event":
-        display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
+        display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue,
+                            record=item.get("session_id") is not None and "session_id" in event)
     if options.cli == "claude" and (kind, event.get("subtype")) == ("system", "init"):
         claude_usage_init(item, event)
     note_usage_limit(item, options.cli, event)
@@ -2456,7 +2561,8 @@ def execute_updates(options, item, target, executable, source):
                                 item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
                             stop_for_capacity(item, event, "claude", issue=issue)
                         if kind == "rate_limit_event":
-                            display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue)
+                            display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue,
+                                                record=sid is not None and "session_id" in event)
                         message = event.get("message")
                         blocks = message.get("content", []) if isinstance(message, dict) else []
                         tool_use = any(isinstance(block, dict) and block.get("type") == "tool_use"
@@ -2745,8 +2851,14 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
                    launched=bool(item.get("launch_started")), valid=not bool(item.get("report_error")), exit=outcome)
         if event == "ended":
             row["usage"] = usage_record(item, getattr(options, "cli", None))
+            limits = rate_limits_record(item, getattr(options, "cli", None))
+            if limits is not None:
+                row["rate_limits"] = limits
     try:
         raw = json.dumps(row, ensure_ascii=True, allow_nan=False).encode() + b"\n"
+        if len(raw) > SERVER_EVENT_BYTE_LIMIT and event == "ended":
+            row.pop("rate_limits", None)
+            raw = json.dumps(row, ensure_ascii=True, allow_nan=False).encode() + b"\n"
         if len(raw) > SERVER_EVENT_BYTE_LIMIT and event == "ended":
             row["usage"] = unavailable_usage(getattr(options, "cli", None))
             raw = json.dumps(row, ensure_ascii=True).encode() + b"\n"
@@ -3142,6 +3254,10 @@ class ServerAPI:
         """最小の状態コメントを一度投稿し、既存の完全読戻しで確認する。"""
         if "usage" in row and not valid_usage(row["usage"]):
             raise Refused("Invalid usage metadata")
+        if "rate_limits" in row and (row.get("state") != "finished" or "runner_exit" not in row or "notification" in row
+                                     or not valid_rate_limits(row["rate_limits"])
+                                     or "usage" in row and row["usage"]["cli"] not in (None, row["rate_limits"]["cli"])):
+            raise Refused("Invalid rate limit metadata")
         repo, number = issue_ref(row["issue"])
         if repo != self.target.repo:
             raise Refused("Server record destination mismatch")
@@ -3192,7 +3308,7 @@ class ServerIndex:
             self.control_state(row)
             return
         extra = ({"action", "body_sha256", "target_request_id", "exclusive_with"} if state == "prepared" else
-                 {"runner_exit", "notification", "usage"} if state == "finished" else
+                 {"runner_exit", "notification", "usage", "rate_limits"} if state == "finished" else
                  {"notification", "target_request_id", "body_sha256", "message_id"} if state == "receipt" else set())
         if (row.keys() - common - extra or not common <= row.keys() or repo != self.repo
                 or row["issue"] != f"{repo}#{number}" or type(row.get("schema_version")) is not int or row["schema_version"] != 1):
@@ -3249,10 +3365,11 @@ class ServerIndex:
                     if rid in self.notification_states and self.notification_states[rid] != row:
                         raise ValueError()
                     self.notification_states[rid] = row
-                elif (set(row) not in (common | {"runner_exit"}, common | {"runner_exit", "usage"})
+                elif (not common | {"runner_exit"} <= set(row)
+                      or set(row) - common - {"runner_exit", "usage", "rate_limits"}
                       or type(row["runner_exit"]) is not int):
                     raise ValueError()
-                # 使用量の形式が利用不能でも、照合済み終端を未実行へ戻さない。
+                # 使用量・利用枠の形式が利用不能でも、照合済み終端を未実行へ戻さない。
             self.ended.add(rid)
         else:
             raise ValueError()
@@ -3783,6 +3900,10 @@ class IssueServer:
             end = worker["end"]
             row["usage"] = (end["usage"] if end and not worker["event_invalid"] and end["exit"] == code and "usage" in end
                             else unavailable_usage(worker["request"]["cli"]))
+            if (getattr(self.options, "publish_rate_limits", True) and end and not worker["event_invalid"]
+                    and end["exit"] == code and valid_rate_limits(end.get("rate_limits"))
+                    and end["rate_limits"]["cli"] == worker["request"]["cli"]):
+                row["rate_limits"] = end["rate_limits"]
             self.pending_ends[rid] = dict(request=worker["request"], row=row, attempted=False, progress={}, check_at=0)
         self.record_ends()
 
@@ -3818,7 +3939,7 @@ class IssueServer:
                     self.index.state(row)
                 else:
                     entry["attempted"] = True
-                    fields = {key: row[key] for key in ("runner_exit", "usage") if key in row}
+                    fields = {key: row[key] for key in ("runner_exit", "usage", "rate_limits") if key in row}
                     self.record(entry["request"], "finished", progress=progress, **fields)
                 del self.pending_ends[rid]
             except (Refused, OSError, ValueError, TypeError) as exc:
@@ -3863,16 +3984,22 @@ class IssueServer:
                                   notify_rejected="Notify REJECTED", notify_stale="Notify STALE", notify_unknown="Notify UNKNOWN")
                     if self.console:
                         self.console.event(issue_ref(worker["request"]["issue"])[1], labels[row["event"]], row["time"], row["at"])
-                elif (row.get("event") == "ended" and set(row) in (
-                        basic | {"work", "cli", "posting", "launched", "valid", "exit"},
-                        basic | {"work", "cli", "posting", "launched", "valid", "exit", "usage"})
+                elif (row.get("event") == "ended"
+                      and basic | {"work", "cli", "posting", "launched", "valid", "exit"} <= set(row)
+                      and not set(row) - basic - {"work", "cli", "posting", "launched", "valid", "exit", "usage", "rate_limits"}
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
                       and row["cli"] in ("PASS", "FAIL", "USAGE_LIMIT") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
                       and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
                     if "usage" in row and (not valid_usage(row["usage"]) or row["usage"]["cli"] != worker["request"]["cli"]):
                         row["usage"] = unavailable_usage(worker["request"]["cli"])
-                    if worker["end"] is not None and worker["end"] != row:
-                        raise ValueError()
+                    if "rate_limits" in row and (not valid_rate_limits(row["rate_limits"])
+                                                  or row["rate_limits"]["cli"] != worker["request"]["cli"]):
+                        row.pop("rate_limits")
+                    if worker["end"] is not None:
+                        if ({k: v for k, v in worker["end"].items() if k != "rate_limits"}
+                                != {k: v for k, v in row.items() if k != "rate_limits"}):
+                            raise ValueError()
+                        continue
                     worker["end"] = row
                 else:
                     raise ValueError()
