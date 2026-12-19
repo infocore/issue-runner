@@ -85,6 +85,8 @@ claude auth status >/dev/null 2>&1 && echo 'Claude ログイン済み'
 
 対象リポジトリを連携先に含め、Issue本文と報告コメントを読めることを確認します。AIにIssueの作成や本文の更新も依頼する場合は、その操作に対応する連携機能と書込み権限が必要です。読み取り専用の連携では、利用者が指示をIssue本文に登録します。
 
+ChatGPTから並列・順次・結果分岐の要求を作成する場合は、[使用パターンと共通テンプレート](#536-chatgptによる並列実行と結果分岐)から選びます。JSON項目の定義は[実行要求](#531-実行要求)、コンソールの例は[終了画面の読み方](#71-終了画面の読み方)を参照してください。
+
 ## 4. インストール
 
 初回導入と更新には同じコマンドを使います。配布するのは `issue` 一点です。正本は自分が所有する信頼済みの通常ファイル、配置先は自分が管理する実ディレクトリとします。既に配置済みの場合は、上書きしてよい通常ファイルであることを確認してください。関連するRunnerをすべて終了してから、配置操作を一つずつ実行します。
@@ -153,7 +155,7 @@ CLI・モデル・セッションIDの再指定は不要です。通知側は取
 
 受付はOS利用者・作業ルートの実パス・repo・Issue番号で識別します。同じ組合せの受付は一つです。他の作業コピーへの通知には、その起動ルートへ移動する必要があります。通知受付を無効にした実行や異なるIssueの実行は排他しません。同じ本文のSHA-256は当回のメモリで重複配送を防ぎます。本文を戻した場合も当回受理済みなら再配送しません。永続ログ・台帳・ソケットファイルは作成しません。
 
-通知は `🔗 📥 [owner/repo#123] Update accepted (CLI receipt unconfirmed)` を返して終了します。終了コード0はRunner受付の成功を示します。取得開始順が逆転した通知の拒否も終了コード3です。初回本文と同じ場合も`Identical body already accepted (not delivered again)` で終了します。親Runnerは後でCLIの受領を確認できたときに `🔗 📨 [owner/repo#123] CLI received the update (work completion unconfirmed)` を表示します。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
+通知側の`Update accepted`と終了コード0はRunner受付の成功を示し、CLI受領は未確認です。取得開始順が逆転した通知の拒否も終了コード3です。初回本文と同じ場合も`Identical body already accepted (not delivered again)`で終了します。親Runnerは後でCLIの受領を確認できたときに`CLI received the update`を表示します。[共通のコンソール例](#サーバの開始追加通知管理表示)で両方を確認できます。作業反映・完了は最終報告で確認してください。通知の受領未確認・明示拒否は終了コード3、宛先不在や取得失敗は起動前停止の2です。結果不明の通知は自動再送しません。
 
 完了イベントを観測すると受付は自動で閉じます。`/finish` や端末入力は不要です。終了との競合では、Codexが受領を確定できない場合やClaudeの受領UUIDと応答対応が成立しない場合は未投稿で停止します。受付終了後の要求を別セッションに配送したり、完了済みCodexターンを再開したりすることはありません。Claudeは既に受理した入力が次のターンに回る場合があります。受領照合用の入力UUIDと状態は当回プロセスのメモリで扱い、Runner独自の台帳へ保存しません。サーバのGitHub通知要求では、受領結果の対応を確認できるよう入力UUIDをreceipt STATEにも記録します。セッションID・入力メッセージUUID・通知受付の実行UUIDは別の識別子です。標準CLI自身が会話履歴に記録するUUIDは標準CLIが管理します。
 
@@ -221,11 +223,7 @@ Idleタイムアウトが確定した時点のイベント行は、端末のス�
 
 #### 5.3.1 実行要求
 
-要求は実行対象Issueのコメント全体を、識別子とJSONの間に半角スペースを置いた次の1行形式にします。JSONコードフェンスや前後の説明は付けません。以下の`owner/repo`・番号・UUID・SHAは自分の対象へ置換してください。各JSON例は独立した指定例です。実際の`request_id`は操作ごとに新しく発行し、`target_request_id`には現在有効な対象要求のUUIDを指定します。
-
-```text
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"<Issue本文のUTF-8バイト列のSHA-256>"}
-```
+要求は実行対象Issueのコメント全体を、`ISSUE_RUNNER_REQUEST:`・半角スペース・改行なしJSONの1行にします。JSONコードフェンスや前後の説明は付けません。start／resumeの組立てには[共通テンプレート](#536-chatgptによる並列実行と結果分岐)を使います。各JSON例は独立した指定例です。`owner/repo`・番号・UUID・SHAは自分の対象へ置換してください。実際の`request_id`は操作ごとに新しく発行し、`target_request_id`には現在有効な対象要求のUUIDを指定します。
 
 `schema_version`は整数1、`request_id`は要求ごとの新しいUUIDです。`issue`はコメントの実投稿先と一致する小文字の`owner/repo#番号`、SHAは小文字16進64桁です。SHAはJSONの表現や報告契約を含まず、取得されたIssue本文そのもののUTF-8バイト列から計算します。例えば次の読取りで確認できます。コマンドは本文を端末へ表示しません。
 
@@ -276,10 +274,6 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-
 ##### 依存条件と実行指示版
 
 `start`・`resume`の任意項目`depends_on`は、先に登録した正規の実行要求UUID、同じrepo内のIssue番号、期待する指示版、許容する報告結果を指定します。省略・空配列は追加依存なしです。
-
-```text
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","action":"start","cli":"claude","mode":"review","body_sha256":"<当回本文SHA-256>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<依存先の期待指示版SHA-256>","results":["PASS","PARTIAL"]}]}
-```
 
 依存条件間はAND、各`results`内はORです。結果は`PASS`・`PARTIAL`・`FAIL`・`未受入`だけを許可し、`UNKNOWN`は指定できません。重複依存・自己依存・循環・未知UUID・Issue不一致・通知や管理要求への依存は拒否します。Issue番号から最新実行や過去のPASSを選びません。取消・置換済みUUIDを新UUIDへ転送しません。
 
@@ -588,6 +582,93 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"99999999-9999-4999-8999-99
 
 起動時は全履歴の要求・prepared・finished・通知・変更・取消・skipped・停止・解除を照合し、未起動要求だけを復元します。互換性のあるschema_version 1の既存記録は読み込みますが、依存成立に必要な証拠がない終了記録からPASSを補いません。新項目を解釈できない版への切戻しは、その記録が存在するrepoでサーバ起動に失敗する可能性があります。記録の削除・編集・再作成・再実行で回避せず、読取互換のある実体を使用してください。GitHub権限で記録が削除された場合、独自永続記録を持たないRunnerは完全復元と一回性を保証できません。404だけで削除・取消・実終端を判定せず、利用者が保存会話・OS実体・GitHub記録を照合してください。
 
+#### 5.3.6 ChatGPTによる並列実行と結果分岐
+
+ChatGPTは作業内容・並列可否・結果の扱いを判断し、Runnerは要求に書かれた条件だけを照合します。「Aが終わったらB」のような本文中の説明を、Runnerが依存条件へ変換することはありません。次の表でパターンを選び、共通テンプレートの必要な要求だけを各Issueへ投稿します。
+
+| やりたいこと | 投稿する要求 | 共通テンプレートからの変更 |
+| --- | --- | --- |
+| 独立した2件を並列にする | B・C | B・Cを`depends_on:[]`にする。A・Dは投稿しない |
+| Aの結果確認後、B・Cを並列にする | A・B・C | 変更なし。Dは投稿しない |
+| 独立したB・Cの両方を確認後、Dへ進む | B・C・D | B・Cを`depends_on:[]`にする。Dの2依存は残す |
+| A → B・Cの並列 → Dの順にする | A・B・C・D | 変更なし |
+| Aの結果ごとにBまたはCへ分岐する | A・B・C | [結果別分岐](#結果別分岐)の表でB・Cの許容結果を置き換える。Dは投稿しない |
+
+##### 共通テンプレート
+
+この例は同じrepoの別Issueを使い、サーバの`--max-running 2`を前提にします。既定の実行枠は1で、そのままでは並列になりません。空き枠があれば同じ監視周期で複数の要求を開始できますが、厳密な同時刻の開始は保証しません。実行枠やqueue-policyは利用者がサーバ起動時に指定する設定で、要求JSONから変更できません。稼働中のサーバがある場合、例のために二重起動しないでください。
+
+本節の並列はIssueごとのRunnerの並列です。CLI内部の[サブエージェント](#52-サブエージェントを使う作業)の数を`max-running`で制限するものではありません。依存待ちは両queue-policyで実行枠を占有しないため、以下の例はいずれでも使えます。図は通常の対象照合・起動条件を満たす場合の順序を示します。
+
+`<H_A>`～`<H_D>`は、それぞれのIssue本文を完全読戻しして計算したSHA-256へ置き換えます。この例では実行中のnotifyを行わないため、先行の期待`instruction_revision`もその先行本文のSHAと同じです。本文SHAは自身の配送本文、依存の指示版は先行実行の入力列を識別します。`request_id`は新規生成し、例のUUIDを再使用しません。依存先UUID・target_request_id・セッションID・SHAは確認した値を使い、推測しません。
+
+| 記号 | 対象と役割 | 本文SHA |
+| --- | --- | --- |
+| A | #123で先行作業 | `<H_A>` |
+| B | #124でClaude Codeによるレビュー | `<H_B>` |
+| C | #125でCodexによるレビュー | `<H_C>` |
+| D | #126でB・Cの結果を受けた後続作業 | `<H_D>` |
+
+```mermaid
+flowchart LR
+    A["A #123 先行作業"] -->|PASS・期待指示版一致| B["B #124 レビュー"]
+    A -->|PASS・期待指示版一致| C["C #125 レビュー"]
+    B -->|PASS・期待指示版一致| D["D #126 後続作業"]
+    C -->|PASS・期待指示版一致| D
+```
+
+次の4行は**それぞれ別のIssueへ投稿する別コメント**です。複数Issueの要求を一つのJSONや配列へまとめません。依存先を先に正規登録し、その要求コメントを読み戻してから後続を登録します。この例の登録順はA、B、C、Dです。待機要求は実行枠を使わないので、実行枠2でも4件を事前登録できます。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"<H_A>"}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","action":"start","cli":"claude","mode":"review","body_sha256":"<H_B>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<H_A>","results":["PASS"]}]}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"77777777-7777-4777-8777-777777777777","issue":"owner/repo#125","action":"start","cli":"codex","mode":"review","body_sha256":"<H_C>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<H_A>","results":["PASS"]}]}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"66666666-6666-4666-8666-666666666666","issue":"owner/repo#126","action":"start","cli":"codex","mode":"implement","body_sha256":"<H_D>","depends_on":[{"issue":124,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","instruction_revision":"<H_B>","results":["PASS"]},{"issue":125,"request_id":"77777777-7777-4777-8777-777777777777","instruction_revision":"<H_C>","results":["PASS"]}]}
+```
+
+各Issue本文に、その担当作業・完了条件・許可範囲を記載します。B・Cが同じ作業ルートを使っても、Runnerは作業コピーの分離やファイル競合判断をしません。並列にできない組合せには[相互排他](#排他と待機列)を指定します。B・Cを並列にしたい場合、互いを`exclusive_with`へ列挙しません。相互排他だけではPASS待ちにならず、結果確認が必要なら`depends_on`を使います。
+
+モデル・effortは各要求に明示するか、標準CLIの設定へ委譲します。Runnerが利用可能なモデルや作業に適したモデルを選ぶことはありません。継続作業では該当要求を`action:resume`へ変更し、対象CLIの確認済み`session_id`を追加します。実行要求UUIDと標準CLIのセッションUUIDは別です。
+
+##### 結果別分岐
+
+A・B・Cの共通テンプレートを使い、B・CのAへの依存の`results`だけを次のように置き換えます。分岐先の作業内容・CLI・model・effortも要求作成時に決めます。
+
+| 分岐先 | Aの結果の許容集合 | 意図 |
+| --- | --- | --- |
+| B | `["PASS"]` | AがPASSなら進める |
+| C | `["PARTIAL","FAIL","未受入"]` | Aの確定結果がこのいずれかなら進める |
+
+```mermaid
+flowchart TD
+    A["Aを実行"] --> E{"正常終端・報告・期待指示版を確認？"}
+    E -->|未確定・不成立| H["待機またはBLOCKED<br/>自動分岐しない"]
+    E -->|確認済み| R{"ISSUE_REPORT.result"}
+    R -->|PASS| B["Bが起動候補<br/>CはSKIPPED"]
+    R -->|PARTIAL・FAIL・未受入| C["Cが起動候補<br/>BはSKIPPED"]
+    R -->|UNKNOWN| W["B・Cとも依存待ち"]
+```
+
+RunnerはB・Cの条件を独立に判定します。許容集合が重なれば両方が起動候補になり、一方だけを優先選択する動作ではありません。1本だけ選びたい場合は集合を重ねません。ここでの`FAIL`は、正常な報告に記された作業結果です。CLI異常、利用上限、投稿失敗を`FAIL`へ読み替えて別CLIを自動実行することはありません。
+
+##### 組み合わせるときの制限と確認手順
+
+| 組み立て方 | 扱い |
+| --- | --- |
+| `depends_on`にBとCを列挙 | AND。両方の証拠・指示版・許容結果が必要 |
+| 一つの依存の`results`に複数値を列挙 | その依存の結果についてOR |
+| 「BまたはCのどちらかが完了したらD」 | 要求間のOR合流は非対応。必要な分岐を確認して、後続要求を明示登録する |
+| 排他的な結果分岐の後に、B・C両方へ依存するDを置く | 一方がSKIPPEDになるためDは自動開始しない。待機要求が残ればIdleにもならない |
+| 同じIssueの2要求を同時実行 | 同一Issue排他により同時には実行しない |
+
+要求コメントの投稿・完全読戻しで確認できるのはGitHubへの登録です。待機中のstart／resumeに専用のaccepted／queued STATEはないため、preparedがないことだけで「未受付」や「待機中」を断定しません。必要なら利用者にUUID付きのコンソール表示を確認してもらいます。
+
+投稿後は各実行要求UUIDでSTATEを追います。`prepared`だけでCLI開始成功や作業PASSを宣言せず、開始された可能性がある要求を再発行しません。終了判定には、[終了STATEの照合情報](#534-記録unknown停止)が指す報告全文を読み、当回の作業結果とDoneを確認します。`runner_exit:0`だけでは後続条件や作業成功を判断しません。
+
+通知や変更で指示版・要求UUIDを変える場合は、[後続への影響表](#依存条件と実行指示版)に従い、必要な待機要求を明示update／cancelします。型・形式・未編集条件等で拒否された要求を、同じUUIDの編集や再投稿で修正しません。結果不明時は同じ記録を照合し、自動再送しません。サーバの稼働設定や実終端をGitHubだけから確定できない場合は、その点を不足情報として利用者に確認します。
+
+各パターンで現れる開始・終了・待機・通知の共通メッセージは[コンソール例](#サーバの開始追加通知管理表示)、実行順の見え方は[固定イベント行のパターン例](#パターン別の固定イベント行)にまとめています。
+
 ## 6. コマンドリファレンス
 
 使用法の正本は `issue --help` です。
@@ -646,12 +727,6 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 Issue Runner 0.2.14の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
-🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)
-🔗 ℹ️ [owner/repo#123] Codex output
-────────────────────
-変更内容を調査しています。
-────────────────────
-
 ━━━━━━━━━━━━━━━━━━━━
 🔗 🏁 [owner/repo#123] Finished: Runner | ✅ Completed (exit 0)
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
@@ -667,6 +742,64 @@ Issue Runner 0.2.14の案内は `🔗`（Runner共通）・種別絵文字・`[o
 `Time` は端末のタイムゾーンでの終了時刻、`elapsed` は起動からの経過時間です。時間・分・秒は `h`・`m`・`s` で表し、中断・起動前停止でも同じ行に表示します。モデル・推論レベルなどの公開可能な詳細は投稿済みコメントのヘッダで確認できます。Runnerが付加する投稿ヘッダは英語で、AIの最終報告原文は変更しません。
 
 Runnerが生成する日時は、サーバ起動時の`monitoring updates since`、終了時刻、利用枠のリセット時刻、固定イベント時刻を含め、OSまたは`TZ`環境変数のローカルタイムゾーンに従います。通常の日時表示は`YYYY/MM/DD HH:MM:SS TZ`（例：`2026/12/15 11:35:29 JST`）です。固定イベント行は`HH:MM`、日付境界だけ`MM/DD HH:MM`の短縮表示です。GitHub APIで照合・送受信する日時はUTCのまま扱い、標準CLIやAgentの原文に含まれる日時は書き換えません。
+
+#### サーバの開始・追加・通知・管理表示
+
+通常ログの共通例を以下へまとめます。日時・repo・Issue・UUID・SHAは例で、山括弧は実際の値に置き換わります。Runner終了時の全文要約は直上の例を使い、各パターンでは繰り返しません。
+
+サーバ開始時は次のように表示します。この行だけではqueue-policy等の全設定を判定できないため、ChatGPTへ稼働条件を渡す場合は起動コマンドも伝えます。
+
+```text
+🔗 🚀 [runner] Started: server for owner/repo; slots 2; interval 60s; restored 0 pending requests; monitoring updates since 2026/12/19 09:00:00 JST
+```
+
+Ctrl+Cを1回押したときの停止受付と、管理下のRunner・報告処理を待った後の終了表示です。この間には各Runnerの終了要約が入る場合があります。Idleタイムアウト時の停止理由と最終行は[サーバの自動終了](#53-サーバモード)を参照してください。
+
+```text
+🔗 ⏹️ [runner] Stopping: new requests disabled; waiting for running Runners and reports
+🔗 🏁 [runner] Finished: server | ✅ Stopped; check UNKNOWN records before manual operation
+```
+
+| 場面 | コンソールの特徴行 | 読み方 |
+| --- | --- | --- |
+| 新規要求を追加したが、全枠使用中 | `🔗 ℹ️ [runner] Queue: running 2/2; ready 1; dependency 0; exclusive 0; blocked 0; usage 0; unconfirmed 0` | 起動条件を満たす枠待ち1件。追加だけの専用Added／Accepted行はない |
+| Runnerを起動 | `🔗 🚀 [owner/repo#123] Started: Runner (Codex / implement)` | 実行開始の表示。作業成功を意味しない |
+| CLIの開始を観測 | `🔗 🚀 [owner/repo#123] Started: Codex turn` | Claudeでは`Started: Claude Code session`。どちらも後続は当回の終了判定で確認 |
+| Aを待つB | `🔗 ℹ️ [owner/repo#124] Waiting: WAITING; request=<Bの要求UUID>; reason=dependency_pending; dependencies=#123/<Aの要求UUID>` | Aが未開始・実行中等の依存待ち |
+| 指示版不一致でBを保留 | `🔗 ℹ️ [owner/repo#124] Waiting: BLOCKED; request=<Bの要求UUID>; reason=instruction_revision_mismatch; dependencies=#123/<Aの要求UUID>` | Bの期待版とAの実効版が違う。自動でBを書き換えない |
+| 結果不一致でCを起動しない | `🔗 ℹ️ [owner/repo#125] Skipped: dependency result; request=<Cの要求UUID>` | skipped STATEを完全読戻し済み。CLIは起動していない |
+| 待機要求をupdate | `🔗 ℹ️ [owner/repo#124] Updated: request <新しい要求UUID>; target <置換元UUID>` | 新IDが有効。元IDは起動しない |
+| 待機要求をcancel | `🔗 ℹ️ [owner/repo#124] Cancelled: request <取消管理UUID>; target <取消対象UUID>` | 対象を待機列から除去済み。実行中Agentの停止ではない |
+| 起動済み等でupdate／cancelを拒否 | `🔗 ⚠️ [owner/repo#124] Control REJECTED: request <管理UUID>; target <対象UUID>; target_not_pending` | 操作不成立。対象を変更・停止したとは扱わない |
+| 個別stopの送信結果 | `🔗 ℹ️ [owner/repo#123] Stop: signal_sent; target=<対象実行UUID>; actual termination is confirmed separately` | シグナル送信と実終端は別。Endedまで確認する |
+| 利用枠保留 | `🔗 ℹ️ [owner/repo#125] Waiting: USAGE; request=<要求UUID>; reason=usage_reset_pending` | 依存のない要求の例。同じCLIの起動を保留中 |
+| 利用枠保留のrelease | `🔗 ℹ️ [owner/repo#123] Released: usage hold; request=<解除管理UUID>; target=<保留根拠の実行UUID>` | 対象根拠の保留だけ解除。他の起動条件は残る |
+
+新規要求の追加と、実行中への追加指示notifyは別の操作です。notifyの共通例は次のとおりです。手動では最初の2行は通知側端末、最後の行は実行中Runner側に出ます。サーバnotifyではサーバ端末へ集約されます。
+
+```text
+🔗 📥 [owner/repo#123] Update accepted (CLI receipt unconfirmed)
+🔗 ℹ️ [owner/repo#123] Body SHA-256: <通知本文SHA-256>
+🔗 📨 [owner/repo#123] CLI received the update (work completion unconfirmed)
+```
+
+最後の行が出なければ、受付だけを根拠にCLI受領を宣言しません。GitHubから確認する際は[通知STATEの意味](#533-通知の受付とcli受領)に従います。Queueは集計の変化を示すもので、個別要求の確定状態はUUID付きの理由とSTATEで照合します。
+
+#### パターン別の固定イベント行
+
+以下は[使用パターン](#536-chatgptによる並列実行と結果分岐)に対応する、特徴部分だけの表示例です。実際には直前のイベントも残り、表示幅を超えると古いイベントから省略されます。時刻・並列の終了順・別要求間の表示順は例です。`Started`と`Ended`の間の経過ログは通常ログ領域へ出ます。
+
+| パターン | 固定行の特徴部分 |
+| --- | --- |
+| B・Cの独立2並列 | `09:01 #124 Started -> 09:01 #125 Started -> 09:03 #124 Ended PASS -> 09:04 #125 Ended PARTIAL -> Idle` |
+| Aの後にB・Cを並列 | `09:05 #123 Ended PASS -> 09:05 #124 Started -> 09:05 #125 Started` |
+| B・Cの両方を確認してDへ合流 | `09:08 #124 Ended PASS -> 09:09 #125 Ended PASS -> 09:09 #126 Started` |
+| 結果別分岐でAがPASS | `09:05 #123 Ended PASS -> 09:05 #124 Started -> 09:05 #125 Skipped` |
+| 結果別分岐でAがPARTIAL | `09:05 #123 Ended PARTIAL -> 09:05 #124 Skipped -> 09:05 #125 Started` |
+| 実行中へのnotify | `09:02 #123 Notify ACCEPTED -> 09:02 #123 Notify ACK` |
+| 待機要求のupdate／cancel | `09:02 #124 Updated -> 09:03 #125 Cancelled` |
+
+分岐の非選択側は`Skipped`と表示され、`Started`は出ません。BLOCKED等の待機が残ればIdleにはなりません。終了・通知・管理イベントの詳細な判定は[固定行のイベント一覧](#534-記録unknown停止)を使います。
 
 ### 7.2 メッセージの分類
 
