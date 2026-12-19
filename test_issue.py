@@ -2323,7 +2323,7 @@ while True:
    if control.get("foreign_only"):sys.exit(0)
   if deadline is not None:
    with (root/"updates.txt").open("a") as f:print(json.dumps(row),file=f)
-  deadline=time.monotonic()+1.8
+  deadline=time.monotonic()+control.get("completion_delay",1.8)
  (root/"active").write_text("ready")
 for extra in control.get("after_final",[]):emit(extra)
 # 終端後はstdinのEOFを待つ。追加のモデル要求はない。
@@ -3909,6 +3909,49 @@ class ServerDisplay(unittest.TestCase):
             console=ISSUE.ServerConsole(stream)
         return console,stream
 
+    def run_idle_timeout(self,console,columns=100):
+        """端末以外の外部I/Oを合成し、実際のサーバ終了処理を通す。"""
+        options=ISSUE.parse_args(['--server','--repo',REPO,'--idle-timeout','1'])
+        api=mock.Mock(retry_at=0)
+        api.request.return_value=({'id':7},{})
+        api.comments.return_value=([],1797500000)
+        with redirect_stdout(console.stream), \
+             mock.patch.object(ISSUE,'workspace',return_value=ISSUE.Workspace(REPO,'/tmp',False)), \
+             mock.patch.object(ISSUE.socket,'socket'), \
+             mock.patch.object(ISSUE,'ServerAPI',return_value=api), \
+             mock.patch.object(ISSUE,'ServerConsole',return_value=console), \
+             mock.patch.object(ISSUE.signal,'signal'), \
+             mock.patch.object(ISSUE.IssueServer,'idle_expired',return_value=True), \
+             mock.patch.object(ISSUE.IssueServer,'collect'), \
+             mock.patch.object(ISSUE.os,'get_terminal_size',return_value=os.terminal_size((columns,10))):
+            return ISSUE.run_server(options)
+
+    def test_idle_timeout_leaves_final_row_once_after_terminal_restoration(self):
+        console,stream=self.console()
+        with mock.patch.object(ISSUE.os,'get_terminal_size',return_value=os.terminal_size((100,10))):
+            console.event(168,'Started','2026-12-18 23:59',1)
+            console.event(168,'Ended PARTIAL','2026-12-19 00:01',2)
+            console.set_idle(True)
+            expected=console.line(100)
+            self.assertEqual(self.run_idle_timeout(console),0)
+        raw=stream.getvalue()
+        self.assertEqual(raw.count('Final events: '),1)
+        self.assertIn('Final events: '+expected,raw)
+        self.assertIn('12/19 00:01 #168 Ended PARTIAL -> Idle',raw)
+        self.assertGreater(raw.index('Final events: '),raw.rfind('\x1b[r'))
+        self.assertGreater(raw.index('Final events: '),raw.index('Finished: server'))
+        self.assertFalse(console.active)
+
+    def test_final_row_write_failure_does_not_change_timeout_exit(self):
+        console,stream=self.console();write=stream.write
+        def output(text):
+            if 'Final events:' in text:raise OSError('synthetic console failure')
+            return write(text)
+        with mock.patch.object(stream,'write',side_effect=output):
+            self.assertEqual(self.run_idle_timeout(console),0)
+        self.assertFalse(console.active)
+        self.assertIn('Finished: server',stream.getvalue())
+
     def test_fixed_row_keeps_normal_logs_and_uses_bottom_margin(self):
         console,stream=self.console()
         with mock.patch.object(ISSUE.os,"get_terminal_size",return_value=os.terminal_size((80,10))):
@@ -3959,7 +4002,7 @@ class ServerDisplay(unittest.TestCase):
         server.pump_output()
         self.assertNotIn("Idle",console.line(100))
         server.running.clear()
-        for field,value in (("waiting",ISSUE.deque([server_request_row()])),("pending_control",dict(row={})),
+        for field,value in (("waiting",ISSUE.deque([server_request_row()])),("pending_control",dict(row={},command=server_request_row())),
                             ("notifications",{SID:dict()}),("pending_ends",{SID:dict()}),("dispatching",True),("stopping",True)):
             previous=getattr(server,field);setattr(server,field,value)
             server.refresh_status();self.assertFalse(console.no_pending_work,field)
@@ -3990,7 +4033,7 @@ class ServerDisplay(unittest.TestCase):
 
     def test_idle_stays_hidden_after_failed_end_record_and_during_admission(self):
         index=ISSUE.ServerIndex(REPO,7);api=mock.Mock(retry_at=0)
-        options=SimpleNamespace(max_running=1,exclude_issue=[])
+        options=SimpleNamespace(max_running=1,exclude_issue=[],poll_interval=30)
         server=ISSUE.IssueServer(options,ISSUE.Workspace(REPO,"/tmp",False),api,index)
         self.addCleanup(server.selector.close)
         console,_=self.console();console.enabled=False;server.console=console
@@ -5239,6 +5282,8 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
             proc.wait(timeout=5)
             self.assertEqual(proc.returncode,0,self.output(out))
             self.assertEqual(self.output(out).count("Stopping: idle timeout reached (1s)"),1)
+            self.assertEqual(self.output(out).count('Final events: '),1)
+            self.assertTrue(self.output(out).rstrip().endswith('🔗 ℹ️ [runner] Final events: Idle'))
             self.assertNotIn("Traceback",self.output(out))
         queries=[row for row in self.calls() if row["tool"]=="gh" and any(a.startswith(f"/repos/{REPO}/issues/comments?") for a in row["args"])]
         self.assertEqual(len(queries),4)
@@ -5256,6 +5301,10 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         self.assertEqual(self.states("finished")[0]["runner_exit"],0)
         self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),1)
         self.assertLess(self.output(out).index("Finished: Runner"),self.output(out).index("Stopping: idle timeout"))
+        summary=self.output(out).split('Final events: ',1)[1].strip()
+        self.assertEqual(self.output(out).count('Final events: '),1)
+        self.assertRegex(summary,r'^\d\d:\d\d #1 Started -> (?:\d\d/\d\d )?\d\d:\d\d #1 Ended PASS -> Idle$')
+        self.assertNotIn('\x1b',summary)
 
     def test_idle_polling_reduces_scans_without_resetting_timeout(self):
         proc,out=self.start_server("--idle-timeout","4")
@@ -5265,6 +5314,19 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
         self.assertGreaterEqual(len(queries),2)
         self.assertLessEqual(len(queries),18)
         self.assertIn("Stopping: idle timeout reached (4s)",self.output(out))
+
+    def test_idle_timeout_retains_parallel_partial_results_in_normal_output(self):
+        self.control(final='合成報告\nISSUE_REPORT: '+json.dumps({**REPORT,'result':'PARTIAL'}))
+        proc,out=self.start_server('--idle-timeout','1','--max-running','2')
+        self.submit(server_request_row(1,1));self.submit(server_request_row(2,2,cli='claude'))
+        proc.wait(timeout=10)
+        text=self.output(out);self.assertEqual(proc.returncode,0,text)
+        self.assertEqual(text.count('Final events: '),1)
+        summary=text.split('Final events: ',1)[1].strip()
+        self.assertIn('#1 Ended PARTIAL',summary);self.assertIn('#2 Ended PARTIAL',summary)
+        self.assertTrue(summary.endswith(' -> Idle'));self.assertNotIn('\x1b',summary)
+        self.assertEqual(len(self.states('finished')),2)
+        self.assertTrue(all(row['runner_exit']==0 for row in self.states('finished')))
 
     def test_idle_final_scan_failure_prevents_exit_and_preserves_backoff(self):
         proc,out=self.start_server("--idle-timeout","1",poll_interval=60)
@@ -5307,7 +5369,7 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
                 self.assertIn("Model capacity unavailable",self.output(out))
         self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex","claude")]),4)
 
-    def test_usage_limit_preserves_sibling_run_and_does_not_add_public_state_fields(self):
+    def test_usage_limit_preserves_sibling_run_and_records_native_end_reason(self):
         for n, cli in enumerate(("codex", "claude")):
             with self.subTest(cli=cli):
                 if cli == "codex":
@@ -5325,9 +5387,39 @@ with (Path(os.environ["IR_FIXTURE"])/"server-lock").open("a") as _fixture_lock:
                 states = {row["request_id"]:row for row in self.states("finished")}
                 self.assertEqual(states[bad["request_id"]]["runner_exit"], 3)
                 self.assertEqual(states[good["request_id"]]["runner_exit"], 0)
-                self.assertEqual(set(states[bad["request_id"]]), {"schema_version", "request_id", "issue", "state", "runner_exit", "usage"})
+                self.assertEqual(set(states[bad["request_id"]]), {"schema_version", "request_id", "issue", "state", "runner_exit", "usage", "end_reason"})
+                self.assertEqual(states[bad["request_id"]]["end_reason"],"usage_limit")
                 self.assertIn("Failure type: Usage limit reached (USAGE_LIMIT)", self.output(out))
         self.assertEqual(len([r for r in self.calls() if r["tool"] in ("codex", "claude")]), 4)
+
+    def test_native_quota_hold_keeps_other_cli_running_and_release_starts_waiting_request(self):
+        for offset,cli in ((0,'codex'),(10,'claude')):
+            if cli=='codex':
+                events=[dict(method='account/rateLimits/updated',params=dict(rateLimits=dict(limitId='codex',primary=dict(
+                            usedPercent=100,windowDurationMins=300,resetsAt=2000000000)))),
+                        dict(method='error',params=dict(threadId=SID,turnId='turn-one',willRetry=False,
+                             error=dict(codexErrorInfo='usageLimitExceeded',message='fixture quota')))]
+                self.control(codex_events=events)
+            else:
+                events=[dict(type='rate_limit_event',session_id=SID,rate_limit_info=dict(rateLimitType='five_hour',utilization=1,resetsAt=2000000000)),
+                        dict(type='assistant',session_id=SID,error='rate_limit')]
+                self.control(claude_events=events,usage_result=dict(subtype='success',is_error=True))
+            proc,out=self.start_server('--pause-on-usage-limit','--max-running','2')
+            first=server_request_row(offset+1,offset+1,cli=cli);self.submit(first)
+            self.wait_for(lambda:any(r['request_id']==first['request_id'] for r in self.states('finished')))
+            self.control()
+            waiting=server_request_row(offset+2,offset+2,cli=cli)
+            other=server_request_row(offset+3,offset+3,cli='claude' if cli=='codex' else 'codex')
+            self.submit(waiting);self.submit(other)
+            self.wait_for(lambda:any(r['request_id']==other['request_id'] for r in self.states('finished')))
+            self.assertNotIn(waiting['request_id'],[r['request_id'] for r in self.states('prepared')])
+            release=dict(schema_version=1,request_id=server_request_row(offset+4)['request_id'],issue=first['issue'],action='release',target_request_id=first['request_id'])
+            self.submit(release)
+            self.wait_for(lambda:any(r['request_id']==waiting['request_id'] for r in self.states('finished')))
+            self.stop_server(proc,out)
+            self.assertTrue(any(r['request_id']==release['request_id'] for r in self.states('released')))
+            self.assertEqual(len([r for r in self.states('prepared') if r['request_id']==first['request_id']]),1)
+            self.assertIn('Waiting: USAGE',self.output(out))
 
     def test_server_dates_use_local_zone_without_changing_api_boundary(self):
         from urllib.parse import parse_qs, urlsplit
@@ -5857,6 +5949,67 @@ if _native_ordinal>1:
         self.assertEqual(len(self.states("prepared")),1);self.assertEqual(self.states("finished")[0]["runner_exit"],0)
         self.assertIn("waiting for running Runners",self.output(out))
 
+    def test_stop_targets_only_managed_runner_and_sibling_completes(self):
+        self.control(completion_delay=4)
+        proc,out=self.start_server('--max-running','2')
+        first=server_request_row(1,1);other=server_request_row(2,2,cli='claude')
+        self.submit(first);self.submit(other)
+        self.wait_for(lambda:len(self.launches())==2)
+        command=dict(schema_version=1,request_id=server_request_row(3)['request_id'],issue=first['issue'],
+                     action='stop',target_request_id=first['request_id'])
+        self.submit(command)
+        self.wait_for(lambda:len([r for r in self.states('finished') if 'runner_exit' in r])==2)
+        self.stop_server(proc,out)
+        states={r['request_id']:r for r in self.states('finished')}
+        self.assertEqual(states[command['request_id']]['stop'],'signal_sent')
+        self.assertEqual(states[first['request_id']]['runner_exit'],130)
+        self.assertEqual(states[first['request_id']]['end_reason'],'stopped')
+        self.assertEqual(states[other['request_id']]['runner_exit'],0)
+        self.assertEqual(states[other['request_id']]['end_reason'],'completed')
+        self.assertEqual(len(self.launches()),2)
+
+    def test_dependency_launches_only_after_verified_report_and_restores_without_replay(self):
+        first=server_request_row(1,1)
+        dependent=server_request_row(2,2,cli='claude',depends_on=[dict(issue=1,request_id=first['request_id'],
+                         instruction_revision=first['body_sha256'],results=['PASS'])])
+        before=set(self.root.rglob('*'))
+        proc,out=self.start_server('--max-running','2','--queue-policy','ready-fifo')
+        self.submit(first);self.submit(dependent)
+        self.wait_for(lambda:len(self.states('finished'))==2);self.stop_server(proc,out)
+        comments=self.data()['comments']
+        endings=self.states('finished');self.assertEqual(len(self.launches()),2)
+        for end in endings:
+            self.assertEqual(end['end_reason'],'completed');self.assertEqual(end['instruction_revision'],first['body_sha256'])
+            report=next(r for r in comments if r['id']==end['report_comment_id'])
+            self.assertEqual(end['report_sha256'],hashlib.sha256(report['body'].encode()).hexdigest())
+        prepared=self.states('prepared');self.assertEqual(prepared[1]['depends_on'],dependent['depends_on'])
+        first_end=next(r['id'] for r in comments if r['body'].startswith(ISSUE.STATE_PREFIX) and
+                       ISSUE.server_json(r['body'],ISSUE.STATE_PREFIX)==endings[0])
+        second_prepare=next(r['id'] for r in comments if r['body'].startswith(ISSUE.STATE_PREFIX) and
+                            ISSUE.server_json(r['body'],ISSUE.STATE_PREFIX)==prepared[1])
+        self.assertLess(first_end,second_prepare)
+        proc,out=self.start_server();time.sleep(.3);self.stop_server(proc,out)
+        self.assertEqual(len(self.launches()),2);self.assertEqual(set(self.root.rglob('*')),before)
+
+    def test_dependency_result_skips_without_cli_and_revision_mismatch_can_be_updated(self):
+        self.control(final='合成報告\nISSUE_REPORT: '+json.dumps({**REPORT,'result':'PARTIAL'}))
+        first=server_request_row(1,1)
+        condition=dict(issue=1,request_id=first['request_id'],instruction_revision=first['body_sha256'],results=['PASS'])
+        skipped=server_request_row(2,2,depends_on=[condition])
+        blocked=server_request_row(3,3,depends_on=[{**condition,'instruction_revision':'a'*64}])
+        proc,out=self.start_server('--max-running','2')
+        self.submit(first);self.submit(skipped);self.submit(blocked)
+        self.wait_for(lambda:len(self.states('skipped'))==1)
+        self.assertEqual(len(self.launches()),1)
+        replacement=management_request(4,blocked,depends_on=[])
+        self.submit(replacement)
+        self.wait_for(lambda:len(self.states('finished'))==2);self.stop_server(proc,out)
+        self.assertEqual(self.states('skipped')[0]['request_id'],skipped['request_id'])
+        self.assertEqual(self.states('finished')[-1]['request_id'],replacement['request_id'])
+        self.assertEqual(len(self.launches()),2)
+        proc,out=self.start_server();time.sleep(.3);self.stop_server(proc,out)
+        self.assertEqual(len(self.states('skipped')),1);self.assertEqual(len(self.launches()),2)
+
     def test_second_interrupt_uses_existing_runner_cleanup(self):
         proc,out=self.start_server();self.submit(server_request_row())
         self.wait_for(lambda:(self.base/"active").exists())
@@ -5905,6 +6058,7 @@ if _native_ordinal>1:
                 self.submit(server_request_row(identifier));time.sleep(.3)
                 self.assertEqual(self.states(),[])
                 self.stop_server(proc,output)
+                self.assertNotIn('Final events:',self.output(output))
         before=len(self.calls())
         rejected=subprocess.run([sys.executable,"-B",str(SCRIPT),"--server","--repo",REPO,"--poll-interval","29"],
                                 cwd=self.root,env=self.env,capture_output=True,text=True,timeout=5)
@@ -6245,6 +6399,420 @@ class RateLimitExecution(Fixture):
         row=self.end()['rate_limits']['windows'][0]
         self.assertEqual((row['window'],row['used_percent'],row['remaining_percent']),('seven_day_opus',25,75))
         self.assertEqual(len(self.posts()),1);self.assertNotIn('rate_limits',(self.base/'posted.txt').read_text())
+
+
+class DependencyContracts(unittest.TestCase):
+    """明示した実行・指示版・原報告だけで依存を判定する。"""
+    def scenario(self,result='PASS',reason='completed',evidence=True):
+        first=server_request_row(1,1)
+        condition=dict(issue=1,request_id=first['request_id'],instruction_revision=first['body_sha256'],results=['PASS'])
+        following=server_request_row(2,2,depends_on=[condition])
+        prepared=dict(schema_version=1,request_id=first['request_id'],issue=first['issue'],state='prepared',action='start',body_sha256=first['body_sha256'])
+        body=f"Codex CLI execution report (Issue #1)\n- Issue: {REPO}#1\n- Runner request: {first['request_id']}\n\n合成報告\nISSUE_REPORT: "+json.dumps({**REPORT,'result':result})
+        report=server_comment(first,12);report['body']=body
+        end=dict(schema_version=1,request_id=first['request_id'],issue=first['issue'],state='finished',runner_exit=0)
+        if evidence:end.update(end_reason=reason,report_comment_id=12,report_sha256=hashlib.sha256(body.encode()).hexdigest(),instruction_revision=first['body_sha256'])
+        rows=[server_comment(first,1),server_comment(prepared,11,state=True),report,server_comment(end,13,state=True),server_comment(following,14)]
+        index=ISSUE.ServerIndex(REPO,7)
+        index.ingest([r for r in rows if r is not report])
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,'/tmp',False))
+        api.comments=mock.Mock(side_effect=lambda **kw:([r for r in rows if r['issue_url'].endswith('/'+str(kw['number']))],0))
+        server=ISSUE.IssueServer(SimpleNamespace(max_running=2,exclude_issue=[],poll_interval=30),api.target,api,index)
+        self.addCleanup(server.selector.close)
+        return server,following,rows,report,end
+
+    def test_ready_requires_exact_record_and_report_evidence(self):
+        server,request,_,_,_=self.scenario()
+        self.assertEqual(server.dependency_state(request),('READY','verified'))
+        self.assertEqual(server.api.comments.call_count,2)
+        for result in ('PARTIAL','FAIL','未受入'):
+            server,request,_,_,_=self.scenario(result=result)
+            self.assertEqual(server.dependency_state(request)[0],'SKIPPED')
+            request['depends_on'][0]['results'].append(result)
+            self.assertEqual(server.dependency_state(request)[0],'READY')
+
+    def test_unknown_old_records_stopped_and_revision_mismatch_never_start(self):
+        for kwargs,expected in (({'result':'UNKNOWN'},'WAITING'),({'reason':'stopped'},'BLOCKED'),
+                                ({'reason':'usage_limit'},'BLOCKED'),({'evidence':False},'BLOCKED')):
+            server,request,_,_,_=self.scenario(**kwargs)
+            self.assertEqual(server.dependency_state(request)[0],expected)
+        server,request,_,_,_=self.scenario();request['depends_on'][0]['instruction_revision']='a'*64
+        self.assertEqual(server.dependency_state(request)[0],'BLOCKED')
+
+    def test_report_body_author_edit_duplicate_missing_and_issue_are_checked(self):
+        for mutation in ('body','author','edit','duplicate','missing','issue'):
+            server,request,rows,report,_=self.scenario()
+            if mutation=='body':report['body']+='\nchanged'
+            elif mutation=='author':report['user']['id']=8
+            elif mutation=='edit':report['updated_at']='2026-12-09T00:00:11Z'
+            elif mutation=='duplicate':rows.append({**report,'id':99,'html_url':reference(identifier=99)})
+            elif mutation=='missing':rows.remove(report)
+            else:report['issue_url']=f'https://api.github.com/repos/{REPO}/issues/9'
+            self.assertNotEqual(server.dependency_state(request)[0],'READY',mutation)
+
+    def test_deleted_or_edited_prepared_and_request_are_held(self):
+        for identifier in (1,11,13,14):
+            for edit in (False,True):
+                server,request,rows,_,_=self.scenario()
+                row=next(value for value in rows if value['id']==identifier)
+                if edit:row['updated_at']='2026-12-09T00:00:11Z'
+                else:rows.remove(row)
+                self.assertNotEqual(server.dependency_state(request)[0],'READY')
+
+    def test_dependency_types_self_unknown_and_notify_are_refused(self):
+        server,request,_,_,_=self.scenario()
+        for edit in (dict(issue=True),dict(issue=9),dict(request_id=SID),dict(request_id=request['request_id']),
+                     dict(instruction_revision='X'*64),dict(results=['UNKNOWN']),dict(results=[]),dict(results=[False])):
+            value=json.loads(json.dumps(request));value['depends_on'][0].update(edit)
+            with self.assertRaises((ValueError,TypeError)):
+                parsed=ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(value),REPO,2)
+                server.index.validate_dependencies(parsed)
+        value=json.loads(json.dumps(request));value['depends_on']*=2
+        with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(value),REPO,2)
+        server.index.request_rows[SID]=server_request_row(3,1,action='notify',target_request_id=request['request_id'])
+        request['depends_on'][0]['request_id']=SID
+        with self.assertRaises(ValueError):server.index.validate_dependencies(request)
+
+    def test_update_requires_explicit_complete_dependency_replacement(self):
+        _,request,_,_,_=self.scenario()
+        update=dict(request_id=SID,body_sha256='b'*64,exclusive_with=[])
+        with self.assertRaises(ValueError):ISSUE.replacement_request(request,update)
+        replacement=ISSUE.replacement_request(request,{**update,'depends_on':[]})
+        self.assertEqual(replacement['depends_on'],[])
+        self.assertEqual(request['depends_on'][0]['results'],['PASS'])
+        original=server_request_row();self.assertNotIn('depends_on',ISSUE.replacement_request(original,update))
+
+    def test_multiple_dependencies_are_and_and_pending_never_becomes_skipped(self):
+        server,request,_,_,_=self.scenario(result='FAIL')
+        pending=server_request_row(3,3);server.index.request_rows[pending['request_id']]=pending
+        request['depends_on'].append(dict(issue=3,request_id=pending['request_id'],instruction_revision=pending['body_sha256'],results=['PASS','PARTIAL']))
+        self.assertEqual(server.dependency_state(request)[0],'WAITING')
+        request['depends_on'].reverse()
+        self.assertEqual(server.dependency_state(request)[0],'WAITING')
+
+    def test_cycles_and_state_destination_mismatch_are_refused(self):
+        server,request,rows,_,_=self.scenario()
+        first=server.index.request_rows[request['depends_on'][0]['request_id']]
+        first['depends_on']=[dict(issue=2,request_id=request['request_id'],instruction_revision=request['body_sha256'],results=['PASS'])]
+        with self.assertRaises(ValueError):server.index.validate_dependencies(request)
+        state=ISSUE.server_json(rows[1]['body'],ISSUE.STATE_PREFIX)
+        foreign=server_comment(state,99,state=True);foreign['issue_url']=f'https://api.github.com/repos/{REPO}/issues/9'
+        foreign['html_url']=foreign['html_url'].replace('/issues/1#','/issues/9#')
+        with self.assertRaises(ISSUE.Refused):ISSUE.ServerIndex(REPO,7).ingest([foreign])
+
+    def test_skipped_cannot_terminalize_an_edited_or_missing_own_request(self):
+        for edit in (False,True):
+            server,request,rows,_,_=self.scenario(result='FAIL')
+            own=next(r for r in rows if r['id']==14)
+            if edit:own['body']+=' '
+            else:rows.remove(own)
+            self.assertEqual(server.dependency_state(request)[0],'WAITING')
+
+    def test_skipped_write_uncertainty_uses_common_terminal_reconciliation(self):
+        server,request,_,_,_=self.scenario(result='FAIL');server.waiting.append(request)
+        with mock.patch.object(server,'eligible',return_value=True),redirect_stdout(io.StringIO()):server.dispatch()
+        rid=request['request_id'];self.assertIn(rid,server.pending_ends);self.assertFalse(server.running)
+        calls=[]
+        def lost(row,**kw):calls.append(row);raise ISSUE.Refused('synthetic response lost')
+        with mock.patch.object(server.api,'record',side_effect=lost),redirect_stdout(io.StringIO()):server.record_ends()
+        expected=calls[0];self.assertEqual(expected['state'],'skipped');self.assertNotIn(rid,server.index.ended)
+        server.pending_ends[rid]['check_at']=0
+        server.api.comments=mock.Mock(return_value=([server_comment(expected,99,state=True)],0))
+        with mock.patch.object(server.api,'record') as post,redirect_stdout(io.StringIO()):server.record_ends()
+        post.assert_not_called();self.assertIn(rid,server.index.ended);self.assertNotIn(rid,server.pending_ends)
+
+    def test_unconfirmed_dependency_is_not_fetched_on_every_output_drain(self):
+        server,request,_,_,_=self.scenario(result='UNKNOWN');server.waiting.append(request)
+        with redirect_stdout(io.StringIO()):server.dispatch();server.dispatch()
+        self.assertEqual(server.api.comments.call_count,1)
+        self.assertFalse(server.running);self.assertFalse(server.is_idle())
+
+    def test_ready_dependency_is_cached_while_held_and_rechecked_before_launch(self):
+        for blocker in ('slots','quota'):
+            server,request,_,_,_=self.scenario();server.waiting.append(request);server.options.max_running=1
+            if blocker=='slots':server.running[SID]=dict(request=server_request_row(9,9))
+            else:server.usage_holds[SID]=dict(cli=request['cli'])
+            with mock.patch.object(server,'refresh_usage_holds'),mock.patch.object(server,'eligible',return_value=False),redirect_stdout(io.StringIO()):
+                server.dispatch();server.dispatch()
+                self.assertEqual(server.api.comments.call_count,2,blocker)
+                server.running.clear();server.usage_holds.clear();server.dispatch()
+            self.assertEqual(server.api.comments.call_count,4,blocker)
+
+    def test_invalid_or_changed_source_identity_cannot_interrupt_polling(self):
+        row=server_comment(server_request_row(),1)
+        invalid=server_request_row();invalid['request_id']=[]
+        row['body']=ISSUE.REQUEST_PREFIX+' '+json.dumps(invalid)
+        index=ISSUE.ServerIndex(REPO,7)
+        with redirect_stdout(io.StringIO()):self.assertEqual(index.ingest([row]),[])
+        row['body']+=' ';self.assertEqual(index.ingest([row]),[])
+        self.assertFalse(index.sources)
+        request=server_request_row(request_id='AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA')
+        row=server_comment(request,2);index.ingest([row]);row['user']['id']=8;index.ingest([row])
+        self.assertIn(request['request_id'].lower(),index.untrusted)
+
+    def test_management_discovered_during_dependency_read_precedes_launch(self):
+        server,request,rows,_,_=self.scenario()
+        cancel=management_request(3,request,action='cancel');rows.append(server_comment(cancel,15))
+        server.waiting.append(request)
+        with mock.patch.object(server,'eligible') as eligible,mock.patch.object(server.api,'record'),redirect_stdout(io.StringIO()):
+            server.dispatch();server.dispatch()
+        eligible.assert_called_once_with(cancel);self.assertIn(request['request_id'],server.index.ended)
+
+
+class InstructionRevisions(Fixture):
+    capture_usage=True
+    start_updates=Updates.start_updates
+    finish_updates=Updates.finish_updates
+
+    def end(self):
+        self.usage_channel.seek(0)
+        return [json.loads(row) for row in self.usage_channel.read().splitlines() if json.loads(row)['event']=='ended'][0]
+
+    def test_initial_native_revision_and_verified_report_fingerprint_for_both_clis(self):
+        for cli in ('codex','claude'):
+            body='合成の指示\r\n原文'
+            self.control(body=body);self.invoke('1','--cli',cli)
+            value=self.end();self.assertEqual(value['end_reason'],'completed')
+            self.assertEqual(value['instruction_revision'],hashlib.sha256(body.encode()).hexdigest())
+            self.assertEqual(value['report_sha256'],hashlib.sha256((self.base/'posted.txt').read_bytes()).hexdigest())
+            self.assertGreater(value['report_comment_id'],0)
+
+    def check_notify(self,cli):
+        self.control();proc,stream=self.start_updates(cli)
+        expected=hashlib.sha256('合成指示'.encode()).hexdigest()
+        for body in ('最初の追加','次の追加'):
+            self.control(body=body);self.invoke('1','--notify')
+            expected=hashlib.sha256(bytes.fromhex(expected)+hashlib.sha256(body.encode()).digest()).hexdigest()
+        self.finish_updates(proc,stream)
+        self.assertEqual(self.end()['instruction_revision'],expected)
+
+    def test_codex_manual_notifications_update_effective_revision(self):self.check_notify('codex')
+    def test_claude_manual_notifications_update_effective_revision(self):self.check_notify('claude')
+
+    def test_ack_order_pending_and_unknown_cannot_create_an_effective_revision(self):
+        body=hashlib.sha256(b'initial').hexdigest();a=hashlib.sha256(b'a').hexdigest();b=hashlib.sha256(b'b').hexdigest()
+        item=dict(instruction_revision=body,instruction_inputs={'first':dict(body_sha256=a,ack=False),'second':dict(body_sha256=b,ack=False)},
+                  launch_started=True,execution_result='PASS',terminal_count=1,final='original',posting='SUCCESS')
+        ISSUE.instruction_ack(item,'second');self.assertEqual(item['instruction_revision'],body)
+        self.assertNotIn('instruction_revision',ISSUE.end_evidence(item))
+        ISSUE.instruction_ack(item,'first')
+        expected=hashlib.sha256(hashlib.sha256(bytes.fromhex(body)+bytes.fromhex(a)).digest()+bytes.fromhex(b)).hexdigest()
+        self.assertEqual(ISSUE.end_evidence(item)['instruction_revision'],expected)
+        item['instruction_uncertain']=True;self.assertNotIn('instruction_revision',ISSUE.end_evidence(item))
+
+
+class UsageHolds(unittest.TestCase):
+    server=ExecutionEndRecords.server
+
+    def scenario(self,cli='codex',used=100,reset=2000,window=None,bucket=None,reason='usage_limit'):
+        server=self.server();server.running.clear()
+        request=server_request_row(cli=cli);rid=request['request_id'];server.index.request_rows[rid]=request
+        windows=[dict(bucket=bucket or cli,window=window or ('primary' if cli=='codex' else 'five_hour'),
+                      window_minutes=300,used_percent=used,remaining_percent=None if used is None else max(0,100-used),
+                      resets_at=reset,observed_at=900,source='account/rateLimits/updated' if cli=='codex' else 'rate_limit_event')]
+        end=dict(schema_version=1,request_id=rid,issue=request['issue'],state='finished',runner_exit=3,
+                 end_reason=reason,rate_limits=dict(cli=cli,windows=windows))
+        server.index.state(end);server.options.pause_on_usage_limit=True;server.options.max_running=2;server.options.exclude_issue=[]
+        return server,request,end
+
+    def test_pause_arguments_default_off_and_require_publication(self):
+        self.assertFalse(ISSUE.parse_args(['--server','--repo',REPO]).pause_on_usage_limit)
+        self.assertTrue(ISSUE.parse_args(['--server','--repo',REPO,'--pause-on-usage-limit']).pause_on_usage_limit)
+        for args in (['1','--pause-on-usage-limit'],['--server','--repo',REPO,'--pause-on-usage-limit','--no-publish-rate-limits']):
+            with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
+
+    def test_only_confirmed_parent_shared_depletion_with_reset_holds(self):
+        for cli in ('codex','claude'):
+            server,request,_=self.scenario(cli)
+            with mock.patch.object(ISSUE.time,'time',return_value=1000):server.refresh_usage_holds()
+            self.assertEqual(server.usage_holds[request['request_id']]['cli'],cli)
+            server.options.pause_on_usage_limit=False;server.refresh_usage_holds();self.assertFalse(server.usage_holds)
+        for kwargs in (dict(used=99),dict(used=None),dict(reset=None),dict(reason='cli_error'),dict(reason='completed'),
+                       dict(bucket='model-specific'),dict(cli='claude',window='seven_day_opus'),dict(cli='claude',window='seven_day_sonnet')):
+            server,_,_=self.scenario(**kwargs)
+            with mock.patch.object(ISSUE.time,'time',return_value=1000),redirect_stdout(io.StringIO()):server.refresh_usage_holds()
+            self.assertFalse(server.usage_holds,kwargs)
+
+    def test_all_windows_and_sources_remain_independent_until_reset_or_release(self):
+        server,request,end=self.scenario();windows=end['rate_limits']['windows']
+        windows.append({**windows[0],'window':'secondary','window_minutes':10080,'resets_at':3000})
+        with mock.patch.object(ISSUE.time,'time',return_value=1000):server.refresh_usage_holds()
+        self.assertEqual(len(server.usage_holds[request['request_id']]['windows']),2)
+        with mock.patch.object(ISSUE.time,'time',return_value=2000):server.refresh_usage_holds()
+        self.assertEqual(len(server.usage_holds[request['request_id']]['windows']),1)
+        with mock.patch.object(ISSUE.time,'time',return_value=3000):server.refresh_usage_holds()
+        self.assertFalse(server.usage_holds)
+        self.assertIn(request['request_id'],server.index.ended)
+
+    def test_changed_source_does_not_clear_already_confirmed_quota(self):
+        server,request,_=self.scenario();server.index.untrusted.add(request['request_id'])
+        with mock.patch.object(ISSUE.time,'time',return_value=1000):server.refresh_usage_holds()
+        self.assertIn(request['request_id'],server.usage_holds)
+
+    def test_release_of_one_source_preserves_another_confirmed_shared_limit(self):
+        server,first,end=self.scenario();second=server_request_row(2,2);rid=second['request_id']
+        server.index.request_rows[rid]=second
+        server.index.state(dict(schema_version=1,request_id=rid,issue=second['issue'],state='prepared',action='start',body_sha256=second['body_sha256']))
+        server.index.state({**end,'request_id':rid,'issue':second['issue']})
+        command=dict(schema_version=1,request_id=SID,issue=first['issue'],action='release',target_request_id=first['request_id'])
+        server.waiting.append(command)
+        with mock.patch.object(ISSUE.time,'time',return_value=1000),mock.patch.object(server.api,'record'),redirect_stdout(io.StringIO()):server.controls()
+        self.assertEqual(set(server.usage_holds),{rid})
+
+    def test_hold_bypasses_same_cli_without_blocking_other_cli_or_repeating_status(self):
+        server,_,_=self.scenario();waiting=server_request_row(2,2);other=server_request_row(3,3,cli='claude')
+        server.waiting.extend((waiting,other));seen=[]
+        with mock.patch.object(ISSUE.time,'time',return_value=1000),mock.patch.object(server,'eligible',side_effect=lambda r:seen.append(r) or False),redirect_stdout(io.StringIO()) as output:
+            server.dispatch();server.dispatch()
+        self.assertEqual(seen,[other]);self.assertEqual(list(server.waiting),[waiting])
+        self.assertEqual(output.getvalue().count('Waiting: USAGE'),1)
+        self.assertFalse(server.is_idle());self.assertEqual(server.queue_counts()['usage'],1)
+
+    def test_release_readback_precedes_unlock_and_unknown_never_reposts(self):
+        server,request,_=self.scenario()
+        command=dict(schema_version=1,request_id=SID,issue=request['issue'],action='release',target_request_id=request['request_id'])
+        server.index.request_rows[SID]=command;server.waiting.append(command);saved=[]
+        def lost(row,**kw):
+            self.assertIn(request['request_id'],server.usage_holds);saved.append(row);raise ISSUE.Refused('synthetic lost response')
+        with mock.patch.object(ISSUE.time,'time',return_value=1000),mock.patch.object(server.api,'record',side_effect=lost),redirect_stdout(io.StringIO()):server.controls()
+        self.assertIn(request['request_id'],server.usage_holds);self.assertEqual(saved[0]['state'],'released')
+        server.pending_control['check_at']=0;server.api.comments=mock.Mock(return_value=([server_comment(saved[0],100,state=True)],0))
+        with mock.patch.object(ISSUE.time,'time',return_value=1000),mock.patch.object(server.api,'record') as post,redirect_stdout(io.StringIO()):server.controls()
+        post.assert_not_called();self.assertFalse(server.usage_holds);self.assertIn(request['request_id'],server.index.releases)
+        self.assertIn(request['request_id'],server.index.ended)
+
+    def test_release_wrong_issue_unknown_expired_and_duplicate_are_rejected(self):
+        for variant in ('issue','unknown','expired','duplicate'):
+            server,request,_=self.scenario();target=request['request_id']
+            if variant=='duplicate':server.index.releases[target]={}
+            command=dict(schema_version=1,request_id=SID,issue=REPO+'#2' if variant=='issue' else request['issue'],
+                         action='release',target_request_id=server_request_row(9)['request_id'] if variant=='unknown' else target)
+            server.waiting.append(command);saved=[]
+            with mock.patch.object(ISSUE.time,'time',return_value=2500 if variant=='expired' else 1000),mock.patch.object(server.api,'record',side_effect=lambda r,**kw:saved.append(r)),redirect_stdout(io.StringIO()):server.controls()
+            self.assertEqual(saved[0]['state'],'rejected',variant)
+
+    def test_restart_restores_holds_and_release_without_reexecuting_old_requests(self):
+        server,request,end=self.scenario();prepared=server.index.prepared[request['request_id']]
+        rows=[server_comment(request,1),server_comment(prepared,2,state=True),server_comment(end,3,state=True)]
+        restored=ISSUE.ServerIndex(REPO,7);self.assertEqual(restored.bootstrap(rows),[]);server.index=restored
+        with mock.patch.object(ISSUE.time,'time',return_value=1000):server.refresh_usage_holds()
+        self.assertIn(request['request_id'],server.usage_holds)
+        release=dict(schema_version=1,request_id=SID,issue=request['issue'],action='release',target_request_id=request['request_id'])
+        rows.extend((server_comment(release,4),server_comment({**release,'state':'released'},5,state=True)))
+        restored=ISSUE.ServerIndex(REPO,7);self.assertEqual(restored.bootstrap(rows),[]);server.index=restored
+        with mock.patch.object(ISSUE.time,'time',return_value=1000):server.refresh_usage_holds()
+        self.assertFalse(server.usage_holds)
+
+    def test_queue_status_changes_only_and_display_failure_does_not_change_results(self):
+        stream=io.StringIO();console=ISSUE.ServerConsole(stream);counts=dict(running='1/2',ready=1)
+        with redirect_stdout(stream):console.queue_state(counts);console.queue_state(counts)
+        self.assertEqual(stream.getvalue().count('Queue:'),1)
+        stream=mock.Mock();stream.write.side_effect=OSError('synthetic terminal loss')
+        with redirect_stdout(stream):console.queue_state(dict(running='0/2',ready=0))
+
+
+class QueueAndStops(unittest.TestCase):
+    server=ExecutionEndRecords.server
+    collect=ExecutionEndRecords.collect
+
+    def stop_request(self,server,identifier=SID,issue=None):
+        target=next(iter(server.running.values()))['request']
+        return dict(schema_version=1,request_id=identifier,issue=issue or target['issue'],action='stop',target_request_id=target['request_id'])
+
+    def test_queue_policy_and_stop_schema_are_server_specific(self):
+        self.assertEqual(ISSUE.parse_args(['--server','--repo',REPO]).queue_policy,'fifo')
+        self.assertEqual(ISSUE.parse_args(['--server','--repo',REPO,'--queue-policy','ready-fifo']).queue_policy,'ready-fifo')
+        for args in (['1','--queue-policy','fifo'],['--server','--repo',REPO,'--queue-policy','other']):
+            with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
+        server=self.server();row=self.stop_request(server)
+        self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1),row)
+        for key,value in (('body_sha256','a'*64),('model','m'),('depends_on',[]),('cli','codex')):
+            with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps({**row,key:value}),REPO,1)
+
+    def test_ready_fifo_bypasses_only_nonconflicting_ready_work(self):
+        for policy,expected in (('fifo',[]),('ready-fifo',[4])):
+            server=self.server();server.options.max_running=2;server.options.exclude_issue=[];server.options.queue_policy=policy
+            first=server_request_row(2,2,exclusive_with=[1]);conflict=server_request_row(3,3,exclusive_with=[2]);independent=server_request_row(4,4)
+            server.waiting.extend((first,conflict,independent));seen=[]
+            def eligible(request):seen.append(ISSUE.issue_ref(request['issue'])[1]);return False
+            with mock.patch.object(server,'eligible',side_effect=eligible),redirect_stdout(io.StringIO()):server.dispatch()
+            self.assertEqual(seen,expected)
+            self.assertEqual([r['request_id'] for r in server.waiting][:2],[first['request_id'],conflict['request_id']])
+
+    def test_dependency_wait_never_blocks_unrelated_ready_work_in_either_policy(self):
+        for policy in ('fifo','ready-fifo'):
+            server=self.server();server.options.max_running=2;server.options.exclude_issue=[];server.options.queue_policy=policy
+            first=server_request_row(2,2);following=server_request_row(3,3)
+            server.waiting.extend((first,following));seen=[]
+            with mock.patch.object(server,'dependency_state',side_effect=lambda r:('WAITING','dependency_pending') if r is first else ('READY','none')), \
+                 mock.patch.object(server,'eligible',side_effect=lambda r:seen.append(r['request_id']) or False),redirect_stdout(io.StringIO()):
+                server.dispatch()
+            self.assertEqual(seen,[following['request_id']]);self.assertEqual(list(server.waiting),[first])
+
+    def test_stop_records_preparation_before_one_signal_and_waits_for_actual_exit(self):
+        server=self.server(2);target=next(iter(server.running.values()));target['proc'].poll.return_value=None
+        command=self.stop_request(server);server.waiting.append(command);records=[]
+        def record(row,**kw):
+            if row['state']=='prepared':target['proc'].send_signal.assert_not_called()
+            records.append(row.copy())
+        with mock.patch.object(server.api,'record',side_effect=record),redirect_stdout(io.StringIO()):server.controls()
+        target['proc'].send_signal.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual([r['state'] for r in records],['prepared','finished'])
+        self.assertEqual(records[-1]['stop'],'signal_sent')
+        self.assertNotIn(target['request']['request_id'],server.index.ended)
+        sibling=list(server.running.values())[1];sibling['proc'].send_signal.assert_not_called()
+        target['proc'].poll.return_value=0;target['end']=dict(exit=0)
+        with mock.patch.object(server.api,'record',side_effect=lambda row,**kw:records.append(row.copy())):self.collect(server)
+        ended=next(row for row in records if row['request_id']==target['request']['request_id'] and row['state']=='finished')
+        self.assertEqual(ended['end_reason'],'stopped')
+        self.assertTrue(server.index.stopped(target['request']['request_id']))
+
+    def test_prepared_or_result_write_unknown_never_resends_signal_or_record(self):
+        for lost in ('prepared','finished'):
+            server=self.server();worker=next(iter(server.running.values()));worker['proc'].poll.return_value=None
+            command=self.stop_request(server);server.waiting.append(command);posted=[]
+            def record(row,**kw):
+                posted.append(row.copy())
+                if row['state']==lost:raise ISSUE.Refused('synthetic lost response')
+            with mock.patch.object(server.api,'record',side_effect=record),redirect_stdout(io.StringIO()):server.controls()
+            self.assertEqual(worker['proc'].send_signal.call_count,0 if lost=='prepared' else 1)
+            expected=server.pending_control['row'].copy()
+            server.api.comments=mock.Mock(return_value=([server_comment(expected,99,state=True)],0))
+            server.pending_control['check_at']=0
+            with mock.patch.object(server.api,'record') as post,redirect_stdout(io.StringIO()):server.controls()
+            self.assertEqual(worker['proc'].send_signal.call_count,1)
+            self.assertEqual(post.call_count,1 if lost=='prepared' else 0)
+            self.assertIsNone(server.pending_control)
+
+    def test_natural_exit_wrong_issue_and_duplicate_stop_do_not_signal(self):
+        for variant in ('ended','issue','duplicate'):
+            server=self.server();worker=next(iter(server.running.values()))
+            worker['proc'].poll.return_value=0 if variant=='ended' else None
+            if variant=='duplicate':worker['stop_requested']=True
+            command=self.stop_request(server,issue=REPO+'#2' if variant=='issue' else None);server.waiting.append(command)
+            records=[]
+            with mock.patch.object(server.api,'record',side_effect=lambda row,**kw:records.append(row)),redirect_stdout(io.StringIO()):server.controls()
+            worker['proc'].send_signal.assert_not_called();self.assertEqual(records[-1]['state'],'rejected')
+
+    def test_stop_prepared_then_natural_completion_does_not_claim_signal_delivery(self):
+        server=self.server();worker=next(iter(server.running.values()));worker['proc'].poll.return_value=None
+        command=self.stop_request(server);server.waiting.append(command);records=[]
+        def record(row,**kw):
+            records.append(row)
+            if row['state']=='prepared':worker['proc'].poll.return_value=0
+        with mock.patch.object(server.api,'record',side_effect=record),redirect_stdout(io.StringIO()):server.controls()
+        worker['proc'].send_signal.assert_not_called()
+        self.assertEqual(records[-1]['stop'],'not_sent');self.assertFalse(server.index.stopped(worker['request']['request_id']))
+
+    def test_restart_never_repeats_past_stop_and_preserves_dependency_prohibition(self):
+        server=self.server();request=next(iter(server.running.values()))['request'];command=self.stop_request(server)
+        prepared=server.index.prepared[request['request_id']]
+        rows=[server_comment(request,1),server_comment(prepared,2,state=True),server_comment(command,3),
+              server_comment(dict(schema_version=1,request_id=command['request_id'],issue=request['issue'],state='prepared',action='stop',target_request_id=request['request_id']),4,state=True),
+              server_comment(dict(schema_version=1,request_id=command['request_id'],issue=request['issue'],state='finished',stop='signal_sent'),5,state=True),
+              server_comment(dict(schema_version=1,request_id=request['request_id'],issue=request['issue'],state='finished',runner_exit=0,end_reason='completed'),6,state=True)]
+        restored=ISSUE.ServerIndex(REPO,7);self.assertEqual(restored.bootstrap(rows),[])
+        self.assertTrue(restored.stopped(request['request_id']));self.assertIn(command['request_id'],restored.ended)
 
 
 if __name__ == "__main__":

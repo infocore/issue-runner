@@ -12,6 +12,7 @@
                 [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [-- 表示引数]
     issue --server --repo owner/repo [--max-running 2] [--poll-interval 60] [--idle-timeout 1800]
                  [--publish-rate-limits | --no-publish-rate-limits]
+                 [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]
     issue --help       使用法と引数
     issue --version    導入版
 
@@ -52,11 +53,16 @@
     終了STATEの初回未送信はGitHubの待機後に送信し、送信結果不明は同IDの読取照合だけで確認する。
     サーバ運用中は新規の手動実行を行わない。UNKNOWNは実終端確認後のresolved記録で解除する。
     start／resumeのexclusive_withで同じrepo内のIssue間を排他する。作業の成功を待つ条件ではない。
+    depends_onは明示UUID・指示版・照合済み報告の許容結果をAND条件で確認し、業務判断を行わない。
+    queue-policyの既定はfifo。ready-fifoは先行要求と非競合の起動可能要求を先行できる。
+    stopは管理中の子一件へ準備読戻し後に一度だけSIGTERMを送る。実終端と副作用は別確認とする。
+    pause-on-usage-limitは確認済み共有枠の期限まで新規起動を保留し、releaseは指定根拠だけを明示解除する。
     未起動の待機要求はupdateで同じ順番の新IDへ置換し、cancelで取り消す。稼働中の要求は変更しない。
     通知のreceivedはRunner受付、receiptのackはCLI受領であり、作業反映・完了を保証しない。
-    対応TTYでは最下段に開始・終了・通知・待機変更・取消を固定し、非対応・非TTY・狭い端末では通常ログを使う。
+    対応TTYでは最下段に実行・通知・管理イベントを固定し、非対応・非TTY・狭い端末では通常ログを使う。
     受付済みの処理と終端未確認記録がなくなると固定行にIdleを表示する。
     --idle-timeoutを指定すると前半は通常監視、後半は監視間隔を段階的に延長し、連続Idleの期限で正常終了する。
+    Idle期限で終了すると、最後のイベント行を端末復元後の通常ログへ一度残す。
     0は省通信・自動終了なし。終了直前の要求取得に成功した場合だけ終了する。
 """
 import argparse
@@ -88,7 +94,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.13"
+VERSION = "0.2.14"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -408,6 +414,62 @@ def cli_env():
 def cli_value(name, value):
     """ハイフンで始まる値も独立したフラグとして扱われない形式でCLI引数にする。"""
     return [name + "=" + value] if value.startswith("-") else [name, value]
+
+
+def valid_sha256(value):
+    """指示版と原文照合に使う小文字SHA-256を検査する。"""
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def instruction_ack(item, identifier):
+    """受領済みの入力を配送順に確定し、未受領入力を飛ばして版を更新しない。"""
+    inputs = item.get("instruction_inputs", {})
+    if identifier not in inputs:
+        return
+    inputs[identifier]["ack"] = True
+    while inputs:
+        first = next(iter(inputs))
+        if not inputs[first]["ack"]:
+            break
+        value = inputs.pop(first)
+        item["instruction_revision"] = hashlib.sha256(
+            bytes.fromhex(item["instruction_revision"]) + bytes.fromhex(value["body_sha256"])).hexdigest()
+
+
+END_REASONS = {"completed", "not_started", "cli_error", "usage_limit", "report_error", "invalid_report", "stopped", "unknown"}
+
+
+def end_evidence(item):
+    """作業結果を複製せず、実行・報告・指示版の確認済み識別情報だけを返す。"""
+    reason = ("not_started" if not item.get("launch_started") else
+              "usage_limit" if item.get("cli_failure_kind") == "USAGE_LIMIT" else
+              "cli_error" if item.get("execution_result") != "PASS" or not item.get("response_valid", True)
+              or item.get("terminal_count") != 1 or not isinstance(item.get("final"), str) else
+              "invalid_report" if item.get("report_error") else
+              "unknown" if item.get("posting") == UNKNOWN else
+              "report_error" if item.get("posting") != "SUCCESS" else "completed")
+    value = dict(end_reason=reason)
+    if (item.get("posting") == "SUCCESS" and type(item.get("report_comment_id")) is int
+            and item["report_comment_id"] > 0 and valid_sha256(item.get("report_sha256"))):
+        value.update(report_comment_id=item["report_comment_id"], report_sha256=item["report_sha256"])
+    if (item.get("execution_result") == "PASS" and item.get("terminal_count") == 1
+            and item.get("response_valid", True) and isinstance(item.get("final"), str)
+            and not item.get("instruction_inputs") and not item.get("instruction_uncertain")
+            and valid_sha256(item.get("instruction_revision"))):
+        value["instruction_revision"] = item["instruction_revision"]
+    return value
+
+
+def valid_end_evidence(value):
+    """任意の終了証拠を、本文や任意の診断文字列を許さず検査する。"""
+    if "end_reason" in value and (not isinstance(value["end_reason"], str) or value["end_reason"] not in END_REASONS):
+        return False
+    if "instruction_revision" in value and not valid_sha256(value["instruction_revision"]):
+        return False
+    if "report_comment_id" in value or "report_sha256" in value:
+        return (type(value.get("report_comment_id")) is int and value["report_comment_id"] > 0
+                and valid_sha256(value.get("report_sha256")))
+    return True
 
 
 def authorization_state(name, value):
@@ -1477,6 +1539,7 @@ def parse_args(argv):
                           "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
                           "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
                           "             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
+                          "             [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]\n"
                           "       %(prog)s -h | --help | --version",
                     epilog="Place display arguments after Runner arguments (the -- separator is optional).\n"
                            "  Codex: --color auto|always|never    Claude Code: --name NAME\n"
@@ -1499,23 +1562,36 @@ def parse_args(argv):
                            "Requests and state records must be posted by the authenticated gh user.\n"
                            "Submit single-line ISSUE_RUNNER_REQUEST: {...} comments; startup restores unprepared, nonterminal requests from complete history.\n"
                            "Each poll rescans from the fixed initial retrieval boundary; known comment and request IDs prevent repeated execution.\n"
-                           "Actions: start, resume (explicit UUID), notify, update, cancel; each request uses a new UUID.\n"
-                           "notify/update/cancel require target_request_id on the same Issue; cancel has no body_sha256.\n"
-                           "update replaces pending body_sha256, exclusive_with (required array), model and effort; omissions reset CLI defaults.\n"
+                           "Actions: start, resume (explicit UUID), notify, update, cancel, stop, release; each request uses a new UUID.\n"
+                           "notify/update/cancel/stop/release require target_request_id on the same Issue; cancel/stop/release have no body_sha256.\n"
+                           "update replaces pending body_sha256, exclusive_with (required array), model, effort and depends_on.\n"
+                           "Omitted model/effort reset CLI defaults; existing dependencies require an explicit replacement array.\n"
                            "update retains FIFO and immutable execution arguments under its new request ID; cancel removes only pending runs.\n"
                            "Prepared, running, ended, replaced, cancelled and UNKNOWN requests cannot be updated or cancelled.\n"
                            "Management changes require complete STATE readback; uncertain writes hold targets and are never reposted automatically.\n"
                            "Notify received means Runner acceptance; receipt:ack means native CLI receipt, not work application or completion.\n"
                            "Unconfirmed receipts become unknown after the managed Runner ends; check STATE and saved conversation, do not resend automatically.\n"
                            "start/resume may set exclusive_with: [ISSUE_NUMBERS]; either side's list prevents overlap.\n"
-                           "FIFO order is retained; release follows confirmed termination, not work success. Notify does not change exclusions.\n"
-                           "Fetched update/cancel requests run before launches in each poll and do not consume execution slots.\n"
+                           "start/resume may set depends_on: [{issue:NUMBER,request_id:UUID,instruction_revision:SHA256,results:[PASS]}].\n"
+                           "Dependencies require exact unchanged reports, confirmed termination and instruction revisions; UNKNOWN never qualifies.\n"
+                           'Allowed dependency results: PASS, PARTIAL, FAIL, or JSON "\\u672a\\u53d7\\u5165" (not accepted). Dependencies use AND; results use OR.\n'
+                           "Notify ACKs advance instruction_revision in delivery order: SHA256(previous digest bytes + notification digest bytes).\n"
+                           "Update fully replaces depends_on; existing dependencies require an explicit array ([] clears them).\n"
+                           "FIFO excludes dependency waits; ready-fifo also bypasses exclusions for unrelated work without overtaking conflicting requests.\n"
+                           "stop targets one managed running request; prepared readback precedes one SIGTERM; termination and lock release are separate.\n"
+                           "--pause-on-usage-limit holds a CLI only for confirmed shared quota resets and requires rate limit publication.\n"
+                           "release explicitly clears only the target quota hold; failed requests are never replayed.\n"
+                           "Fetched update/cancel/stop/release requests run before launches and do not consume execution slots.\n"
+                           "Finished states may include verified report_comment_id, report_sha256, instruction_revision and a fixed end_reason.\n"
+                           "Dependencies wait on uncertain evidence, block on mismatches and skip disallowed confirmed results without launching a CLI.\n"
                            "State records use single-line ISSUE_RUNNER_STATE: {...} comments.\n"
                            "Stop manual runs before server startup; do not start manual runs while serving.\n"
                            "Ctrl+C stops acceptance and drains workers; another interrupt requests native cleanup.\n"
-                           "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show Started/Ended, Notify, Updated and Cancelled events.\n"
+                           "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show execution, notification and control events.\n"
+                           "Queue counts and fixed waiting reasons are logged only when they change; unresolved waits are not Idle.\n"
                            "The fixed row shows Idle only when accepted processing and unconfirmed prepared records are empty.\n"
                            "--idle-timeout stops the server after continuous Idle seconds (0 disables it); a final successful request scan is required.\n"
+                           "On idle timeout, the final event row is printed once in normal console output after terminal restoration.\n"
                            "After half the Idle timeout, each successful scan doubles the interval up to 300 seconds or the configured interval, whichever is larger.\n"
                            "Unknown, redirected or small terminals use normal logs; multiplexer settings are not changed.\n"
                            "Resizing redraws the fixed row; narrow terminals use normal logs until enough space returns.\n"
@@ -1529,6 +1605,10 @@ def parse_args(argv):
     parser.add_argument("--repo", help="server repository OWNER/REPO")
     parser.add_argument("--work-root", help="server working directory (default: current directory)")
     parser.add_argument("--max-running", type=int, default=1, help="server execution slots (default: 1)")
+    parser.add_argument("--queue-policy", choices=("fifo", "ready-fifo"), default="fifo",
+                        help="server runnable request ordering (default: fifo)")
+    parser.add_argument("--pause-on-usage-limit", action="store_true",
+                        help="hold new runs of a CLI until confirmed shared quota reset times (default: off)")
     parser.add_argument("--poll-interval", type=int, default=60, help="server polling seconds (minimum: 30, default: 60)")
     parser.add_argument("--idle-timeout", type=int, default=0, help="reduce polling in the second half of Idle and exit after these seconds (0: disabled, default: 0)")
     quotas = parser.add_mutually_exclusive_group()
@@ -1563,6 +1643,8 @@ def parse_args(argv):
             raise Refused("Invalid server arguments; poll interval must be at least 30 seconds")
         if options.idle_timeout < 0:
             raise Refused("Idle timeout must be zero or positive seconds")
+        if options.pause_on_usage_limit and not options.publish_rate_limits:
+            raise Refused("--pause-on-usage-limit requires rate limit publication")
         if any(t.partition("=")[0] in ("--cli", "--mode") for t in runner):
             raise Refused("Specify CLI and mode in execution requests, not server arguments")
         match = re.fullmatch(REPO, options.repo)
@@ -1572,7 +1654,7 @@ def parse_args(argv):
         update_address(Workspace(options.repo, "", False), 1)
         return options
     server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue", "--idle-timeout",
-                    "--publish-rate-limits", "--no-publish-rate-limits"}
+                    "--publish-rate-limits", "--no-publish-rate-limits", "--queue-policy", "--pause-on-usage-limit"}
     if not options.issue or any(t.partition("=")[0] in server_flags for t in runner):
         raise Refused("Server arguments require --server; manual execution requires ISSUE")
     if bool(options.request_id) != bool(options.body_sha256):
@@ -2354,7 +2436,8 @@ def execute_updates(options, item, target, executable, source):
                         identifier = str(uuid.uuid4())
                         if receipt is not None:
                             receipt.update(body_sha256=digest, message_id=identifier)
-                        pending[identifier] = dict(initial=False, ack=False, receipt=receipt)
+                        pending[identifier] = dict(initial=False, ack=False, receipt=receipt, body_sha256=digest)
+                        item.setdefault("instruction_inputs", {})[identifier] = pending[identifier]
                         text = ("現在の作業への追加・変更指示です。既完了の作業や副作用を無条件に繰り返さず、"
                                 "現在の対象・権限内で適用してください。以下は更新後のIssue本文原文です。\n\n"
                                 + request["body"] + REPORT_CONTRACT.decode())
@@ -2368,6 +2451,7 @@ def execute_updates(options, item, target, executable, source):
                                                        message=dict(role="user", content=text)))
                         response(connection, "received", receipt)
                     except (OSError, ValueError, TypeError):
+                        item["instruction_uncertain"] = True
                         response(connection, "unknown")
                         raise Refused("Update delivery unconfirmed") from None
                     continue
@@ -2433,6 +2517,7 @@ def execute_updates(options, item, target, executable, source):
                                 if not pending[purpose]["ack"]:
                                     server_display_event(options, "notify_ack", receipt=pending[purpose].get("receipt"))
                                 pending[purpose]["ack"] = True
+                                instruction_ack(item, purpose)
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                             continue
                         method = event.get("method")
@@ -2591,6 +2676,7 @@ def execute_updates(options, item, target, executable, source):
                             if not pending[identifier]["initial"] and not pending[identifier]["ack"]:
                                 server_display_event(options, "notify_ack", receipt=pending[identifier].get("receipt"))
                             pending[identifier]["ack"] = True
+                            instruction_ack(item, identifier)
                             if not pending[identifier]["initial"]:
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                         elif event.get("type") == "result":
@@ -2719,7 +2805,8 @@ def post_report(options, item, target, body):
             elif result.returncode:
                 item["error"] += f" / sending gh exit {result.returncode}"
         else:
-            item.update(posting="SUCCESS", comment_url=url)
+            item.update(posting="SUCCESS", comment_url=url, report_comment_id=int(url.rsplit("-", 1)[1]),
+                        report_sha256=hashlib.sha256(raw).hexdigest())
     elif isinstance(result, subprocess.TimeoutExpired):
         item["error"] = gh_failure(result)
     elif result.returncode and not result.stdout.strip() and re.search(rb"\bHTTP (?:401|403|404|410|422)\b", result.stderr):
@@ -2850,6 +2937,7 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
                    posting=posting if posting in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN) else UNKNOWN,
                    launched=bool(item.get("launch_started")), valid=not bool(item.get("report_error")), exit=outcome)
         if event == "ended":
+            row.update(end_evidence(item))
             row["usage"] = usage_record(item, getattr(options, "cli", None))
             limits = rate_limits_record(item, getattr(options, "cli", None))
             if limits is not None:
@@ -2887,6 +2975,7 @@ class ServerConsole:
         self.line_open = False
         self.dirty = False
         self.no_pending_work = False
+        self.queue_signature = None
         term = os.environ.get("TERM", "")
         program = os.environ.get("TERM_PROGRAM", "")
         multiplexer = bool(os.environ.get("TMUX") or os.environ.get("STY") or program == "tmux")
@@ -3000,6 +3089,17 @@ class ServerConsole:
         if before == self.size:
             self.draw()
 
+    def queue_state(self, counts):
+        """変化した実行・待機件数だけを既存の通常ログへ出し、固定イベント行は保つ。"""
+        signature = tuple(counts.items())
+        if self.queue_signature == signature:
+            return
+        self.queue_signature = signature
+        try:
+            runner_line("Queue: " + "; ".join(name + " " + str(value) for name, value in counts.items()), issue="runner")
+        except (OSError, ValueError):
+            pass
+
     def write(self, text):
         self.resize()
         if text:
@@ -3039,6 +3139,28 @@ def exclusive_conflict(left, right):
                                        or left_number in right.get("exclusive_with", []))
 
 
+def dependency_conditions(row):
+    """同一repo内の明示UUID・指示版・許容結果だけを依存条件として受け付ける。"""
+    values = row.get("depends_on", [])
+    if not isinstance(values, list):
+        raise ValueError()
+    known = set()
+    own = session_id(row.get("request_id"))
+    for value in values:
+        if (not isinstance(value, dict) or set(value) != {"issue", "request_id", "instruction_revision", "results"}
+                or type(value["issue"]) is not int or not 1 <= value["issue"] <= 99999999
+                or not valid_sha256(value["instruction_revision"]) or not isinstance(value["results"], list)
+                or not value["results"] or any(not isinstance(r, str) or r not in ("PASS", "PARTIAL", "FAIL", "未受入")
+                                              for r in value["results"]) or len(set(value["results"])) != len(value["results"])):
+            raise ValueError()
+        rid = session_id(value["request_id"])
+        if rid in known or rid == own:
+            raise ValueError()
+        value["request_id"] = rid
+        known.add(rid)
+    return values
+
+
 def server_request(text, repo, number):
     """許可された操作と固定型の引数だけを受け付け、シェル文字列を解釈しない。"""
     row = server_json(text, REQUEST_PREFIX)
@@ -3046,20 +3168,23 @@ def server_request(text, repo, number):
     action = row.get("action")
     if action in ("start", "resume"):
         required = common | {"body_sha256", "cli", "mode"} | ({"session_id"} if action == "resume" else set())
-        allowed = required | {"model", "effort", "exclusive_with"}
+        allowed = required | {"model", "effort", "exclusive_with", "depends_on"}
         exclusive_issues(row)
+        dependency_conditions(row)
         if row.get("cli") not in LABELS or row.get("mode") not in ("review", "implement"):
             raise ValueError()
         if action == "resume":
             row["session_id"] = session_id(row.get("session_id"))
-    elif action in ("notify", "update", "cancel"):
+    elif action in ("notify", "update", "cancel", "stop", "release"):
         required = common | {"target_request_id"}
-        if action != "cancel":
+        if action in ("notify", "update"):
             required |= {"body_sha256"}
         if action == "update":
             required |= {"exclusive_with"}
             exclusive_issues(row)
-        allowed = required | ({"model", "effort"} if action == "update" else set())
+        allowed = required | ({"model", "effort", "depends_on"} if action == "update" else set())
+        if action == "update":
+            dependency_conditions(row)
         row["target_request_id"] = session_id(row.get("target_request_id"))
     else:
         raise ValueError()
@@ -3067,7 +3192,7 @@ def server_request(text, repo, number):
         if key in row and not valid_cli_value(row[key]):
             raise ValueError()
     if (not required <= row.keys() or row.keys() - allowed or row.get("issue") != f"{repo}#{number}"
-            or action != "cancel" and (not isinstance(row.get("body_sha256"), str)
+            or action in ("start", "resume", "notify", "update") and (not isinstance(row.get("body_sha256"), str)
                                       or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"]))):
         raise ValueError()
     row["request_id"] = session_id(row.get("request_id"))
@@ -3084,7 +3209,7 @@ def matching_state(rows, expected, repo, author_id):
         if comment["user"]["id"] != author_id or not comment["body"].startswith(STATE_PREFIX):
             continue
         row = server_json(comment["body"], STATE_PREFIX)
-        stages = ("updated", "cancelled", "rejected") if expected["state"] in ("updated", "cancelled", "rejected") else (expected["state"],)
+        stages = ("updated", "cancelled", "rejected", "released") if expected["state"] in ("updated", "cancelled", "rejected", "released") else (expected["state"],)
         if row.get("request_id") == expected["request_id"] and row.get("state") in stages:
             matches[comment["id"]] = comment
     if len(matches) != 1:
@@ -3098,6 +3223,10 @@ def replacement_request(original, update):
     """実行の不変項目を継承し、可変項目は省略を含めて完全に置き換える。"""
     request = {k: v for k, v in original.items() if k not in ("model", "effort", "exclusive_with", "body_sha256", "request_id")}
     request.update({k: update[k] for k in ("request_id", "body_sha256", "exclusive_with", "model", "effort") if k in update})
+    if "depends_on" in update:
+        request["depends_on"] = copy.deepcopy(update["depends_on"])
+    elif original.get("depends_on"):
+        raise ValueError("Dependencies require explicit complete replacement")
     return request
 
 
@@ -3194,7 +3323,7 @@ class ServerAPI:
         self.failures = 0
         return value, headers
 
-    def comments(self, since=None, *, number=None):
+    def comments(self, since=None, *, number=None, include_reports=False):
         """指定された更新時刻の下限で全ページを取得し、完全な結果だけを返す。"""
         suffix = f"/issues/{number}/comments" if number is not None else "/issues/comments"
         base = f"/repos/{self.target.repo}" + suffix
@@ -3215,7 +3344,7 @@ class ServerAPI:
             for row in page:
                 if not isinstance(row, dict):
                     raise Refused("Invalid GitHub comment row")
-                if isinstance(row.get("body"), str) and row["body"].startswith((REQUEST_PREFIX, STATE_PREFIX)):
+                if isinstance(row.get("body"), str) and (include_reports or row["body"].startswith((REQUEST_PREFIX, STATE_PREFIX))):
                     destination = comment_identity(row, self.target.repo)
                     if number is not None and destination != number:
                         raise Refused("GitHub comment destination mismatch")
@@ -3254,6 +3383,10 @@ class ServerAPI:
         """最小の状態コメントを一度投稿し、既存の完全読戻しで確認する。"""
         if "usage" in row and not valid_usage(row["usage"]):
             raise Refused("Invalid usage metadata")
+        evidence = {"report_comment_id", "report_sha256", "instruction_revision", "end_reason"}
+        if set(row) & evidence and (row.get("state") != "finished" or "runner_exit" not in row
+                                   or not valid_end_evidence(row)):
+            raise Refused("Invalid execution evidence")
         if "rate_limits" in row and (row.get("state") != "finished" or "runner_exit" not in row or "notification" in row
                                      or not valid_rate_limits(row["rate_limits"])
                                      or "usage" in row and row["usage"]["cli"] not in (None, row["rate_limits"]["cli"])):
@@ -3291,11 +3424,42 @@ class ServerIndex:
         self.receipts = {}
         self.prepared = {}
         self.ended = set()
+        self.finished = {}
+        self.sources = {}
+        self.untrusted = set()
+        self.stop_states = {}
+        self.releases = {}
+
+    def stopped(self, rid):
+        """送信済み又は結果不明の明示停止を、作業PASSから独立して照合する。"""
+        return any(value["action"] == "stop" and value["target_request_id"] == rid
+                   and self.stop_states.get(key, {}).get("stop") not in ("not_sent", "rejected")
+                   for key, value in self.prepared.items())
+
+    def validate_dependencies(self, request):
+        """登録済みの実行要求とIssueを照合し、新UUIDを含む依存循環を拒否する。"""
+        dependency_conditions(request)
+        pending = [(request, set())]
+        visited = set()
+        while pending:
+            value, path = pending.pop()
+            rid = value["request_id"]
+            if rid in path:
+                raise ValueError("Cyclic dependency")
+            if rid in visited:
+                continue
+            visited.add(rid)
+            for condition in value.get("depends_on", []):
+                dependency = self.request_rows.get(condition["request_id"])
+                if (dependency is None or dependency["action"] not in ("start", "resume")
+                        or dependency["issue"] != f"{self.repo}#{condition['issue']}"):
+                    raise ValueError("Unknown dependency or Issue mismatch")
+                pending.append((dependency, path | {rid}))
 
     def blocked(self, request):
         """終端未確認の競合開始記録を返し、UNKNOWNによる起動拒否に使う。"""
         return next((value for rid, value in self.prepared.items()
-                     if value["action"] != "notify" and rid not in self.ended
+                     if value["action"] in ("start", "resume") and rid not in self.ended
                      and exclusive_conflict(request, value)), None)
 
     def state(self, row):
@@ -3304,11 +3468,13 @@ class ServerIndex:
         rid = session_id(row.get("request_id"))
         repo, number = issue_ref(row.get("issue", ""))
         state = row.get("state")
-        if state in ("updated", "cancelled", "rejected"):
+        if state in ("updated", "cancelled", "rejected", "released"):
             self.control_state(row)
             return
-        extra = ({"action", "body_sha256", "target_request_id", "exclusive_with"} if state == "prepared" else
-                 {"runner_exit", "notification", "usage", "rate_limits"} if state == "finished" else
+        evidence = {"report_comment_id", "report_sha256", "instruction_revision", "end_reason"}
+        extra = ({"action", "body_sha256", "target_request_id", "exclusive_with", "depends_on"} if state == "prepared" else
+                 {"runner_exit", "notification", "stop", "usage", "rate_limits"} | evidence if state == "finished" else
+                 {"reason"} if state == "skipped" else
                  {"notification", "target_request_id", "body_sha256", "message_id"} if state == "receipt" else set())
         if (row.keys() - common - extra or not common <= row.keys() or repo != self.repo
                 or row["issue"] != f"{repo}#{number}" or type(row.get("schema_version")) is not int or row["schema_version"] != 1):
@@ -3319,20 +3485,24 @@ class ServerIndex:
             if rid in self.request_rows:
                 known = self.request_rows[rid]
                 if (known["issue"] != row["issue"] or known["action"] != row.get("action")
-                        or known["body_sha256"] != row.get("body_sha256")
+                        or known.get("body_sha256") != row.get("body_sha256")
                         or known.get("exclusive_with", []) != row.get("exclusive_with", [])
+                        or known.get("depends_on", []) != row.get("depends_on", [])
                         or known.get("target_request_id") != row.get("target_request_id")):
                     raise ValueError()
-            if row.get("action") not in ("start", "resume", "notify") or not isinstance(row.get("body_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"]):
+            if row.get("action") not in ("start", "resume", "notify", "stop"):
                 raise ValueError()
-            if row["action"] == "notify":
+            if row["action"] != "stop" and not valid_sha256(row.get("body_sha256")):
+                raise ValueError()
+            if row["action"] in ("notify", "stop"):
                 session_id(row.get("target_request_id"))
-                if "exclusive_with" in row:
+                if set(row) != common | {"action", "target_request_id"} | ({"body_sha256"} if row["action"] == "notify" else set()):
                     raise ValueError()
             else:
                 if "target_request_id" in row:
                     raise ValueError()
                 exclusive_issues(row)
+                dependency_conditions(row)
             if rid in self.prepared and self.prepared[rid] != row:
                 raise ValueError()
             self.prepared[rid] = row
@@ -3355,21 +3525,38 @@ class ServerIndex:
             if rid in self.receipts and self.receipts[rid] != row:
                 raise ValueError()
             self.receipts[rid] = row
+        elif state == "skipped":
+            known = self.request_rows.get(rid)
+            if (known is None or known["action"] not in ("start", "resume") or known["issue"] != row["issue"]
+                    or rid in self.prepared or set(row) != common | {"reason"} or row["reason"] != "dependency_result"):
+                raise ValueError()
+            self.ended.add(rid)
+            self.finished[rid] = row
         elif state in ("finished", "resolved"):
             if rid not in self.prepared or row["issue"] != self.prepared[rid]["issue"]:
                 raise ValueError()
             if state == "finished":
-                if self.prepared[rid]["action"] == "notify":
+                if self.prepared[rid]["action"] == "stop":
+                    if set(row) != common | {"stop"} or row["stop"] not in ("signal_sent", "not_sent", "unknown", "rejected"):
+                        raise ValueError()
+                    if rid in self.stop_states and self.stop_states[rid] != row:
+                        raise ValueError()
+                    self.stop_states[rid] = row
+                elif self.prepared[rid]["action"] == "notify":
                     if set(row) != common | {"notification"} or row["notification"] not in ("received", "ack", "duplicate", "rejected", "stale", "unknown", "not_delivered"):
                         raise ValueError()
                     if rid in self.notification_states and self.notification_states[rid] != row:
                         raise ValueError()
                     self.notification_states[rid] = row
                 elif (not common | {"runner_exit"} <= set(row)
-                      or set(row) - common - {"runner_exit", "usage", "rate_limits"}
+                      or set(row) - common - {"runner_exit", "usage", "rate_limits"} - evidence
                       or type(row["runner_exit"]) is not int):
                     raise ValueError()
                 # 使用量・利用枠の形式が利用不能でも、照合済み終端を未実行へ戻さない。
+                if self.prepared[rid]["action"] in ("start", "resume"):
+                    if rid in self.finished and self.finished[rid] != row:
+                        raise ValueError()
+                    self.finished[rid] = row
             self.ended.add(rid)
         else:
             raise ValueError()
@@ -3381,9 +3568,9 @@ class ServerIndex:
         _, number = issue_ref(row.get("issue", ""))
         command = {k: v for k, v in row.items() if k not in ("state", "reason")}
         server_request(REQUEST_PREFIX + json.dumps(command), self.repo, number)
-        if (action not in ("update", "cancel") or state not in ("updated", "cancelled", "rejected")
-                or state != "rejected" and state != {"update": "updated", "cancel": "cancelled"}[action]
-                or state == "rejected" and row.get("reason") not in ("target_not_pending", "target_issue_mismatch", "target_not_eligible")):
+        if (action not in ("update", "cancel", "stop", "release") or state not in ("updated", "cancelled", "rejected", "released")
+                or state != "rejected" and state != {"update": "updated", "cancel": "cancelled", "release": "released"}.get(action)
+                or state == "rejected" and row.get("reason") not in ("target_not_pending", "target_issue_mismatch", "target_not_eligible", "target_not_running", "already_stopping", "target_not_held")):
             raise ValueError()
         if state != "rejected" and "reason" in row:
             raise ValueError()
@@ -3397,13 +3584,24 @@ class ServerIndex:
         if original is not None and original != command:
             raise ValueError()
         target = self.request_rows.get(target_id)
+        if state == "released":
+            if (target is None or target["issue"] != row["issue"] or self.finished.get(target_id, {}).get("end_reason") != "usage_limit"
+                    or target_id in self.releases):
+                raise ValueError()
+            self.releases[target_id] = row
+            self.management[rid] = row
+            self.requests.add(rid)
+            self.ended.add(rid)
+            return
         if state != "rejected":
             if (target is None or target["action"] not in ("start", "resume") or target["issue"] != row["issue"]
                     or target_id in self.prepared or target_id in self.ended or rid in self.prepared or rid in self.ended):
                 raise ValueError()
             self.ended.add(target_id)
             if state == "updated":
-                self.request_rows[rid] = replacement_request(target, command)
+                replacement = replacement_request(target, command)
+                self.validate_dependencies(replacement)
+                self.request_rows[rid] = replacement
         if state != "updated":
             self.ended.add(rid)
         self.management[rid] = row
@@ -3424,7 +3622,7 @@ class ServerIndex:
         for request in requests:
             rid = request["request_id"]
             state = staged.management.get(rid)
-            if request["action"] in ("update", "cancel") and state is not None:
+            if request["action"] in ("update", "cancel", "release") and state is not None:
                 if not matching_state(rows, state, self.repo, self.author_id):
                     raise Refused("Unverified management state during startup; request=" + rid)
                 if state["state"] in ("updated", "cancelled"):
@@ -3444,6 +3642,10 @@ class ServerIndex:
         for row in sorted(rows, key=lambda r: (r["created_at"], r["id"])):
             identifier = row["id"]
             if identifier in self.seen:
+                previous = self.sources.get(identifier)
+                if previous and (hashlib.sha256(row["body"].encode()).hexdigest() != previous["body_sha256"]
+                                 or row["updated_at"] != previous["created_at"] or row["user"]["id"] != self.author_id):
+                    self.untrusted.add(previous["request_id"])
                 continue
             number = comment_identity(row, self.repo)
             if row["user"]["id"] != self.author_id:
@@ -3453,7 +3655,10 @@ class ServerIndex:
                 try:
                     if row["updated_at"] != row["created_at"]:
                         raise ValueError()
-                    self.state(server_json(row["body"], STATE_PREFIX))
+                    value = server_json(row["body"], STATE_PREFIX)
+                    if value.get("issue") != f"{self.repo}#{number}":
+                        raise ValueError()
+                    self.state(value)
                 except (ValueError, TypeError, RecursionError):
                     raise Refused(f"Invalid server state record at comment {identifier}; reconcile before starting") from None
             else:
@@ -3465,10 +3670,26 @@ class ServerIndex:
                     self.requests.add(rid)
                     if row["updated_at"] != row["created_at"]:
                         raise ValueError()
+                    if request["action"] in ("start", "resume"):
+                        self.validate_dependencies(request)
+                    elif request["action"] == "update":
+                        target = self.request_rows.get(request["target_request_id"])
+                        if target is not None:
+                            self.validate_dependencies(replacement_request(target, request))
                     self.request_rows[rid] = request
                     pending.append(request)
                 except (ValueError, TypeError, RecursionError):
                     runner_line(f"Request rejected: invalid, edited or duplicate request (comment {identifier})", "❌", issue=f"{self.repo}#{number}")
+            if row["body"].startswith((STATE_PREFIX, REQUEST_PREFIX)):
+                try:
+                    parsed = server_json(row["body"], STATE_PREFIX if row["body"].startswith(STATE_PREFIX) else REQUEST_PREFIX)
+                    source_id = session_id(parsed.get("request_id"))
+                    if parsed.get("issue") != f"{self.repo}#{number}":
+                        raise ValueError()
+                    self.sources[identifier] = dict(body_sha256=hashlib.sha256(row["body"].encode()).hexdigest(), created_at=row["created_at"],
+                                                     request_id=source_id, issue=parsed["issue"])
+                except (ValueError, KeyError, TypeError):
+                    pass
             self.seen.add(identifier)
         return pending
 
@@ -3491,6 +3712,174 @@ class IssueServer:
         self.selector = selectors.DefaultSelector()
         self.console = None
         self.dispatching = False
+        self.waiting_states = {}
+        self.dependency_checks = {}
+        self.usage_holds = {}
+        self.usage_notices = set()
+
+    def refresh_usage_holds(self):
+        """確定した利用上限終端と報告済み共有枠だけから、期限付き保留を再構成する。"""
+        self.usage_holds = {}
+        if not getattr(self.options, "pause_on_usage_limit", False):
+            return
+        now = time.time()
+        for rid, end in self.index.finished.items():
+            if end.get("end_reason") != "usage_limit" or rid in self.index.releases:
+                continue
+            limits = end.get("rate_limits")
+            request = self.index.request_rows.get(rid)
+            windows = []
+            confirmed_shared = False
+            if (request is not None and valid_rate_limits(limits) and limits["cli"] == request.get("cli")):
+                for row in limits["windows"]:
+                    shared = ((limits["cli"] == "codex" and row["bucket"] == "codex") or
+                              (limits["cli"] == "claude" and row["window"] in ("five_hour", "seven_day")))
+                    if (shared and row["used_percent"] is not None and row["used_percent"] >= 100
+                            and row["remaining_percent"] == 0 and row["resets_at"] is not None
+                            and row["observed_at"] is not None and row["observed_at"] <= row["resets_at"]):
+                        confirmed_shared = True
+                        if row["resets_at"] > now:
+                            windows.append(row)
+            if windows:
+                self.usage_holds[rid] = dict(cli=limits["cli"], issue=request["issue"], windows=windows)
+            elif rid not in self.usage_notices and not confirmed_shared:
+                self.usage_notices.add(rid)
+                try:
+                    runner_line("Usage hold unavailable: shared window or reset unconfirmed; request=" + rid, "⚠️", issue=end["issue"])
+                except (OSError, ValueError):
+                    pass
+
+    def waiting_state(self, request, state, reason):
+        """状態変化だけを固定理由で表示し、任意の本文や診断値を転載しない。"""
+        rid = request["request_id"]
+        value = (state, reason)
+        if self.waiting_states.get(rid) != value:
+            self.waiting_states[rid] = value
+            if state != "READY":
+                dependencies = ",".join("#" + str(dep["issue"]) + "/" + dep["request_id"] for dep in request.get("depends_on", []))
+                try:
+                    runner_line("Waiting: " + state + "; request=" + rid + "; reason=" + reason
+                                + ("; dependencies=" + dependencies if dependencies else ""), issue=request["issue"])
+                except (OSError, ValueError):
+                    pass
+
+    def queue_counts(self):
+        """未検証の要求を起動可能と数えず、既存の待機列と確認待ちだけを表示する。"""
+        counts = dict(running=f"{len(self.running)}/{getattr(self.options, 'max_running', 1)}",
+                      ready=0, dependency=0, exclusive=0, blocked=0, usage=0)
+        names = {"READY": "ready", "WAITING": "dependency", "EXCLUSIVE": "exclusive", "BLOCKED": "blocked", "USAGE": "usage"}
+        for request in self.waiting:
+            if request["action"] in ("start", "resume"):
+                state = self.waiting_states.get(request["request_id"], ("BLOCKED", "not_evaluated"))[0]
+                counts[names.get(state, "blocked")] += 1
+        unconfirmed = {rid for rid in self.index.prepared if rid not in self.index.ended and rid not in self.running}
+        unconfirmed.update(self.pending_ends)
+        unconfirmed.update(self.notifications)
+        if self.pending_control:
+            unconfirmed.add(self.pending_control["command"]["request_id"])
+        counts["unconfirmed"] = len(unconfirmed)
+        return counts
+
+    def dependency_records(self, number):
+        """依存照合に必要な同一Issueの全記録を取得し、既知原文の消失・編集を保留する。"""
+        rows, _ = self.api.comments(number=number, include_reports=True)
+        changes = self.index.ingest([row for row in rows if row["body"].startswith((REQUEST_PREFIX, STATE_PREFIX))])
+        self.waiting.extend(changes)
+        present = {row["id"]: row for row in rows}
+        verified = True
+        for identifier, source in self.index.sources.items():
+            if source["issue"] == f"{self.target.repo}#{number}":
+                row = present.get(identifier)
+                if (row is None or hashlib.sha256(row["body"].encode()).hexdigest() != source["body_sha256"]
+                        or row["user"]["id"] != self.index.author_id or row["updated_at"] != row["created_at"]):
+                    self.index.untrusted.add(source["request_id"])
+                    verified = False
+        return rows, verified
+
+    def dependency_state(self, request):
+        """明示依存の実終端と、未編集の原要求・終了記録・報告原文だけを照合する。"""
+        conditions = request.get("depends_on", [])
+        if not conditions:
+            if any(value.get("request_id") == request["request_id"] for candidate in self.index.request_rows.values()
+                   for value in candidate.get("depends_on", [])):
+                try:
+                    _, verified = self.dependency_records(issue_ref(request["issue"])[1])
+                    if not verified:
+                        return "WAITING", "dependency_record_unconfirmed"
+                except (Refused, OSError, ValueError, TypeError, KeyError):
+                    return "WAITING", "dependency_evidence_unconfirmed"
+            return "READY", "none"
+        result = ("READY", "verified")
+        fetched = {}
+        for condition in conditions:
+            rid = condition["request_id"]
+            known = self.index.request_rows.get(rid)
+            if known is None or known["issue"] != f"{self.target.repo}#{condition['issue']}" or rid in self.index.untrusted:
+                return "BLOCKED", "dependency_identity"
+            if rid not in self.index.ended:
+                result = ("WAITING", "dependency_pending")
+                continue
+            if self.index.stopped(rid):
+                return "BLOCKED", "dependency_stopped"
+            end = self.index.finished.get(rid)
+            if end is None or end.get("state") == "skipped":
+                return "BLOCKED", "dependency_terminal_evidence"
+            reason = end.get("end_reason")
+            if reason == "stopped":
+                return "BLOCKED", "dependency_stopped"
+            if reason == "unknown":
+                result = ("WAITING", "dependency_unconfirmed")
+                continue
+            if (reason != "completed" or end.get("runner_exit") != 0
+                    or type(end.get("report_comment_id")) is not int or end["report_comment_id"] < 1
+                    or not valid_sha256(end.get("report_sha256")) or not valid_sha256(end.get("instruction_revision"))):
+                return "BLOCKED", "dependency_terminal_evidence"
+            if condition["instruction_revision"] != end["instruction_revision"]:
+                return "BLOCKED", "instruction_revision_mismatch"
+            try:
+                number = condition["issue"]
+                if number not in fetched:
+                    fetched[number] = self.dependency_records(number)
+                rows, verified = fetched[number]
+                if not verified:
+                    return "WAITING", "dependency_record_unconfirmed"
+                if (not matching_state(rows, self.index.prepared[rid], self.target.repo, self.index.author_id)
+                        or not matching_state(rows, end, self.target.repo, self.index.author_id)):
+                    return "WAITING", "dependency_end_unconfirmed"
+                reports = []
+                for row in rows:
+                    head = row["body"].split("\n\n", 1)[0].splitlines()
+                    if (head and head[0] == f"{LABELS[known['cli']]} CLI execution report (Issue #{number})"
+                            and f"- Runner request: {rid}" in head):
+                        reports.append(row)
+                if len(reports) != 1:
+                    return "BLOCKED", "dependency_report_identity"
+                report = reports[0]
+                if (report["id"] != end["report_comment_id"] or report["user"]["id"] != self.index.author_id
+                        or report["updated_at"] != report["created_at"] or comment_identity(report, self.target.repo) != number
+                        or hashlib.sha256(report["body"].encode()).hexdigest() != end["report_sha256"]):
+                    return "BLOCKED", "dependency_report_mismatch"
+                head = report["body"].split("\n\n", 1)[0].splitlines()
+                if (head.count(f"- Runner request: {rid}") != 1 or head.count(f"- Issue: {known['issue']}") != 1):
+                    return "BLOCKED", "dependency_report_identity"
+                work = parse_report(report["body"])
+                if work == UNKNOWN:
+                    result = ("WAITING", "dependency_unknown")
+                elif work not in condition["results"] and result[0] == "READY":
+                    result = ("SKIPPED", "dependency_result")
+            except (Refused, OSError, ValueError, TypeError, KeyError, RecursionError, UnicodeError):
+                return "WAITING", "dependency_evidence_unconfirmed"
+        if result[0] in ("READY", "SKIPPED"):
+            try:
+                own_number = issue_ref(request["issue"])[1]
+                _, verified = fetched.get(own_number) or self.dependency_records(own_number)
+                related = {request["request_id"]} | {value["request_id"] for value in conditions}
+                if (not verified or any(value.get("target_request_id") in related for value in self.waiting
+                                         if value["action"] in ("update", "cancel", "stop", "release"))):
+                    return "WAITING", "dependency_management_pending"
+            except (Refused, OSError, ValueError, TypeError, KeyError):
+                return "WAITING", "dependency_evidence_unconfirmed"
+        return result
 
     def is_idle(self):
         """表示と自動終了で、受付済み処理と終端未確認記録の同じ条件を使う。"""
@@ -3503,6 +3892,7 @@ class IssueServer:
         idle = self.is_idle()
         if self.console is not None and self.index is not None:
             self.console.set_idle(idle)
+            self.console.queue_state(self.queue_counts())
         if getattr(self.options, "idle_timeout", 0):
             now = time.monotonic()
             if not idle or self.api is not None and now < self.api.retry_at:
@@ -3586,6 +3976,41 @@ class IssueServer:
         operation = self.pending_control
         row, command = operation["row"], operation["command"]
         self.index.state(row)
+        self.dependency_checks.clear()
+        if operation.get("phase") == "stop_prepare":
+            worker = self.running.get(command["target_request_id"])
+            status = "not_sent"
+            if (worker is not None and worker["request"]["issue"] == command["issue"]
+                    and worker["proc"].poll() is None and not worker.get("stop_requested")):
+                worker["stop_requested"] = True
+                try:
+                    worker["proc"].send_signal(signal.SIGTERM)
+                    status = "signal_sent"
+                except ProcessLookupError:
+                    worker["stop_requested"] = False
+                except OSError:
+                    status = "unknown"
+            operation.update(phase="stop_result", row=dict(schema_version=1, request_id=command["request_id"],
+                             issue=command["issue"], state="finished", stop=status))
+            self.event(command, "Stop " + status.upper())
+            try:
+                self.api.record(operation["row"])
+            except (Refused, OSError, ValueError, TypeError) as exc:
+                runner_line("Stop record UNKNOWN: " + error_text(exc) + "; no signal resend or automatic repost", "⚠️", issue=command["issue"])
+                return
+            self.commit_control()
+            return
+        if operation.get("phase") == "stop_result":
+            runner_line("Stop: " + row["stop"] + "; target=" + command["target_request_id"]
+                        + "; actual termination is confirmed separately", issue=command["issue"])
+            self.pending_control = None
+            return
+        if row["state"] == "released":
+            self.refresh_usage_holds()
+            runner_line("Released: usage hold; request=" + command["request_id"] + "; target=" + command["target_request_id"], issue=command["issue"])
+            self.event(command, "Released")
+            self.pending_control = None
+            return
         if not self.stopping and row["state"] != "rejected":
             waiting = deque()
             for request in self.waiting:
@@ -3623,10 +4048,50 @@ class IssueServer:
             if self.pending_control:
                 return
         while not self.stopping and time.monotonic() >= self.api.retry_at:
-            position = next((i for i, request in enumerate(self.waiting) if request["action"] in ("update", "cancel")), None)
+            position = next((i for i, request in enumerate(self.waiting) if request["action"] in ("update", "cancel", "stop", "release")), None)
             if position is None:
                 return
             command = self.waiting[position]
+            if command["action"] == "release":
+                del self.waiting[position]
+                self.refresh_usage_holds()
+                target = self.usage_holds.get(command["target_request_id"])
+                reason = ("target_not_held" if target is None else "target_issue_mismatch" if target["issue"] != command["issue"] else None)
+                row = {**command, "state": "rejected" if reason else "released"}
+                if reason:
+                    row["reason"] = reason
+                self.pending_control = dict(command=command, row=row, check_at=time.monotonic() + self.options.poll_interval)
+                try:
+                    self.api.record(row)
+                except (Refused, OSError, ValueError, TypeError) as exc:
+                    runner_line("Release record UNKNOWN: " + error_text(exc) + "; hold retained; no automatic repost", "⚠️", issue=command["issue"])
+                    return
+                self.commit_control()
+                continue
+            if command["action"] == "stop":
+                del self.waiting[position]
+                worker = self.running.get(command["target_request_id"])
+                reason = ("target_not_running" if worker is None or worker["proc"].poll() is not None
+                          or worker["request"]["request_id"] != command["target_request_id"]
+                          or worker["request"]["action"] not in ("start", "resume") else
+                          "target_issue_mismatch" if worker["request"]["issue"] != command["issue"] else
+                          "already_stopping" if worker.get("stop_requested") else None)
+                row = ({**command, "state": "rejected", "reason": reason} if reason else
+                       dict(schema_version=1, request_id=command["request_id"], issue=command["issue"],
+                            state="prepared", action="stop", target_request_id=command["target_request_id"]))
+                self.pending_control = dict(command=command, row=row, phase="stop_prepare" if not reason else "control",
+                                            check_at=time.monotonic() + self.options.poll_interval)
+                if not reason:
+                    self.index.state(row)
+                try:
+                    self.api.record(row)
+                except (Refused, OSError, ValueError, TypeError) as exc:
+                    runner_line("Stop record UNKNOWN: " + error_text(exc) + "; no signal sent until prepared readback", "⚠️", issue=command["issue"])
+                    return
+                self.commit_control()
+                if self.pending_control:
+                    return
+                continue
             target = next((request for request in list(self.waiting)[:position]
                            if request["request_id"] == command["target_request_id"] and request["action"] in ("start", "resume")), None)
             reason = None
@@ -3638,6 +4103,10 @@ class IssueServer:
                 try:
                     if not self.eligible(command):
                         reason = "target_not_eligible"
+                    if command["action"] == "update":
+                        self.index.validate_dependencies(replacement_request(target, command))
+                except ValueError:
+                    reason = "target_not_eligible"
                 except Refused:
                     # 通信失敗時には要求を残し、対象も起動しない。
                     if self.api.retry_at > time.monotonic():
@@ -3741,29 +4210,70 @@ class IssueServer:
         self.dispatching = bool(self.waiting or self.pending_control)
         self.refresh_status()
         self.controls()
+        self.refresh_usage_holds()
         held = {request["target_request_id"] for request in self.waiting if request["action"] in ("update", "cancel")}
         if self.pending_control:
             held.add(self.pending_control["command"]["target_request_id"])
         deferred = deque()
         waiting_execution = False
+        barriers = []
+        ready_fifo = getattr(self.options, "queue_policy", "fifo") == "ready-fifo"
         while self.waiting and not self.stopping and time.monotonic() >= self.api.retry_at:
             request = self.waiting.popleft()
             rid = request["request_id"]
             repo, number = issue_ref(request["issue"])
-            if request["action"] in ("update", "cancel"):
+            if request["action"] in ("update", "cancel", "stop", "release"):
                 deferred.append(request)
                 continue
             if rid in self.index.ended and rid not in held:
                 continue
             if request["action"] != "notify":
+                controls = {value["request_id"] for value in self.waiting if value["action"] in ("update", "cancel", "stop", "release")}
+                cached = self.dependency_checks.get(rid)
                 busy = any(exclusive_conflict(request, w["request"]) for w in self.running.values())
-                if waiting_execution or rid in held or busy or len(self.running) >= self.options.max_running:
+                execution_wait = ((waiting_execution and not ready_fifo) or rid in held or busy
+                                  or len(self.running) >= self.options.max_running
+                                  or ready_fifo and any(exclusive_conflict(request, earlier) for earlier in barriers))
+                quota_wait = any(value["cli"] == request["cli"] for value in self.usage_holds.values())
+                reuse = cached and time.monotonic() < cached[1] and (cached[0][0] != "READY" or execution_wait or quota_wait)
+                dependency = cached[0] if reuse else self.dependency_state(request)
+                if not reuse:
+                    self.dependency_checks[rid] = (dependency, time.monotonic() + self.options.poll_interval)
+                # 依存照合で新たに取得した管理要求も、関係要求のpreparedより前に処理する。
+                if any(value["request_id"] not in controls for value in self.waiting
+                       if value["action"] in ("update", "cancel", "stop", "release")):
+                    deferred.append(request)
+                    break
+                if rid in self.index.untrusted:
+                    self.waiting_state(request, "BLOCKED", "request_record_unconfirmed")
+                    deferred.append(request)
+                    continue
+                if dependency[0] == "SKIPPED":
+                    self.pending_ends.setdefault(rid, dict(request=request, row=dict(schema_version=1, request_id=rid,
+                        issue=request["issue"], state="skipped", reason="dependency_result"),
+                        attempted=False, progress={}, check_at=0))
+                    continue
+                if dependency[0] != "READY":
+                    self.waiting_state(request, *dependency)
+                    deferred.append(request)
+                    continue
+                if quota_wait:
+                    self.waiting_state(request, "USAGE", "usage_reset_pending")
+                    deferred.append(request)
+                    continue
+                if execution_wait:
                     waiting_execution = True
+                    barriers.append(request)
+                    self.waiting_state(request, "BLOCKED" if rid in held else "EXCLUSIVE" if busy or ready_fifo and any(
+                        exclusive_conflict(request, earlier) for earlier in barriers[:-1]) or waiting_execution and not ready_fifo
+                                       and len(self.running) < self.options.max_running else "READY",
+                                       "management_pending" if rid in held else "execution_wait")
                     deferred.append(request)
                     continue
                 if blocked := self.index.blocked(request):
                     runner_line(f"Request rejected: previous execution UNKNOWN ({blocked['issue']}; request {blocked['request_id']}); confirm termination and append a resolved record", "❌", issue=request["issue"])
                     continue
+                self.waiting_state(request, "READY", "verified")
             try:
                 if not self.eligible(request) or self.stopping:
                     continue
@@ -3773,6 +4283,8 @@ class IssueServer:
                     fields["target_request_id"] = request["target_request_id"]
                 elif "exclusive_with" in request:
                     fields["exclusive_with"] = request["exclusive_with"]
+                if request["action"] in ("start", "resume") and "depends_on" in request:
+                    fields["depends_on"] = request["depends_on"]
                 self.record(request, "prepared", **fields)
                 if self.stopping:
                     continue
@@ -3833,6 +4345,9 @@ class IssueServer:
                 runner_line("Request " + rid + ": " + error_text(exc) + "; no automatic execution or write retry", "⚠️", issue=request["issue"])
         deferred.extend(self.waiting)
         self.waiting = deferred
+        remaining = {request["request_id"] for request in self.waiting}
+        self.waiting_states = {rid: value for rid, value in self.waiting_states.items() if rid in remaining}
+        self.dependency_checks = {rid: value for rid, value in self.dependency_checks.items() if rid in remaining}
         self.dispatching = False
 
     def relay(self, worker, data, *, eof=False):
@@ -3895,11 +4410,17 @@ class IssueServer:
                              work + ":CLI_ERR" if row["cli"] != "PASS" else
                              work + ":REPORT_ERR" if row["posting"] != "SUCCESS" else
                              "UNKNOWN:INVALID_REPORT" if not row["valid"] else work)
+                if worker.get("stop_requested"):
+                    label = "STOPPED"
                 self.console.event(issue_ref(worker["request"]["issue"])[1], "Ended " + label, stamp, when)
             row = dict(schema_version=1, request_id=rid, issue=worker["request"]["issue"], state="finished", runner_exit=code)
             end = worker["end"]
             row["usage"] = (end["usage"] if end and not worker["event_invalid"] and end["exit"] == code and "usage" in end
                             else unavailable_usage(worker["request"]["cli"]))
+            if end and not worker["event_invalid"] and end["exit"] == code:
+                row.update({key: end[key] for key in ("report_comment_id", "report_sha256", "instruction_revision", "end_reason") if key in end})
+            if worker.get("stop_requested") and row.get("end_reason") != "usage_limit":
+                row["end_reason"] = "stopped"
             if (getattr(self.options, "publish_rate_limits", True) and end and not worker["event_invalid"]
                     and end["exit"] == code and valid_rate_limits(end.get("rate_limits"))
                     and end["rate_limits"]["cli"] == worker["request"]["cli"]):
@@ -3913,7 +4434,7 @@ class IssueServer:
             rid = entry["row"]["request_id"]
             if any(row["user"]["id"] == self.index.author_id and row["body"].startswith(STATE_PREFIX)
                    and (state := server_json(row["body"], STATE_PREFIX)).get("request_id") == rid
-                   and state.get("state") == "finished" for row in rows):
+                   and state.get("state") == entry["row"]["state"] for row in rows):
                 if not matching_state(rows, entry["row"], self.target.repo, self.index.author_id):
                     raise Refused("Conflicting or unverified execution end state; request=" + rid)
 
@@ -3921,11 +4442,11 @@ class IssueServer:
         """未送信の終了記録は初回送信し、送信結果不明は同IDの完全照合だけを行う。"""
         for rid, entry in list(self.pending_ends.items()):
             if self.index is not None and rid in self.index.ended:
-                del self.pending_ends[rid]
+                self.end_recorded(rid, entry)
                 continue
             if self.api is not None and time.monotonic() < max(self.api.retry_at, entry["check_at"]):
                 if not entry["attempted"] and not entry.get("waiting_shown"):
-                    runner_line(f"Execution ended; state record pending (not sent): request={rid}; runner_exit={entry['row']['runner_exit']}; waiting for GitHub access", "⚠️", issue=entry["row"]["issue"])
+                    runner_line(f"Execution ended; state record pending (not sent): request={rid}; runner_exit={entry['row'].get('runner_exit')}; waiting for GitHub access", "⚠️", issue=entry["row"]["issue"])
                     entry["waiting_shown"] = True
                 continue
             row, progress = entry["row"], entry["progress"]
@@ -3939,13 +4460,21 @@ class IssueServer:
                     self.index.state(row)
                 else:
                     entry["attempted"] = True
-                    fields = {key: row[key] for key in ("runner_exit", "usage", "rate_limits") if key in row}
-                    self.record(entry["request"], "finished", progress=progress, **fields)
-                del self.pending_ends[rid]
+                    fields = {key: value for key, value in row.items() if key not in ("schema_version", "request_id", "issue", "state")}
+                    self.record(entry["request"], row["state"], progress=progress, **fields)
+                self.end_recorded(rid, entry)
             except (Refused, OSError, ValueError, TypeError) as exc:
                 entry["check_at"] = time.monotonic() + getattr(self.options, "poll_interval", 60)
-                runner_line(f"Execution ended; state record UNKNOWN: request={rid}; runner_exit={row['runner_exit']}; phase={progress.get('phase', 'post')} / "
+                runner_line(f"Execution ended; state record UNKNOWN: request={rid}; runner_exit={row.get('runner_exit')}; phase={progress.get('phase', 'post')} / "
                             + error_text(exc) + "; no automatic repost", "⚠️", issue=row["issue"])
+
+    def end_recorded(self, rid, entry):
+        """確定した未起動終端を一度表示し、共有の終端書込み待ちから除く。"""
+        if entry["row"]["state"] == "skipped":
+            runner_line("Skipped: dependency result; request=" + rid, issue=entry["row"]["issue"])
+            self.event(entry["request"], "Skipped")
+        self.dependency_checks.clear()
+        del self.pending_ends[rid]
 
     def display_events(self, worker, chunk, *, eof=False):
         """固定イベントと受領の識別情報を検査し、表示と通知結果記録へ渡す。"""
@@ -3986,7 +4515,8 @@ class IssueServer:
                         self.console.event(issue_ref(worker["request"]["issue"])[1], labels[row["event"]], row["time"], row["at"])
                 elif (row.get("event") == "ended"
                       and basic | {"work", "cli", "posting", "launched", "valid", "exit"} <= set(row)
-                      and not set(row) - basic - {"work", "cli", "posting", "launched", "valid", "exit", "usage", "rate_limits"}
+                      and not set(row) - basic - {"work", "cli", "posting", "launched", "valid", "exit", "usage", "rate_limits",
+                                                  "report_comment_id", "report_sha256", "instruction_revision", "end_reason"}
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
                       and row["cli"] in ("PASS", "FAIL", "USAGE_LIMIT") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
                       and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
@@ -3995,6 +4525,15 @@ class IssueServer:
                     if "rate_limits" in row and (not valid_rate_limits(row["rate_limits"])
                                                   or row["rate_limits"]["cli"] != worker["request"]["cli"]):
                         row.pop("rate_limits")
+                    if "end_reason" in row and (not isinstance(row["end_reason"], str) or row["end_reason"] not in END_REASONS):
+                        row["end_reason"] = "unknown"
+                    if ("report_comment_id" in row or "report_sha256" in row) and (
+                            type(row.get("report_comment_id")) is not int or row["report_comment_id"] < 1
+                            or not valid_sha256(row.get("report_sha256"))):
+                        row.pop("report_comment_id", None)
+                        row.pop("report_sha256", None)
+                    if "instruction_revision" in row and not valid_sha256(row["instruction_revision"]):
+                        row.pop("instruction_revision")
                     if worker["end"] is not None:
                         if ({k: v for k, v in worker["end"].items() if k != "rate_limits"}
                                 != {k: v for k, v in row.items() if k != "rate_limits"}):
@@ -4021,6 +4560,7 @@ def run_server(options):
     api = ServerAPI(target)
     server = None
     console = None
+    final_events = None
     previous = {}
     try:
         own, _ = api.request("/user")
@@ -4063,8 +4603,10 @@ def run_server(options):
                     if not server.stopping:
                         server.validate_end_records(rows)
                         server.waiting.extend(index.ingest(rows))
+                        server.dependency_checks.clear()
                         delay = server.poll_delay()
                         if server.idle_expired():
+                            final_events = console.line(console.size.columns if console.size else 80) or "Idle"
                             server.stop(reason=f"Stopping: idle timeout reached ({options.idle_timeout}s)")
                 except (Refused, OSError, ValueError, TypeError) as exc:
                     if not server.stopping:
@@ -4077,7 +4619,7 @@ def run_server(options):
             server.notification_records()
             server.refresh_status()
         for rid, entry in server.pending_ends.items():
-            runner_line(f"Execution state unconfirmed: request={rid}; runner_exit={entry['row']['runner_exit']}; phase="
+            runner_line(f"Execution state unconfirmed: request={rid}; runner_exit={entry['row'].get('runner_exit')}; phase="
                         + entry["progress"].get("phase", "not_sent") + "; check STATE records before restarting", "⚠️", issue=entry["row"]["issue"])
         for entry in server.notifications.values():
             runner_line("Notification receipt record unconfirmed; check STATE records and saved conversation; no automatic resend", "⚠️", issue=entry["request"]["issue"])
@@ -4088,6 +4630,11 @@ def run_server(options):
         if console:
             sys.stdout = console.stream
             console.restore()
+            if final_events is not None:
+                try:
+                    runner_line("Final events: " + final_events, issue="runner")
+                except (OSError, ValueError):
+                    pass
         if server:
             server.selector.close()
         for signum, handler in previous.items():
@@ -4124,6 +4671,7 @@ def main(argv=None):
         source = read_issue(target, options.number)
         if options.body_sha256 and hashlib.sha256(source).hexdigest() != options.body_sha256:
             raise Refused("Issue body SHA-256 mismatch; native CLI was not started")
+        item["instruction_revision"] = hashlib.sha256(source).hexdigest()
         temporary = tempfile.TemporaryDirectory(prefix="issue-runner-") if options.cli == "codex" else nullcontext()
         with temporary as directory:
             final_path = Path(directory) / "final.txt" if directory is not None else None
