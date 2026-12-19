@@ -94,7 +94,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.14"
+VERSION = "0.2.15"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1589,6 +1589,7 @@ def parse_args(argv):
                            "Ctrl+C stops acceptance and drains workers; another interrupt requests native cleanup.\n"
                            "Known VS Code, tmux and GNU Screen TTYs (including byobu backends) show execution, notification and control events.\n"
                            "Queue counts and fixed waiting reasons are logged only when they change; unresolved waits are not Idle.\n"
+                           "Queue totals update after request classification and scheduling; native output and events remain live.\n"
                            "The fixed row shows Idle only when accepted processing and unconfirmed prepared records are empty.\n"
                            "--idle-timeout stops the server after continuous Idle seconds (0 disables it); a final successful request scan is required.\n"
                            "On idle timeout, the final event row is printed once in normal console output after terminal restoration.\n"
@@ -3764,7 +3765,7 @@ class IssueServer:
                     pass
 
     def queue_counts(self):
-        """未検証の要求を起動可能と数えず、既存の待機列と確認待ちだけを表示する。"""
+        """dispatchの外側で、分類済みの待機列と確認待ちを集計する。"""
         counts = dict(running=f"{len(self.running)}/{getattr(self.options, 'max_running', 1)}",
                       ready=0, dependency=0, exclusive=0, blocked=0, usage=0)
         names = {"READY": "ready", "WAITING": "dependency", "EXCLUSIVE": "exclusive", "BLOCKED": "blocked", "USAGE": "usage"}
@@ -3888,11 +3889,13 @@ class IssueServer:
                                                or any(rid not in self.index.ended for rid in self.index.prepared))
 
     def refresh_status(self):
-        """待機を表示し、通信待機中を除いた連続Idle時間を単調時計で計測する。"""
+        """整合した待機集計を表示し、通信待機中を除いた連続Idle時間を計測する。"""
         idle = self.is_idle()
         if self.console is not None and self.index is not None:
             self.console.set_idle(idle)
-            self.console.queue_state(self.queue_counts())
+            if not self.dispatching and all(request["action"] not in ("start", "resume")
+                                            or request["request_id"] in self.waiting_states for request in self.waiting):
+                self.console.queue_state(self.queue_counts())
         if getattr(self.options, "idle_timeout", 0):
             now = time.monotonic()
             if not idle or self.api is not None and now < self.api.retry_at:

@@ -4049,6 +4049,81 @@ class ServerDisplay(unittest.TestCase):
         self.assertFalse(server.dispatching)
         self.assertFalse(console.no_pending_work)
 
+    def queue_server(self,count=0):
+        server=ExecutionEndRecords.server(self,count)
+        server.options.max_running=2;server.options.exclude_issue=[]
+        server.options.queue_policy='ready-fifo';server.options.idle_timeout=30
+        stream=io.StringIO();server.console=ISSUE.ServerConsole(stream)
+        return server,stream
+
+    def test_queue_waits_for_classification_without_reporting_false_blocked(self):
+        server,stream=self.queue_server();request=server_request_row()
+        server.waiting.append(request)
+        with redirect_stdout(stream):
+            server.refresh_status()
+            self.assertIsNone(server.console.queue_signature)
+            self.assertFalse(server.console.no_pending_work)
+            server.waiting_state(request,'WAITING','dependency_pending')
+            server.pump_output();server.pump_output()
+        self.assertEqual(server.queue_counts()['dependency'],1)
+        self.assertEqual(stream.getvalue().count('Queue:'),1)
+        self.assertNotIn('blocked 1',stream.getvalue())
+        self.assertIsNone(server.idle_since)
+
+    def test_queue_preserves_deferred_counts_and_live_events_during_dispatch(self):
+        server,stream=self.queue_server(1)
+        requests=[server_request_row(n,n,**({'exclusive_with':[1]} if n==3 else {'cli':'claude'} if n==5 else {})) for n in range(2,7)]
+        server.waiting.extend(requests)
+        states=(('WAITING','dependency_pending'),('EXCLUSIVE','execution_wait'),('BLOCKED','instruction_revision_mismatch'),
+                ('USAGE','usage_reset_pending'),('READY','verified'))
+        server.waiting_states.update({r['request_id']:state for r,state in zip(requests,states)})
+        server.usage_holds[SID]=dict(cli='claude')
+        worker=next(iter(server.running.values()));worker['buffer']=b''
+        def dependency(request):
+            return ('WAITING','dependency_pending') if request is requests[0] else ('BLOCKED','instruction_revision_mismatch') if request is requests[2] else ('READY','verified')
+        def eligible(request):
+            self.assertIs(request,requests[-1]);self.assertEqual(list(server.waiting),[])
+            server.pump_output()
+            self.assertEqual(server.console.queue_signature,initial)
+            self.assertFalse(server.console.no_pending_work)
+            server.relay(worker,b'synthetic native progress\n')
+            server.event(worker['request'],'Notify ACK')
+            return False
+        with redirect_stdout(stream):
+            server.refresh_status();initial=server.console.queue_signature
+            with mock.patch.object(server,'dependency_state',side_effect=dependency),mock.patch.object(server,'refresh_usage_holds'), \
+                 mock.patch.object(server,'eligible',side_effect=eligible),mock.patch.object(ISSUE.subprocess,'Popen') as launch:
+                server.dispatch()
+            server.pump_output();server.pump_output()
+        launch.assert_not_called()
+        self.assertEqual(list(server.waiting),requests[:-1])
+        self.assertEqual(server.queue_counts(),dict(running='1/2',ready=0,dependency=1,exclusive=1,blocked=1,usage=1,unconfirmed=0))
+        self.assertEqual(stream.getvalue().count('Queue:'),2)
+        self.assertNotIn('dependency 0',stream.getvalue())
+        self.assertIn('synthetic native progress',stream.getvalue())
+        self.assertIn('#1 Notify ACK',server.console.line(160))
+        self.assertNotIn('Idle',server.console.line(160))
+
+    def test_queue_publishes_unconfirmed_preparation_only_after_dispatch(self):
+        server,stream=self.queue_server();request=server_request_row()
+        server.waiting.append(request);server.waiting_states[request['request_id']]=('READY','verified')
+        def record(row,**fields):
+            self.assertEqual(row['state'],'prepared')
+            server.pump_output()
+            self.assertEqual(server.console.queue_signature,initial)
+            self.assertFalse(server.console.no_pending_work)
+            raise ISSUE.Refused('synthetic readback lost')
+        with redirect_stdout(stream):
+            server.refresh_status();initial=server.console.queue_signature
+            with mock.patch.object(server,'eligible',return_value=True),mock.patch.object(server.api,'record',side_effect=record) as post, \
+                 mock.patch.object(ISSUE.subprocess,'Popen') as launch:
+                server.dispatch()
+            server.pump_output();server.pump_output()
+        post.assert_called_once();launch.assert_not_called()
+        self.assertEqual(stream.getvalue().count('Queue:'),2)
+        self.assertEqual(server.queue_counts()['unconfirmed'],1)
+        self.assertFalse(server.is_idle());self.assertIsNone(server.idle_since)
+
     def test_fixed_events_show_issue_and_time_without_request_uuid(self):
         console,_=self.console();console.enabled=False
         server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),None,None)

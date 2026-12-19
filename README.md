@@ -187,7 +187,7 @@ Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージ�
 
 ### 5.3 サーバモード
 
-Issue Runner 0.2.14のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.15のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -523,7 +523,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","state":"skipped","reason":"dependency_result"}
 ```
 
-使用量だけを含む終了記録も読み込めます。
+任意の終了メタデータを含まない終了記録も読み込めます。
 
 ```text
 ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0}
@@ -578,7 +578,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"99999999-9999-4999-8999-99
 
 一つのreleased STATEを完全読戻し後、その対象実行を根拠とする保留だけを解除します。他の枯渇条件・依存・排他・UNKNOWNは解除しません。未成立・期限切れ・別Issue・解除済みは拒否します。結果不明なら保留を維持して同ID照会だけを行い、再投稿・再実行しません。
 
-通常ログの`Queue:`は、実行中件数／上限、`ready`（起動可能・枠待ち）、`dependency`（依存確認待ち）、`exclusive`（排他・FIFO待ち）、`blocked`、`usage`（利用枠保留）、`unconfirmed`（終端・管理・通知の確認待ち）を状態変化時だけ表示します。待機の理由は対象Issue・要求UUID・必要な依存先と固定理由で識別します。開始・終了・SKIPPED・停止・解除は既存固定イベント行にも表示します。依存待ち・BLOCKED・利用枠保留・未確定処理が残る間はIdleやIdleタイムアウトへ進みません。表示失敗は実行結果を変えません。
+通常ログの`Queue:`は、実行中件数／上限、`ready`（起動可能・枠待ち）、`dependency`（依存確認待ち）、`exclusive`（排他・FIFO待ち）、`blocked`、`usage`（利用枠保留）、`unconfirmed`（終端・管理・通知の確認待ち）を、待機列と要求の分類が揃った時点で、集計値が変化した場合だけ表示します。要求の起動可否を判定している間の一時的な待機列の増減は出力せず、未分類要求をBLOCKEDとして表示しません。集計を確定できるまでQueue行の更新を待ち、その間もCLI出力・通知受領・固定イベント行の表示は継続します。待機の理由は対象Issue・要求UUID・必要な依存先と固定理由で識別します。開始・終了・SKIPPED・停止・解除は既存固定イベント行にも表示します。依存待ち・BLOCKED・利用枠保留・未確定処理が残る間はIdleやIdleタイムアウトへ進みません。表示失敗は実行結果を変えません。
 
 起動時は全履歴の要求・prepared・finished・通知・変更・取消・skipped・停止・解除を照合し、未起動要求だけを復元します。互換性のあるschema_version 1の既存記録は読み込みますが、依存成立に必要な証拠がない終了記録からPASSを補いません。新項目を解釈できない版への切戻しは、その記録が存在するrepoでサーバ起動に失敗する可能性があります。記録の削除・編集・再作成・再実行で回避せず、読取互換のある実体を使用してください。GitHub権限で記録が削除された場合、独自永続記録を持たないRunnerは完全復元と一回性を保証できません。404だけで削除・取消・実終端を判定せず、利用者が保存会話・OS実体・GitHub記録を照合してください。
 
@@ -724,7 +724,7 @@ Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-pro
 
 ### 7.1 終了画面の読み方
 
-Issue Runner 0.2.14の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.15の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━
@@ -861,7 +861,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.14
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.15
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
