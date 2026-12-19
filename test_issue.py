@@ -3992,6 +3992,23 @@ class ServerDisplay(unittest.TestCase):
             self.assertEqual(console.line(80),"20:54 #108 Ended PARTIAL")
             console.restore()
 
+    def test_blocked_suffix_is_current_state_and_keeps_events_on_resize(self):
+        console,stream=self.console()
+        with mock.patch.object(ISSUE.os,'get_terminal_size',return_value=os.terminal_size((80,10))) as size:
+            console.event(263,'Skipped','19:07',1)
+            console.set_idle(False,blocked=True)
+            self.assertEqual(console.line(80),'19:07 #263 Skipped -> Blocked')
+            before=stream.getvalue();console.set_idle(False,blocked=True)
+            self.assertEqual(stream.getvalue(),before)
+            self.assertEqual(console.line(8),'Blocked');self.assertEqual(console.line(7),'')
+            self.assertEqual(len(console.events),1)
+            console.write('normal log\n');size.return_value=os.terminal_size((100,12));console.resize()
+            self.assertTrue(console.line(100).endswith(' -> Blocked'))
+            console.set_idle(False);self.assertEqual(console.line(100),'19:07 #263 Skipped')
+            console.set_idle(True);self.assertEqual(console.line(100),'19:07 #263 Skipped -> Idle')
+            console.restore()
+        self.assertIn('normal log\n',stream.getvalue());self.assertIn('\x1b[r',stream.getvalue())
+
     def test_remaining_runner_waiting_control_notification_and_unknown_prevent_idle(self):
         index=ISSUE.ServerIndex(REPO,7)
         server=ISSUE.IssueServer(SimpleNamespace(),ISSUE.Workspace(REPO,"/tmp",False),None,index)
@@ -4055,6 +4072,67 @@ class ServerDisplay(unittest.TestCase):
         server.options.queue_policy='ready-fifo';server.options.idle_timeout=30
         stream=io.StringIO();server.console=ISSUE.ServerConsole(stream)
         return server,stream
+
+    def test_blocked_waits_do_not_start_idle_timeout_or_emit_extra_logs(self):
+        for states in (('WAITING',),('BLOCKED',),('EXCLUSIVE',),('USAGE',),('WAITING','BLOCKED','USAGE')):
+            with self.subTest(states=states):
+                server,stream=self.queue_server()
+                for n,state in enumerate(states,1):
+                    request=server_request_row(n,n);server.waiting.append(request)
+                    server.waiting_states[request['request_id']]=(state,'synthetic_wait')
+                with redirect_stdout(stream),mock.patch.object(ISSUE.time,'monotonic',return_value=100) as clock:
+                    server.refresh_status();before=stream.getvalue();clock.return_value=1000;server.refresh_status()
+                    self.assertEqual(stream.getvalue(),before)
+                    self.assertEqual(server.console.line(80),'Blocked')
+                    self.assertFalse(server.is_idle());self.assertFalse(server.idle_expired())
+                    self.assertIsNone(server.idle_since);self.assertEqual(server.poll_delay(),30)
+                    server.waiting.clear();server.refresh_status()
+                    self.assertEqual(server.console.line(80),'Idle');self.assertEqual(server.idle_since,1000)
+                self.assertEqual(len(server.console.events),0)
+                self.assertNotIn('\x1b',stream.getvalue());self.assertNotIn('Confirming',stream.getvalue())
+
+    def test_blocked_stays_hidden_for_running_admission_management_and_confirmation(self):
+        server,stream=self.queue_server();request=server_request_row()
+        server.waiting.append(request);rid=request['request_id'];server.waiting_states[rid]=('BLOCKED','dependency_terminal_evidence')
+        with redirect_stdout(stream):
+            server.refresh_status();self.assertEqual(server.console.line(80),'Blocked')
+            for field,value in (('running',{SID:dict()}),('dispatching',True),('stopping',True),
+                                ('pending_control',dict(command=management_request(2,request))),
+                                ('notifications',{SID:dict()}),('pending_ends',{SID:dict()})):
+                previous=getattr(server,field);setattr(server,field,value)
+                server.refresh_status();self.assertEqual(server.console.line(80),'',field)
+                setattr(server,field,previous);server.refresh_status()
+                self.assertEqual(server.console.line(80),'Blocked')
+            for action in ('update','cancel','stop','release','notify'):
+                server.waiting.append(management_request(2,request,action=action))
+                server.refresh_status();self.assertEqual(server.console.line(80),'',action)
+                server.waiting.pop()
+            server.waiting_states[rid]=('READY','verified');server.refresh_status()
+            self.assertEqual(server.console.line(80),'')
+            del server.waiting_states[rid];server.refresh_status();self.assertEqual(server.console.line(80),'')
+            server.waiting_states[rid]=('BLOCKED','dependency_terminal_evidence')
+            unknown=server_request_row(3,3)
+            server.index.state(dict(schema_version=1,request_id=unknown['request_id'],issue=unknown['issue'],state='prepared',
+                                    action='start',body_sha256=unknown['body_sha256']))
+            server.refresh_status();self.assertEqual(server.console.line(80),'')
+            server.index.state(dict(schema_version=1,request_id=unknown['request_id'],issue=unknown['issue'],state='resolved'))
+            server.refresh_status();self.assertEqual(server.console.line(80),'Blocked')
+        self.assertIsNone(server.idle_since);self.assertNotIn('Confirming',server.console.line(80))
+
+    def test_blocked_disappears_during_dispatch_and_returns_for_deferred_waits(self):
+        server,stream=self.queue_server();request=server_request_row();server.waiting.append(request)
+        server.waiting_states[request['request_id']]=('WAITING','dependency_pending')
+        def dependency(_request):
+            server.pump_output();self.assertEqual(server.console.line(80),'')
+            server.console.write('native progress\n')
+            return 'WAITING','dependency_pending'
+        with redirect_stdout(stream),mock.patch.object(server,'dependency_state',side_effect=dependency), \
+             mock.patch.object(ISSUE.subprocess,'Popen') as launch:
+            server.refresh_status();self.assertEqual(server.console.line(80),'Blocked')
+            server.dispatch();server.pump_output()
+            self.assertEqual(server.console.line(80),'Blocked')
+        launch.assert_not_called();self.assertEqual(list(server.waiting),[request])
+        self.assertIn('native progress\n',stream.getvalue());self.assertEqual(stream.getvalue().count('Queue:'),1)
 
     def test_queue_waits_for_classification_without_reporting_false_blocked(self):
         server,stream=self.queue_server();request=server_request_row()
@@ -4346,7 +4424,8 @@ class ServerDisplay(unittest.TestCase):
         fcntl.ioctl(slave,termios.TIOCSWINSZ,__import__('struct').pack("HHHH",8,80,0,0))
         stream=os.fdopen(os.dup(slave),"w",buffering=1);self.addCleanup(stream.close)
         with mock.patch.dict(os.environ,dict(TERM_PROGRAM="vscode",TERM="xterm",TMUX="",STY="")):
-            console=ISSUE.ServerConsole(stream);console.event(1,"Started","01:00",1);console.write("log\n");console.restore()
+            console=ISSUE.ServerConsole(stream);console.event(1,"Started","01:00",1);console.write("log\n")
+            console.set_idle(False,blocked=True);console.restore()
         os.set_blocking(master,False);data=b"";deadline=time.monotonic()+1
         while time.monotonic()<deadline:
             try:data+=os.read(master,8192)
@@ -4354,6 +4433,7 @@ class ServerDisplay(unittest.TestCase):
                 if b"\x1b[r" in data:break
                 time.sleep(.005)
         self.assertIn(b"\x1b[1;7r",data);self.assertIn(b"log\r\n",data);self.assertIn(b"\x1b[r",data);self.assertIn(b"\x1b[0m",data)
+        self.assertIn(b"01:00 #1 Started -> Blocked",data)
         self.assertNotIn(b"\x1b[?1049",data)
 
     def test_display_metadata_contains_no_arbitrary_values_and_broken_pipe_is_ignored(self):

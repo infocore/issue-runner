@@ -61,6 +61,7 @@
     通知のreceivedはRunner受付、receiptのackはCLI受領であり、作業反映・完了を保証しない。
     対応TTYでは最下段に実行・通知・管理イベントを固定し、非対応・非TTY・狭い端末では通常ログを使う。
     受付済みの処理と終端未確認記録がなくなると固定行にIdleを表示する。
+    実行・起動可能な要求・確認中の処理がなく、分類済みの待機要求が残る場合はBlockedを表示する。
     --idle-timeoutを指定すると前半は通常監視、後半は監視間隔を段階的に延長し、連続Idleの期限で正常終了する。
     Idle期限で終了すると、最後のイベント行を端末復元後の通常ログへ一度残す。
     0は省通信・自動終了なし。終了直前の要求取得に成功した場合だけ終了する。
@@ -94,7 +95,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.15"
+VERSION = "0.2.16"
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -1591,6 +1592,7 @@ def parse_args(argv):
                            "Queue counts and fixed waiting reasons are logged only when they change; unresolved waits are not Idle.\n"
                            "Queue totals update after request classification and scheduling; native output and events remain live.\n"
                            "The fixed row shows Idle only when accepted processing and unconfirmed prepared records are empty.\n"
+                           "Blocked means classified requests remain but no run is active or ready and no confirmation is pending; it does not advance idle timeout.\n"
                            "--idle-timeout stops the server after continuous Idle seconds (0 disables it); a final successful request scan is required.\n"
                            "On idle timeout, the final event row is printed once in normal console output after terminal restoration.\n"
                            "After half the Idle timeout, each successful scan doubles the interval up to 300 seconds or the configured interval, whichever is larger.\n"
@@ -2976,6 +2978,7 @@ class ServerConsole:
         self.line_open = False
         self.dirty = False
         self.no_pending_work = False
+        self.blocked = False
         self.queue_signature = None
         term = os.environ.get("TERM", "")
         program = os.environ.get("TERM_PROGRAM", "")
@@ -3007,6 +3010,8 @@ class ServerConsole:
             previous_day = day
         if self.no_pending_work:
             values.append("Idle")
+        elif self.blocked:
+            values.append("Blocked")
         while values and len(" -> ".join(values)) > columns - 1:
             values.pop(0)
         return " -> ".join(values)
@@ -3079,11 +3084,13 @@ class ServerConsole:
         if before == self.size:
             self.draw()
 
-    def set_idle(self, value):
-        """処理残件なしの表示を現在状態として保ち、履歴には追加しない。"""
-        if value == self.no_pending_work:
+    def set_idle(self, value, *, blocked=False):
+        """処理残件なし・待機のみの表示を現在状態として保ち、履歴には追加しない。"""
+        blocked = bool(blocked and not value)
+        if value == self.no_pending_work and blocked == self.blocked:
             return
         self.no_pending_work = value
+        self.blocked = blocked
         self.dirty = True
         before = self.size
         self.resize()
@@ -3892,10 +3899,15 @@ class IssueServer:
         """整合した待機集計を表示し、通信待機中を除いた連続Idle時間を計測する。"""
         idle = self.is_idle()
         if self.console is not None and self.index is not None:
-            self.console.set_idle(idle)
-            if not self.dispatching and all(request["action"] not in ("start", "resume")
-                                            or request["request_id"] in self.waiting_states for request in self.waiting):
-                self.console.queue_state(self.queue_counts())
+            classified = not self.dispatching and all(request["action"] not in ("start", "resume")
+                                                     or request["request_id"] in self.waiting_states for request in self.waiting)
+            counts = self.queue_counts() if classified else None
+            blocked = bool(classified and self.waiting and not (self.stopping or self.running or counts["ready"]
+                                                               or counts["unconfirmed"])
+                           and all(request["action"] in ("start", "resume") for request in self.waiting))
+            self.console.set_idle(idle, blocked=blocked)
+            if classified:
+                self.console.queue_state(counts)
         if getattr(self.options, "idle_timeout", 0):
             now = time.monotonic()
             if not idle or self.api is not None and now < self.api.retry_at:
