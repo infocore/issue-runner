@@ -1,10 +1,21 @@
 # Issue Runner
 
-## 1. 概要
+## 1. 概要・特徴・利用場面別案内
+
+| やりたいこと | 読む章 |
+| --- | --- |
+| 初めて導入する／更新する | [2. 前提条件](#2-動作環境前提条件) → [3. 取得・配置・初期設定](#3-インストール初期設定更新) |
+| すぐ実行する／再開・通知する | [4. クイックスタート](#4-クイックスタート)、[5. 基本操作](#5-基本操作日常運用) |
+| 並列・依存・結果分岐を組む | [6. サーバ運用](#6-サーバモード並列実行hooks)、[9.2. 実行要求](#92-実行要求) |
+| Hooksを準備する／要求ごとに切り替える | [3.3. Hooks初期設定](#33-hooks初期設定)、[6.3. Hooks操作](#63-要求別hooks操作) |
+| モデルと費用を比較する | [7. 費用最適化](#7-モデル選択トークン費用の最適化)、[9.6. 使用量JSON](#96-使用量json) |
+| 結果・停止・UNKNOWNを確認する | [8. トラブル対応](#8-結果確認停止トラブル対応)、[9.3. 状態記録](#93-状態記録通知受領再起動) |
+| 必要な仕様だけAIへ渡す | [9. リファレンス](#9-コマンドjson状態イベントリファレンス)。操作名から該当節だけ取得する |
+| 保守・試験・問い合わせ・利用条件を確認する | [10. 開発・保守](#10-開発保守試験利用条件) |
 
 Issue Runnerを使うと、GitHub Issueを作業指示と結果報告の共通窓口にできます。実行中にIssue本文を更新し、同じ作業ルートの別端末から `issue 123 --notify` を実行して追加指示を渡せます。たとえばChatGPTで仕様を整理してIssue本文に登録し、開発端末で `issue 123` を実行すると、Codex CLIがその指示を受け取ります。報告全文は同じIssueに戻り、利用者もGitHub連携AIも結果をレビューできます。SSH先のサーバで調査するときも、ブラウザと端末の間で長文の指示や回答を往復コピーする手間を省けます。
 
-設計・指示作成・評価を担当するAIと、対象ディレクトリで調査・実装・試験を担当するCLIを選べます。Runnerはこの受け渡しを行う薄いラッパーです。手動実行に加え、[サーバモード](#53-サーバモード)ではGitHubに明示された要求から実行・再開・追加通知を呼び出します。待機要求の変更・取消、依存結果に基づく後続制御、個別停止、確認済みの利用枠枯渇による起動保留にも対応します。サーバは明示条件を機械的に照合し、AIによる判断を行いません。認証・モデル・課金・権限・セッションと会話履歴は標準CLIが扱います。GitHub連携AIを使わず、利用者自身がIssueと要求を作成しても同じ手順で動きます。
+設計・指示作成・評価を担当するAIと、対象ディレクトリで調査・実装・試験を担当するCLIを選べます。Runnerはこの受け渡しを行う薄いラッパーです。手動実行に加え、[サーバモード](#6-サーバモード並列実行hooks)ではGitHubに明示された要求から実行・再開・追加通知を呼び出します。待機要求の変更・取消、依存結果に基づく後続制御、個別停止、確認済みの利用枠枯渇による起動保留にも対応します。サーバは明示条件を機械的に照合し、AIによる判断を行いません。認証・権限・課金・セッションは標準CLIとOSへ委譲します。GitHub連携AIは任意です。
 
 | 利用場面 | 指示から報告まで |
 | --- | --- |
@@ -14,35 +25,7 @@ Issue Runnerを使うと、GitHub Issueを作業指示と結果報告の共通�
 | 指摘を修正する | レビュー指摘を同じIssueの本文にまとめ、実装に使ったCLIのセッションIDを指定して作業を続ける。 |
 | モデルを使い分ける | 調査・実装・評価ごとに利用資格のあるモデルと推論レベルを選ぶ。各CLIの会話を再開するときは、そのCLIのIDを使う。 |
 
-**目次**　[1. 概要](#1-概要) · [2. 動作の仕組み](#2-動作の仕組み) · [3. 利用前の準備](#3-利用前の準備) · [4. インストール](#4-インストール) · [5. 基本的な使い方](#5-基本的な使い方) · [6. コマンドリファレンス](#6-コマンドリファレンス) · [7. 実行結果の確認とトラブル対応](#7-実行結果の確認とトラブル対応) · [8. 開発・保守](#8-開発保守)
-
-初めて導入する人は[利用前の準備](#3-利用前の準備)から、導入済みの人は[基本的な使い方](#5-基本的な使い方)から、試験や変更を行う人は[開発・保守](#8-開発保守)から読めます。
-
-## 2. 動作の仕組み
-
-```mermaid
-flowchart LR
-    U[利用者] <-->|仕様・評価| A[ChatGPT等のGitHub連携AI]
-    A <-->|本文の登録・報告確認| I[GitHub Issue]
-    U -->|対象ディレクトリで起動| R[Issue Runner]
-    R <-->|本文取得・投稿・読戻し| G[GitHub CLI]
-    G <--> I
-    R <-->|選択時| C[Codex CLI]
-    R <-->|選択時| H[Claude Code CLI]
-    C <--> W[対象ローカル作業環境]
-    H <--> W
-    R -->|進捗と終了表示| U
-```
-
-1. 利用者がGitHub連携AIと仕様や作業方針を整理し、AIまたは利用者が作業指示をIssue本文に登録します。
-2. 利用者が対象ディレクトリで `issue` を起動します。Runnerは `gh` で対象を照合し、OPEN Issueの本文を取得します。コメントに追加指示を書いた場合は、実行前に必要な内容を本文へ反映してください。
-3. RunnerはIssue本文の末尾に最終報告の書き方を一度添え、選択されたCLIの標準入力に渡します。元のIssue本文は改変しません。そのCLIが権限内で作業し、Runnerはコマンド・結果などの進捗を端末に表示します。
-4. Runnerは最終応答が当回の会話に属することと、送信条件を満たすことを確認します。送信可能なら同じIssueへ全文を一回投稿し、受領コメントを読み戻して照合します。
-5. 実行中の追加・変更はIssue本文へ登録し、利用者が別端末から通知します。利用者またはGitHub連携AIが報告を読み、継続する場合はIssue本文を更新します。次回も利用者がコマンドを起動します。
-
-サーバモードでは、明示された構造化要求コメントをghで取得し、開始準備を同じIssueへ記録・読戻しした後、サーバ自身と同じ`issue`を独立子プロセスで起動します。CLI固有の制御・安全検査・報告投稿は子Runnerの既存経路を使います。要求の受付を、Git書込みやプロジェクト固有の操作の承認とは解釈しません。
-
-## 3. 利用前の準備
+## 2. 動作環境・前提条件
 
 対象はLinux、Python 3.11以上です。配置例にはbashまたはzsh、GNU coreutils（`mkdir`、`install`）を使います。実行にはGit、GitHub CLIと、使用する方のAI CLIを用意します。GitHubとAIサービスへのネットワーク接続、対象ディレクトリの読取り権限、実装時には必要な書込み権限も確認してください。
 
@@ -52,7 +35,7 @@ git --version
 gh --version
 ```
 
-### 3.1 GitHub CLI
+### 2.1 GitHub CLI
 
 github.comに認証済みのアカウントで対象Issue本文を取得でき、同じIssueにコメントできることが必要です。非公開リポジトリでは、そのリポジトリへのアクセスも確認します。次の例は認証情報やIssue本文を端末に出さずに確認します。番号とリポジトリは自分の対象に置き換えてください。
 
@@ -63,7 +46,7 @@ gh issue view 123 -R owner/repo --json body >/dev/null && echo 'Issue本文を�
 
 未認証の場合は `gh auth login --hostname github.com --web` の案内に従います。既存の認証が有効ならそのまま使えます。[GitHub CLIマニュアル](https://cli.github.com/manual/) · [ログイン](https://cli.github.com/manual/gh_auth_login) · [認証状態](https://cli.github.com/manual/gh_auth_status)
 
-### 3.2 作業に使うAI CLI
+### 2.2 AI CLI
 
 契約、利用枠、モデルの利用資格と推論レベルは各サービスで確認します。対象ディレクトリで初回設定を完了し、既存の権限で非対話実行（Codexは `exec`、Claudeは `--print`）が可能な状態にします。利用する方だけを確認してください。
 
@@ -81,15 +64,36 @@ claude --version
 claude auth status >/dev/null 2>&1 && echo 'Claude ログイン済み'
 ```
 
-### 3.3 GitHub連携AIを使う場合
+### 2.3 GitHub連携AI
 
 対象リポジトリを連携先に含め、Issue本文と報告コメントを読めることを確認します。AIにIssueの作成や本文の更新も依頼する場合は、その操作に対応する連携機能と書込み権限が必要です。読み取り専用の連携では、利用者が指示をIssue本文に登録します。
 
-ChatGPTから並列・順次・結果分岐の要求を作成する場合は、[使用パターンと共通テンプレート](#536-chatgptによる並列実行と結果分岐)から選びます。JSON項目の定義は[実行要求](#531-実行要求)、コンソールの例は[終了画面の読み方](#71-終了画面の読み方)を参照してください。
+ChatGPTから並列・順次・結果分岐の要求を作成する場合は、[使用パターンと共通テンプレート](#924-並列結果分岐テンプレート)から選びます。JSON項目の定義は[実行要求](#92-実行要求)、コンソールの例は[終了画面の読み方](#94-コンソールイベント状態分類)を参照してください。
 
-## 4. インストール
+## 3. インストール・初期設定・更新
 
-初回導入と更新には同じコマンドを使います。配布するのは `issue` 一点です。正本は自分が所有する信頼済みの通常ファイル、配置先は自分が管理する実ディレクトリとします。既に配置済みの場合は、上書きしてよい通常ファイルであることを確認してください。関連するRunnerをすべて終了してから、配置操作を一つずつ実行します。
+配布対象は`issue`単体です。設定・認証・信頼は各標準CLIとOSが管理します。Hooksが不要なら[クイックスタート](#4-クイックスタート)へ進み、省略時のCLI設定継承を使います。
+
+### 3.1 初回配布物の取得と照合
+
+公開登録先は[infocore/issue-runner](https://github.com/infocore/issue-runner)です。登録済みの固定commitから取得するか、配布管理者から候補ファイルと期待SHA-256を受領します。**未コミット候補は公開commitからは取得できません。** この手順は初回の空の取得先専用で、既存の作業正本を上書きしません。commitと期待SHAは、承認済みの配布案内の値へ置き換えます。
+
+```sh
+ISSUE_RUNNER_COMMIT='登録済みcommitの完全SHAへ置換'
+ISSUE_RUNNER_SHA256='配布案内のSHA-256へ置換'
+mkdir -p -- "$HOME/.local/src/issue-runner" &&
+  test ! -e "$HOME/.local/src/issue-runner/issue" &&
+  test ! -L "$HOME/.local/src/issue-runner/issue" &&
+  gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' \
+    "repos/infocore/issue-runner/contents/issue?ref=$ISSUE_RUNNER_COMMIT" > "$HOME/.local/src/issue-runner/issue" &&
+  printf '%s  %s\n' "$ISSUE_RUNNER_SHA256" "$HOME/.local/src/issue-runner/issue" | sha256sum --check -
+```
+
+不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.17の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
+
+### 3.2 配置
+
+照合済み正本から初回導入・更新を行います。正本は自分が所有する信頼済みの通常ファイル、配置先は自分が管理する実ディレクトリとします。既に配置済みの場合は、上書きしてよい通常ファイルであることを確認してください。関連するRunnerをすべて終了してから、配置操作を一つずつ実行します。
 
 ```sh
 mkdir -p -- "$HOME/.local/bin" &&
@@ -103,9 +107,246 @@ mkdir -p -- "$HOME/.local/bin" &&
 
 同じ版番号の正本を再配置するときは、`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"` の両行が一致すれば、配置した内容も確認できます。
 
+### 3.3 Hooks初期設定
+
+配布・インストール後は、**issue単体**で共通Hookとプロジェクト設定を生成できます。README・試験・別スクリプト・テンプレート・追加パッケージは実行時に不要です。初期化は明示した独立コマンドだけで行い、Issue実行やサーバ起動時には自動適用しません。GitHub Issue・認証済みgh・モデル呼出しも不要です。
+
+#### プレビューと明示適用
+
+対象プロジェクトのルートをカレントディレクトリにして、まずプレビューします。既定でCodexとClaude Codeの両方を対象にし、ファイルは変更しません。
+
+```sh
+issue --init-hooks
+```
+
+対象・CLI版・変更する場所・既存／候補SHA-256・Stop定義を確認し、すべてのRunner・標準CLI・設定編集が終端している状態で明示適用します。
+
+```sh
+issue --init-hooks --apply
+```
+
+既存のHooksが設定済みなら、通常実行・再開・サーバ起動のために初期設定を再実行する必要はありません。Runnerは通常起動時に設定やHook本体を更新しません。別ディレクトリ・片方のCLI・以前のプレビューとの厳密照合が必要な場合だけ、[初期設定の詳細オプション](#初期設定の詳細オプション)を使います。
+
+| 自動生成・統合する場所 | 内容 |
+| --- | --- |
+| scripts/stop_once.py | 両CLI共通の非AI Stop制御本体とprofile例 |
+| .codex/hooks.json | Codexを選んだ場合のStop定義 |
+| .claude/settings.json | Claudeを選んだ場合のStop定義 |
+
+既存JSONの権限・MCP・他のHooks・モデル等を保持し、必要なStop参照だけを統合します。一致済み参照を追加せず、重複・不正JSON・重複キー・不正型・曖昧な既存参照・symlink・所有者や権限不一致は拒否します。CLI設定全体の検証・実効状態の確定ではなく、変更するプロジェクト部分の検査です。管理者設定が優先し、初期化だけで信頼・有効化・発火を認定しません。
+
+同時初期化はrootディレクトリのOSロックで排他し、GitHub originを照合できる場合は既存サーバ所有ソケットでも競合を拒否します。任意の標準CLI・旧Runner・Git外の実行を完全には検出できないため、終端確認は利用者の前提条件です。プロセス名の一括終了や自動停止はしません。
+
+設定は一ファイルずつ基点再照合・一時ステージ・置換・読戻しで適用し、既存の所有者・グループ・POSIX権限・拡張属性を保持します。複数ファイルの厳密な原子性や、OSロックに従わない同一利用者の同時編集は保証しません。中断時は完全なファイルだけが残り得るため、現状を照合し、新しいプレビューから残りを適用します。結果不明で旧planを無条件再利用しません。一時ステージは捕捉可能な失敗で削除し、SIGKILL等の残留は自動回収しません。
+
+#### プロファイルの準備・更新・切戻し
+
+生成後のprofileは下の三つの小さな例です。実プロジェクトの試験・文書へ使う前に、所有者がPROFILESの固定入力一覧とcheck関数を確認・変更し、隔離試験を行います。GitHub要求は識別子と上限だけを選び、パスやコマンドを指定できません。有限制御本体は変更せず、この二箇所のカスタマイズは初期化の再実行でも保持します。検査関数は非負整数の失敗数を返し、AI・別CLI・子Agent・有料APIを呼びません。追加profileは検査結果をキャッシュしません。既定のsyntax-check／documentation-checkを変更する場合は、固定入力だけで結果が決まる純粋な検査を維持します。
+
+ポリシーなしの通常実行では、この共通Hookは{}を返すだけで、検査・状態作成・継続・停止を追加しません。ポリシーを渡した場合は下の有限制御を使います。正常・失敗・無進展・上限等の検証方法は[生成Hookの隔離確認](#生成hookの隔離確認)、操作は[要求別Hooks](#63-要求別hooks操作)、JSONは[Hooks要求](#922-hooks要求)へ集約します。
+
+Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体が異なる場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.17でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
+
+```sh
+HOOK_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/issue-hook-originals.XXXXXX")"
+cd /ABS/PROJECT
+for file in scripts/stop_once.py .codex/hooks.json .claude/settings.json; do
+  if test -f "$file" && test ! -L "$file"; then
+    mkdir -p -- "$HOOK_BACKUP/$(dirname "$file")"
+    cp -p -- "$file" "$HOOK_BACKUP/$file"
+    sha256sum -- "$file"
+  fi
+done
+printf '%s\n' "$HOOK_BACKUP"
+```
+
+制御本体が衝突した場合は、控えを確認して旧scripts/stop_once.pyを退避したうえで、上の初期化を再プレビュー・明示適用すると配布本体から再生成できます。必要なPROFILES／checkの変更は控えからレビューして移し、他の変更を機械的に復元しません。初期化は独自バックアップ台帳を作らないため、原本控えは利用者が管理します。
+
+完全切戻しは全実行終端後、控えのSHAと対象を照合してから元の各ファイル・権限を復元します。新規作成されたファイルを消す場合は、未変更で他の参照がないことを確認します。控えがなければ、標準/hooksでこのStopだけを止め、追加した定義だけを確認して除去し、他の設定を消しません。必要な安全Hookをまとめて無効化する方法や、GitHub履歴の編集は使いません。
+
+#### 生成Hookの隔離確認
+
+共通Hookの全文はissue本体だけで管理します。生成したファイルを読み、以下の入力例と隔離試験で確認します。プログラムや設定JSONの手作成は不要です。**掲載例は既存実環境への適用・信頼付与の承認ではありません。** 初めに隔離rootを作り、既存プロジェクトや利用者の設定へ書き込みません。
+
+```sh
+ISSUE_RUNNER_BIN="$(command -v issue)"
+ISSUE_HOOK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/issue-hooks-check.XXXXXX")"
+(
+  cd "$ISSUE_HOOK_ROOT" &&
+  "$ISSUE_RUNNER_BIN" --init-hooks &&
+  "$ISSUE_RUNNER_BIN" --init-hooks --apply
+)
+printf '%s\n' "$ISSUE_HOOK_ROOT"
+```
+
+確認対象はCodex CLI 0.178.0、Claude Code 2.1.346です。別版は次のhelp・機能表示と各[公式Hooks仕様](https://learn.chatgpt.com/docs/hooks)／[Claude仕様](https://code.claude.com/docs/en/hooks)を照合します。これらはHook発火やモデル利用資格の証明ではありません。
+
+```sh
+codex --version
+codex features list
+codex --help
+claude --version
+claude --help
+```
+
+#### 要求専用の有限継続を試す非AI Hook
+
+生成する共通Pythonは、信頼済みの固定PROFILESだけを選び、要求値からコマンドやパスを生成しません。syntax-checkはcandidate.pyのcompileのみ、focused-testsは信頼済みtest_candidate.pyの単一試験、documentation-checkはREADME.mdの固定見出しを検査します。実プロジェクトでは対象・検査・進展指標をレビューして置き換えます。試験コード自体は実行権限を持つため、未確認のコードを登録しません。LLM・別CLI・子Agent・APIは呼びません。
+
+要求全体の継続上限を適用するには、継続を要求するStop判定をこの共通Hookへ集約します。既存・managedの別Hookが独立して継続を要求する構成では、この例だけで全体の上限を保証できません。初期設定時に確認し、統合できない場合はポリシーの実適用を未受入として扱い、管理者設定を迂回しません。
+
+この共通Hookはhook_policyを指定したRunner要求用です。policy省略時にRunnerは追加環境を渡さず、既存のCLI設定・Hook動作を変更しません。コンテキストのない通常実行は入力を捨てて{}を返すだけです。不正なコンテキストが明示された場合は継続を拒否します。
+
+Runnerが当回だけ渡すコンテキストと私有一時ファイルを使い、通知やstop_hook_activeの変化で回数をリセットしません。前回の失敗数より減った場合だけ改善とし、構文・文書の純粋な検査は同じ入力の結果を再利用します。focused-testsの外部依存の不変性は証明できないため結果をキャッシュしません。権限・承認・外部条件待ち・UNKNOWNを継続可とするプロファイルは登録しません。これらを機械的に判別できない作業ではHooksを使いません。
+
+生成した制御本体とprofileを確認します。利用者が変更する場所はPROFILESとcheckだけです。
+
+```sh
+cat "$ISSUE_HOOK_ROOT/scripts/stop_once.py"
+```
+
+以下はRunnerもCLIも起動しない隔離試験です。環境は試験用に生成するだけで、実行資格や作業完了の証明にはなりません。既存スロットのJSON nullだけを初回状態とし、状態消失を再初期化として扱いません。
+
+```sh
+cat > "$ISSUE_HOOK_ROOT/check_hook.py" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+root = Path(__file__).resolve().parent
+policy = dict(profile="syntax-check", max_continuations=1, max_elapsed_seconds=1800, max_no_progress=1)
+with tempfile.TemporaryDirectory(prefix="hook-example-") as directory:
+    slot = Path(directory) / "state.json"
+    slot.write_text("null\n")
+    slot.chmod(0o600)
+    context = dict(schema_version=1, issue="owner/repo#123", request_id=str(uuid.uuid4()),
+                   body_sha256="a" * 64, cli="codex", workspace_root=str(root), hook_policy=policy, state_path=str(slot),
+                   started_at=time.time(), started_monotonic_ns=time.monotonic_ns())
+    env = dict(os.environ, ISSUE_RUNNER_HOOK_CONTEXT=json.dumps(context))
+    for source in ("value = 1\n", "def broken(:\n", "def broken(:\n"):
+        (root / "candidate.py").write_text(source)
+        result = subprocess.run([sys.executable, "-B", str(root / "scripts/stop_once.py")],
+                                input=json.dumps(dict(hook_event_name="Stop", stop_hook_active=False, cwd=str(root))).encode(),
+                                env=env, capture_output=True, check=True, timeout=5)
+        print(result.stdout.decode().strip())
+    print("Temporary Hook outcome:", json.loads(slot.read_text())["outcome"])
+PY
+python3 -B "$ISSUE_HOOK_ROOT/check_hook.py"
+```
+
+順に`{}`、`decision:block`、`continue:false`、最後に`continuation_limit`です。回数0なら一度も継続しません。max_no_progress:1なら初回失敗を基準に、次も失敗数が減らなければ停止します。時間到達、未知profile、状態喪失・破損、検査不能でも継続しません。上限は要求全体で共有し、notifyで増やしません。停止済みの要求は入力が改善しても再継続せず、新UUIDのstart／resumeでのみ新しい計数を始めます。一時状態のoutcomeは隔離試験用で、恒久監査やGitHubの成功証拠には使いません。
+
+focused-tests用の下記全文を`$ISSUE_HOOK_ROOT/test_candidate.py`へ保存します。正常時のcandidate.pyをvalue = 1、失敗時をvalue = 2としてpolicyのprofileを変更します。documentation-checkではREADME.mdへ# Candidate、## Usage、## Checksを各行に置くと成立し、欠落数の減少だけを改善とみなします。
+
+```python
+import runpy
+from pathlib import Path
+import unittest
+
+
+class CandidateTests(unittest.TestCase):
+    def test_focused(self):
+        value = runpy.run_path(str(Path(__file__).with_name("candidate.py")))["value"]
+        self.assertEqual(value, 1)
+```
+
+成功は検査対象の成立だけです。stopReasonはHook診断であり、continue:false後にAgentがPARTIAL等を生成する保証はありません。stdin／stdout／exit値は[CLIイベント仕様](#97-cliイベント最終応答照合)、要求別コンテキストは[Hooks要求](#922-hooks要求)を参照します。
+
+実行対象は両CLIが正規入力で渡すcwdを実パスへ解決して確認します。要求コンテキストのworkspace_rootとスクリプトのROOTの一致を必要とし、その配下の通常サブディレクトリだけを許可します。別プロジェクトのHookとcwdが一致していても、要求元rootが違えば拒否します。profile入力も正規化後に対象root内の通常ファイルだけを読み、root外へのsymlinkや特殊ファイルを拒否します。欠落・相対パス・対象外・root外へのsymlink・配下の別Git checkout／worktreeは拒否します。別worktreeを使う場合は、その信頼済みrootに設定候補を用意して別途確認し、元rootの検査結果を流用しません。[Codex共通入力](https://learn.chatgpt.com/docs/hooks#common-input-fields)・[Claude共通入力](https://code.claude.com/docs/en/hooks#common-input-fields)に従い、イベントのcwdを任意コマンドや検査対象のパスとして実行しません。このWorkspace照合は同梱共通Hookの仕様です。既存独自Hookはその実装に従い、Runnerが通常起動時に設定を再生成したり、独自Hookの検査結果を保証したりしません。
+
+| 一時状態のoutcome | 次のStop・notifyでの扱い |
+| --- | --- |
+| condition_met | 検査対象は成立。CLI実行中の通知による入力変化は再検査できるが、回数・開始時刻は保持し、作業PASSを認定しない |
+| continue | 当回の継続要求を一回計数済み。次のStopでも同じ上限を使う |
+| no_progress／continuation_limit／elapsed_limit | 要求全体で停止済み。入力変化・通知・stop_hook_activeで解除しない |
+| unavailable／workspace_mismatch | 確認不能・対象不一致で停止済み。同じ要求では再検査・再継続しない |
+| checking／不整合・消失・破損 | 検査中断等として継続を拒否。消失状態をnullへ自動再作成しない |
+
+時間期限は検査前と継続判断前に確認し、既に超過していればファイルも試験も読みません。回数・無進展の上限到達後や検査不能後は、対象が正常になっても停止状態を維持します。Hookのtimeoutと同様、Agent全体の実行時間・課金の絶対上限にはなりません。
+
+プロファイルの対象・依存ファイル・設定・試験データ等は利用側で確認します。未列挙依存の変化を無視するキャッシュは使いません。この例のsyntax-checkとdocumentation-checkは読み込んだバイト列だけの検査、focused-testsは短い関連試験一件です。全件・長時間試験や外部条件依存の試験を登録せず、必要な依存入力を特定できないプロファイルは自動継続に使いません。
+
+#### CLI別の配置・設定・信頼
+
+| CLI | プロジェクトの設定 | その他の正規設定場所 | 実行前の確認 |
+| --- | --- | --- | --- |
+| Codex | `.codex/hooks.json` | `$CODEX_HOME/hooks.json`（既定`~/.codex/hooks.json`）、システム・管理者設定。config.tomlのinline Hooksも利用可能 | 信頼済みproject層であることと、`/hooks`で当該Hook定義を個別に確認・信頼することが必要 |
+| Claude Code | `.claude/settings.json` | `.claude/settings.local.json`、`~/.claude/settings.json`、managed設定 | 設定と呼出先を人が確認。`/hooks`は設定内容の確認用で、Codexの個別信頼付与とは異なる |
+
+配置候補は対象projectの初期化で生成する`/ABS/PROJECT/scripts/stop_once.py`です。`/ABS/PROJECT`は実際の絶対パスへ置き換えます。所有者・親ディレクトリ・内容・読取権限を確認し、他者が書き換えられる場所のスクリプトを実行しません。Python経由なので実行ビットは必須ではありません。実行権限の追加等が必要なら利用者が承認後に行います。
+
+```sh
+ls -ld /ABS/PROJECT/scripts /ABS/PROJECT/scripts/stop_once.py
+cat /ABS/PROJECT/scripts/stop_once.py
+```
+
+両CLIに生成するStopの参照形式は共通です。実際のJSONは初期化が既存設定へ統合します。手作業で同じ定義を重複登録しません。
+
+```json
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"python3 \"/ABS/PROJECT/scripts/stop_once.py\"","timeout":15}]}]}}
+```
+
+**Codex**：設定・内容の確認後、対象プロジェクトで対話CLIを開きます。次のパスは実在する対象へ置き換え、モデルへの作業指示はまだ送信しません。
+
+```sh
+cd /ABS/PROJECT
+codex --enable hooks
+```
+
+設定と呼出先をレビューし、利用者が標準CLIの`/hooks`で対象の出所・command・信頼状態を確認します。新規・変更された定義は現在のhashに対する信頼が必要です。定義・commandを変更したら再確認します。呼出先ファイルだけを変更した場合も内容を再レビューし、自動的な信頼失効を前提にしません。プロジェクト信頼と個別Hook信頼は別です。管理者必須Hooksをユーザー操作で無効化せず、信頼確認を迂回する起動引数は使いません。[Codexの設定場所・信頼・Stop仕様](https://learn.chatgpt.com/docs/hooks)を参照してください。
+
+**Claude Code**：同じStop形式を、既存の`.claude/settings.json`へ統合します。信頼済みproject rootを絶対パスで指定し、root配下のサブディレクトリから起動する場合も同じスクリプトへ解決します。
+
+
+`CLAUDE_PROJECT_DIR`はセッション開始ディレクトリを示すため、Git rootとの一致を仮定しません。別worktreeやroot外への移動は共通Hookのcwd照合で拒否し、必要なら対象側で設定候補を別途確認します。
+
+Claude側も対象rootで対話CLIを開き、信頼の確認画面と`/hooks`でStop定義・設定の出所を確認します。終了してからRunnerの要求別設定を試します。
+
+```sh
+cd /ABS/PROJECT
+claude --settings '{"disableAllHooks":false}'
+```
+
+対話実行ではworkspace trustの受諾が必要ですが、Runnerが利用する`--print`（`-p`）ではダイアログが出ず、設定ファイルのHooksについてフォルダが信頼済みとして扱われます。**未確認のリポジトリを非対話で起動しないでください。** project subagentのfrontmatterには別の信頼条件があり、`-p`による起動をその受諾とみなしません。HooksはOS利用者の権限でコマンドを実行するため、Agentの操作モードだけを安全性の根拠にしません。[Claudeのworkspace trust](https://code.claude.com/docs/en/hooks#workspace-trust)を参照してください。
+
+Claudeの優先順位はmanaged → 起動時`--settings` → project local → project → userです。`disableAllHooks`はこの優先順位に従い、利用者側のoffでmanagedの必須Hooksは停止できません。管理者による強制無効化やmanaged限定設定も回避しません。[設定優先順位](https://code.claude.com/docs/en/settings#settings-precedence)と[無効化の範囲](https://code.claude.com/docs/en/hooks#disable-or-remove-hooks)を確認してください。
+
+初期設定候補の作成は、利用側プロジェクトの**別Issue**としてAgentへ委任できます。設定案・スクリプト・非課金の隔離試験・適用手順を成果物に指定し、共有設定への適用、権限変更、利用者による信頼付与は別操作としてください。作成担当の要求は`hooks:false`で利用者が制御できるHooksの自己起動を避け、利用可能なモデルを明示します。レビュー済み候補を利用者が適用してから、対象作業の要求だけを`hooks:true`で登録します。認証・信頼・sandboxを迂回させません。
+
+#### 初期設定候補を委任する指示例
+
+次を利用側の別Issue本文として使い、作成担当には`hooks:false`を指定します。設定候補は--init-hooksで生成し、対象実環境への適用と信頼付与は別承認とします。
+
+```text
+対象プロジェクトのHooks初期設定候補を作成する。
+適用AGENTS、既存設定原本、所有者・権限、正規CLI版と公式仕様を読取確認する。
+配布されたissue単体の--init-hooksでプレビューし、設定対象・版・SHAと変更点を確認する。
+原本を変更せず、隔離rootへ同コマンドの明示適用で候補を生成する。
+Codex .codex/hooks.json、Claude .claude/settings.jsonの既存Hookを保持し、
+同一定義の重複・キー重複・project root誤認を防ぐ統合差分を示す。
+要求専用ISSUE_RUNNER_HOOK_CONTEXTと信頼済みprofileを扱う。
+syntax-check、focused-tests、documentation-checkと機械的な進展指標を示す。
+正常・失敗・無進展・回数／時間上限・通知後の上限維持・状態消失を非課金で試験する。
+LLM・別CLI・子Agent・有料APIをHookから呼ばない。
+設定適用、権限変更、Codexの個別信頼付与、Claudeの信頼確認は利用者の別承認とし、
+既存設定・資格情報・信頼DB・sandboxを変更／迂回しない。
+候補、hash、試験結果、適用・復帰手順、未受入の実モデル試験を報告する。
+```
+
+### 3.4 更新・切戻し
+
 サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。要求と状態記録はschema_version 1で読み込みます。`finished/notification:received`はRunner受付であり、CLI受領のackとは区別します。未着手の待機要求は全履歴の照合後に同じUUIDで復元します。開始準備済みの実行は再起動しません。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
 
-## 5. 基本的な使い方
+Hooks項目のない要求・STATEはそのまま読み取り、設定継承で動きます。更新時はサーバと全子Runner・報告処理の終端確認後に配置します。Hooks項目を解釈できない版への切戻しは、新しい記録を含む履歴を読み取れない可能性があるため、読取互換性を確認するまで行わないでください。履歴を削除・編集・再生成して回避しません。
+
+実CLIの受入では、利用者が信頼を確認した隔離対象で、on／off、同じHookの複数回継続、停止優先、resume、notify、停止・異常時の扱い、確定最終応答と一回投稿・読戻しを確認します。スクリプト単体や合成イベントの成功を、この受入の代用にしません。既存設定・信頼状態を無断変更せず、実推論の費用条件が成立しない検証は未受入として区別します。
+
+## 4. クイックスタート
 
 導入済みなら、対象リポジトリの作業ツリーに移動し、次を実行します。`123` は実際のOPEN Issue番号に置き換えてください。実行には標準CLIの利用料金が発生する場合があります。
 
@@ -118,6 +359,12 @@ issue 123
 3. 終了後、見出しのRunner終了コードと `Work result`（作業結果）、`GitHub report`（GitHub報告）を確認します。`posted and verified` のURLを開くと、読み戻し済みの全文があります。
 
 Git管理外では `issue 'owner/repo#123'` または `issue 'https://github.com/owner/repo/issues/123'` を使います。`owner/repo` は対象の所有者名とリポジトリ名です。`#` 付き指定は一重引用符で囲んでください。Git管理下で明示したリポジトリがoriginの取得先と異なる場合は停止します。対象はgithub.comです。
+
+## 5. 基本操作・日常運用
+
+新規・明示再開・直近再開は以下、実行中の本文変更は通知を使います。サーバ要求は[6章](#6-サーバモード並列実行hooks)を参照します。
+
+### 5.1 新規実行・再開
 
 | 目的 | 起動例 |
 | --- | --- |
@@ -137,7 +384,7 @@ issue 'owner/repo#123' --cli claude --mode implement --model opus --effort high 
 
 最後のUUIDは例です。自身の会話のIDに置き換えてください。Runner経由なら投稿と読戻しはRunnerが担当します。標準CLIを直接起動した場合は、直接起動した側が当回の指示と権限に従って投稿を担当します。
 
-### 5.1 実行中のIssue本文更新通知
+### 5.2 実行中の本文更新通知
 
 Linuxでは、通常の起動で追加通知受付が有効です。
 
@@ -176,8 +423,10 @@ CodexはApp Server stdio、Claudeはstream-json入力で追加指示を受け取
 ツールを必要とする依頼は、標準CLIの許可範囲で実行可能であることが前提です。ClaudeのdontAskモードでは許可規則に合致しないBashが拒否されます。Runnerが許可を追加することはありません。
 
 再開には、標準CLIが会話を保存でき、再開時にその保存先を参照できる環境が必要です。会話保存先が書込み不可の環境では、新規実行が成功しても保存・再開の成立を保証しません。合成試験の範囲と、認証・権限・利用可能モデル・保存先を含む実環境での受入は区別します。利用する標準CLIと端末環境で、起動・再開・追加通知・報告の一回投稿と完全読戻しを確認してください。
+通知クライアントがPID確認等で要求送信前に切断しても、Runnerはその接続だけを閉じ、CLI実行・他の通知受付を継続します。不完全な入力をCLIへ配送せず、切断を理由に再送・再実行やHook上限のリセットを行いません。
 
-### 5.2 サブエージェントを使う作業
+
+### 5.3 サブエージェント
 
 対象プロジェクトの指示や標準CLIの設定に従い、親CLIがサブエージェントを利用できます。Runnerに専用の起動指定は不要です。子の起動・権限・会話・作業管理は標準CLIが担当します。追加指示は当回の親CLIへ配送し、最終報告も親の応答だけを使います。
 
@@ -185,9 +434,13 @@ Codexの通知対応経路では、親IDを起動・再開のRPC応答で確定�
 
 Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージとtool_progressを子の途中経過として扱います。子の入力・replay・回答・進捗通知は親の受領や完了には使いません。子のツール要求・結果・エラーは共通の安全検査を通して表示します。子の本文を転送する設定はRunnerから追加せず、届いた子の通常テキストは報告候補や進捗本文に採用しません。親のセッション・resultの入力参照は別に照合します。子の回答しか得られなかった場合も、親の報告を推測で補いません。
 
-### 5.3 サーバモード
+## 6. サーバモード・並列実行・Hooks
 
-Issue Runner 0.2.16のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+サーバはGitHubの明示要求を既存の子Runnerへ接続します。AIによる作業判断・自動モデル切替・自動再実行は行いません。
+
+### 6.1 起動・監視・Idle終了
+
+Issue Runner 0.2.17のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -196,8 +449,6 @@ issue --server --repo owner/repo --max-running 2 --poll-interval 60
 作業場所の既定は現在ディレクトリです。必要なら`--work-root /absolute/worktree`を指定します。Git管理下ではoriginとrepoを照合し、Git管理外では指定repoを使います。OS利用者・repoごとの抽象UNIXソケットで二重サーバを拒否します。同じrepoを別作業コピーのサーバから同時管理することもできません。`--exclude-issue NUMBER`は繰り返し指定できます。除外番号には管理用Issue等を指定します。要求と状態記録の投稿者には、既存の`gh`認証ユーザーを自動で使用します。利用者とChatGPTのGitHub連携が同じユーザーとして投稿する単独利用が対象で、投稿者を指定する引数や許可リストの設定はありません。
 
 監視間隔は既定60秒、最小30秒です。`--poll-interval 30`で30秒間隔を指定できます。起動時に全ページの要求・状態記録を照合し、開始準備も終端も記録されていない正規の未着手要求を、投稿時刻とコメントIDの順で復元します。起動前の要求も同じUUIDのまま対象になります。開始準備済み、終了・取消済み、置換元の要求は再実行しません。未編集、正規投稿者、対象repo／Issue、OPEN状態、除外指定、本文SHA、実行枠、相互排他の条件は維持します。起動表示の`restored N pending requests`で復元件数を確認できます。
-
-起動時の全履歴取得後は、初回取得の最早HTTP Dateから1秒重ねた時刻を、新着取得の下限に固定します。ページ取得中や同秒の新着も照合し、取得済みコメントIDと要求IDで重複を除外します。この時刻は実行を許可する投稿時刻の境界ではありません。応答時刻や新しいコメントの時刻へ取得下限を進めないため、起動後に投稿された要求が遅れてAPIに現れても、以降の監視で取得対象に残ります。取得ページ途中の失敗では索引を確定しません。起動後のコメントが増えるとページ数とAPI呼出し量も増えます。監視間隔とrate limit時の待機はそのまま適用します。取得対象の`since`は、[GitHubのコメントAPI](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)の最終更新時刻による絞込みです。
 
 省通信・自動終了を使う場合は、オプションを一つ追加します。
 
@@ -221,9 +472,316 @@ Idleタイムアウトが確定した時点のイベント行は、端末のス�
 
 全履歴の未着手要求が対象となるため、起動直前の要求だけに限定されません。開始前に拒否され、準備・終端の記録がない要求も復元対象です。不要な要求は、サーバを正常停止し、全子Runnerの終端を確認した状態で、新しいcancel要求コメントを登録してください。次回起動時に管理要求を起動処理より先に適用し、cancelled STATEの完全読戻し後に対象を待機列から除きます。稼働サーバの待機列にない要求へのcancelは拒否されるため、その拒否を取消成立とみなさないでください。本文が更新されてSHAが一致しない要求はCLIを起動せず停止します。起動前のnotifyも、対象が当回サーバ管理下で実行中の場合だけ配送し、旧実行への再接続や自動resumeは行いません。記録は追記専用を前提とし、削除・改変された履歴や取得反映遅延を含む厳密な一回性は保証しません。
 
-#### 5.3.1 実行要求
+### 6.2 並列・依存・管理操作
 
-要求は実行対象Issueのコメント全体を、`ISSUE_RUNNER_REQUEST:`・半角スペース・改行なしJSONの1行にします。JSONコードフェンスや前後の説明は付けません。start／resumeの組立てには[共通テンプレート](#536-chatgptによる並列実行と結果分岐)を使います。各JSON例は独立した指定例です。`owner/repo`・番号・UUID・SHAは自分の対象へ置換してください。実際の`request_id`は操作ごとに新しく発行し、`target_request_id`には現在有効な対象要求のUUIDを指定します。
+ChatGPTは作業内容・並列可否・結果の扱いを判断し、Runnerは要求に書かれた条件だけを照合します。「Aが終わったらB」のような本文中の説明を、Runnerが依存条件へ変換することはありません。次の表でパターンを選び、共通テンプレートの必要な要求だけを各Issueへ投稿します。
+
+| やりたいこと | 投稿する要求 | 共通テンプレートからの変更 |
+| --- | --- | --- |
+| 独立した2件を並列にする | B・C | B・Cを`depends_on:[]`にする。A・Dは投稿しない |
+| Aの結果確認後、B・Cを並列にする | A・B・C | 変更なし。Dは投稿しない |
+| 独立したB・Cの両方を確認後、Dへ進む | B・C・D | B・Cを`depends_on:[]`にする。Dの2依存は残す |
+| A → B・Cの並列 → Dの順にする | A・B・C・D | 変更なし |
+| Aの結果ごとにBまたはCへ分岐する | A・B・C | [結果別分岐](#結果別分岐)の表でB・Cの許容結果を置き換える。Dは投稿しない |
+
+
+具体的な要求は[共通テンプレート](#共通テンプレート)から組み立てます。SHAとUUIDを確認し、要求・投稿先・未編集条件を照合して登録します。start／resume、待機update／cancel、実行中notify／stop、利用枠releaseのJSONと成立条件は[実行要求リファレンス](#92-実行要求)に集約しています。
+
+### 6.3 要求別Hooks操作
+
+`--hooks on`／`--hooks off`は、Codex・Claude Codeの利用者が制御できるHooksを**当回のプロセスだけ**で切り替えます。省略時は追加引数を渡さず、標準CLIの設定を継承します。新規実行、`--resume UUID`、`--last`に対応し、通知受付の有無には依存しません。重複指定、不正値、`--notify`との併用、サーバ起動引数への指定は拒否します。
+
+hooks:false／--hooks offはStopだけでなく、利用者が制御できる他のHooksにも影響します。必要な安全Hookを無効化する目的では使いません。管理者ポリシーの必須Hooksは解除しません。
+
+実装・補修で必要な場合だけonを明示します。通常の単発作業・独立審査では不要な継続を行いません。Runnerが作業種別を評価して自動的にonへ切り替えることもありません。
+
+```sh
+issue 'owner/repo#123' --cli codex --mode implement --hooks on
+issue 'owner/repo#123' --cli claude --resume 11111111-1111-4111-8111-111111111111 --hooks off
+```
+
+ネイティブ引数への対応と指定可能な範囲は[Hooks要求](#922-hooks要求)を参照してください。
+
+サーバを起動する際にHooksを一律設定するのではなく、**サーバ稼働中に投稿する個々のREQUEST**へ`hooks:true`／`hooks:false`を付けます。対応版の`issue --version`とhelpを確認してから要求を登録してください。Hooks項目を解釈できないRunnerへ投稿しても切替はできません。
+
+| 対象の状態 | 操作 | 成立条件・制約 |
+| --- | --- | --- |
+| 新規作業 | 新UUIDでstart、`hooks`を指定 | 本文SHA、依存、排他等の通常条件を満たして起動。省略ならCLI設定継承 |
+| 明示sessionを再開 | 新UUIDでresume、`session_id`と`hooks`を指定 | 同じCLIの確認済みsessionを明示。前回のHooks指定をRunnerが自動継承することはない |
+| 未起動の待機要求 | updateでtrue／falseへ変更 | prepared前だけ。省略時は元指定を保持。新UUIDに置換しFIFO位置を維持 |
+| 実行中 | notifyでは切替不可 | 必要なら[個別停止](#923-個別停止利用枠解除)または正常終端を待つ。CLI・子Agent・報告処理・残留とUNKNOWNを確認するまで再開しない |
+| 正常終端後 | 新UUIDで明示sessionのresume | 終了STATE、報告と読戻しを確認し、使用するHooks指定を新しい要求へ記載。旧要求の再送ではない |
+
+終了条件は信頼済みprofileとhook_policyで要求ごとに指定します。自動補修の初期値は継続1回・無進展上限1を推奨します。未起動updateの継承・置換・解除は[要求仕様](#922-hooks要求)、実行中の変更は終端確認後の新UUID resumeを使います。notifyでは設定変更も上限リセットもできません。
+
+```sh
+issue 'owner/repo#123' --cli codex --mode implement --hooks on --hook-policy '{"profile":"focused-tests","max_continuations":1,"max_elapsed_seconds":1800,"max_no_progress":1}'
+issue 'owner/repo#124' --cli claude --mode implement --hooks off
+```
+
+CLIをclaudeに替えても同じポリシー書式です。profile登録と信頼は利用側で確認します。Runnerは識別子・型・範囲だけを検査し、試験選択・継続判断を行いません。未登録profileは共通Hookが継続を拒否します。正確なJSONとコンテキストは[Hooks要求](#922-hooks要求)、適用確認の限界は[HooksのSTATE](#hooksのstate)へ集約しています。
+
+CLI設定継承へ戻す場合は、未起動ならcancelと新規要求、起動済みなら終端確認後の新UUID resumeでhooksを省略します。
+
+## 7. モデル選択・トークン費用の最適化
+
+モデル・effort・責務分割・審査・費用対効果の判断は利用者と指示作成側が行います。Hooksは非LLMの機械判定に限定します。
+
+### 7.1 継続・時間・費用の境界
+
+Hooksをonにするだけでは、完了、反復回数、実行時間、料金の上限は保証されません。作業指示で対象、短い検査、反復境界と停止理由を定めます。
+
+| 条件 | 運用 |
+| --- | --- |
+| 初期導入 | max_continuations:1、max_no_progress:1を推奨。入力・JSON・終了・診断を隔離確認する |
+| 複数回の継続 | 作業別の回数・時間・予算境界と進捗指標を定める。計数や進捗管理が必要なら対象プロジェクト内の隔離された責務とし、Runnerへ永続台帳を追加しない |
+| 改善なし・同じ失敗の反復 | 継続を止め、同じログや全履歴を再投入しない。指示作成側が原因・モデル・補修範囲を再判断する |
+| 外部条件待ち・承認／権限不足・UNKNOWN・重大異常 | 修正可能な失敗と区別し、自動継続しない。確認不能をPASSへ置換しない |
+| 長時間試験・既存PASS | 検査の必要性を明示し、Stopごとの全件試験やPASS済み検査の無条件再実行を避ける |
+| 上限・予算境界 | 未完了はPARTIAL／FAIL等の正しい報告とし、Hookが終了を許可したことだけをPASSとしない。Hook異常時も独立した監視・停止手段を維持する |
+| 利用枠枯渇・CLI異常 | 既存の当回停止とUNKNOWN保護を維持。`--pause-on-usage-limit`は根拠のある後続起動だけを保留し、失敗要求を再実行しない |
+| 実行中に止める必要がある | 管理下の現在UUIDへstopを追記し、準備読戻し・一回のSIGTERM・実終端・報告と残留を別々に確認する。停止受付だけで新しいresumeを始めない |
+
+`--idle-timeout`は**サーバがIdleである時間**の制御です。実行中Agentの処理時間制限、Hookの実行timeout、課金上限ではありません。`timeout:15`もHook一回だけの秒数であり、Agent全体を15秒で止める指定ではありません。異常時は[stop・利用枠保留](#923-個別停止利用枠解除)と[UNKNOWNの照合](#93-状態記録通知受領再起動)を使います。
+
+Codexの役割例は、利用資格のあるTerraを親Agentの実装・補修・検証へ、Lunaを正規ネイティブ子Agentによる読取専用の検索・索引・証拠抽出へ割り当てる形です。対象プロジェクトの許可と実効権限が成立する場合だけ使い、利用できないモデルをRunnerが代替したり、権限を拡大したりしません。HookはモデルやLunaを選ぶ機能ではなく、毎回別CLI・子Agent・有料APIを起動する機構にも使いません。
+
+Claude Codeでも利用可能なモデルを作業難度に合わせて選び、定型判定は非LLMのコマンドHookへ寄せます。安価なモデルの長い反復が、短い上位モデルの補修より低費用とは限りません。指示作成側が親・子の使用量、再試行、手戻り、成果、必要な審査を比較します。子の観測が欠落したときは合計を推定しません。改善しない場合の上位モデルへの補修判断も指示作成側が行います。
+
+PARTIAL削減の対象は、明確な機械検査で検出でき、既存の権限・情報の範囲で補修可能な未完了です。仕様不足・承認待ち・外部条件待ちは継続だけでは解消しません。正しいPARTIALをPASSへ置き換えて率を下げることを改善と扱いません。
+
+Hooksなし／ありを同じ受入品質の成果当たりで比較します。親子・再開差分・キャッシュ・再試行・手戻りを区別し、継続回数の少なさ自体を成果にしません。測定できない削減率・料金を作らず、[既存usageを使う比較方法](#72-使用量から外部で比較する)とrate_limits・報告を利用します。
+
+### 7.2 使用量から外部で比較する
+
+このJSONと項目定義から利用量の範囲を判別できますが、金額をトークン数だけで確定することはできません。ChatGPT等で概算する場合は、対象モデルの最新の[OpenAI公式単価](https://developers.openai.com/api/docs/pricing)または[Anthropic公式単価](https://platform.claude.com/docs/en/about-claude/pricing)を別途確認し、適用した単価・計算対象・仮定を示します。API単価による換算額を、CLIのサブスクリプションで実際に追加請求された金額とは扱いません。料金表をRunnerやこの文書へ固定しません。
+
+外部での概算は、重複しない課金区分ごとに`トークン数 × 対応する100万token単価 ÷ 1,000,000`を合計します。Codexのサブスクリプション等は[プラン・利用料金](https://learn.chatgpt.com/docs/pricing)も確認し、API換算と実請求を分けます。追加の料金表・AI呼出し・永続台帳は作りません。
+
+| 取得元・項目 | 外部評価時の扱い |
+| --- | --- |
+| Codex `tokenUsage.total` | threadの累計。再開前の実行分を含み得るため、そのまま今回1回のRunner実行費用としない |
+| Codex `tokenUsage.last` | CLIが保持する直近のモデル応答の使用量。複数のモデル応答を含むRunner実行全体やturn全体の合計とは扱わない |
+| Codex `inputTokens`・`cachedInputTokens` | 入力総数と、そのうちのキャッシュ読込数。キャッシュ読込を入力総数に追加しない。通常入力とキャッシュ読込の単価を分ける場合の差分計算は外部で行う |
+| Codex `cacheWriteInputTokens` | キャッシュ書込数。課金条件や保持時間を取得値だけで判断できない場合は仮定を明示する。項目の欠落をゼロにしない |
+| Claude `modelUsage`のトークン数 | `inputTokens`・`cacheReadInputTokens`・`cacheCreationInputTokens`・`outputTokens`を各課金区分として確認する。キャッシュ書込合計に、その内訳である5分・1時間の書込数を重ねて加算しない |
+| 推論・コンテキスト関連値 | 出力に含まれるCodexの`reasoningOutputTokens`やClaudeの`thinkingTokens`を出力へ再加算しない。`modelContextWindow`・`contextWindow`・`maxOutputTokens`は容量・上限であり、消費量として課金計算しない |
+| Claude `costUSD`・`total_cost_usd` | CLIが返した概算額。確定請求額ではない。モデル別金額と全体金額を重ねて加算しない。`costBasis`・`canonicalModel`・`provider`が存在する場合は算定根拠の確認に使う |
+
+今回のCodex実行分を外部で切り出すには、同じthreadの`baseline_data.tokenUsage.total`と`data.tokenUsage.total`が揃い、累計の範囲が比較可能であることを確認します。基準値がなければ今回分を推測せず、累計の参考換算と区別します。モデル切替、リセット、欠落等で比較できない場合も、今回分やモデル・effort別の正確な内訳は不明とします。
+
+長い入力の料金区分、処理速度・service tier、キャッシュ保持時間、API提供元、ツール課金等はトークン数だけで決まらない場合があります。取得していない条件を補って単一の確定額を示さず、明示した仮定による概算または算出不能とします。`requested_*`・`configured_*`だけから、個々のAPI要求の課金モデルや実効effortを断定しません。
+
+使用量のための追加推論、履歴ファイル解析、子Agentの再開、料金表、定期取得、独自の保存ファイル・DBは不要です。親子関係と最新観測は当回のメモリだけで保持します。使用量の公開前には既存の秘密・制御文字検査とJSON表現可能性の検査を行います。安全に出せないメタデータは本文を引用せず非表示にし、数値を削除・補正して通過させません。使用量だけの不成立を理由にAgent作業や報告投稿を失敗へ変えません。
+
+正規CLIの最終応答の選択、Agent報告原文、一回投稿、全文読戻し、結果不明時の再送禁止は維持します。終了使用量は既存の匿名パイプで管理中の子・要求・CLIへ対応付け、同じ終了STATEに記録します。通常ログの文字列解析は使いません。使用量の形式が解釈できなくても、確認済み終端を未実行へ戻しません。
+
+メタデータの親子関係・観測threadはそれぞれ最大256件、内部終了イベントは最大64KiBです。超過時は数値を切り詰めず、記録可能な範囲または`records:[]`とします。Agentの報告原文の容量制約ではありません。
+
+ネイティブフィールドの定義は[Codex App Server](https://learn.chatgpt.com/docs/app-server)、[Claudeの使用量フィールド](https://code.claude.com/docs/en/agent-sdk/cost-tracking)、[Claudeのモデル別使用量](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)を参照してください。
+
+## 8. 結果確認・停止・トラブル対応
+
+終了時はRunner終了値、CLI終了状態、作業判定、GitHub投稿と完全読戻しを別々に確認します。画面例・短い固定イベント・Queue分類は[イベントリファレンス](#94-コンソールイベント状態分類)を参照してください。
+
+| 状況 | 次の確認・操作 |
+| --- | --- |
+| CompletedだがPARTIAL／FAIL | 正常な報告の作業結果。成果と残件を確認し、必要なら新UUIDと明示sessionでresume |
+| 実行中を一件だけ止める | 現在UUIDへのstop。受付・シグナル送信・実終端・残留は別確認 |
+| サーバを止める | Ctrl+C一回で受付停止・正常終端待ち。追加中断は協調停止を要求。待機要求は起動しない |
+| UNKNOWN／投稿結果不明 | 実終端・保存会話・要求／STATE・投稿先を照合。自動再送・再開・推測した解除をしない |
+| 未起動の待機要求を変える | prepared前のupdate／cancel。実行中notifyでCLI設定を変更しない |
+| Blocked／Idle | 残件の分類とUUIDを確認。Blockedは完了でもIdleでもない |
+
+stop・releaseは[管理要求](#923-個別停止利用枠解除)、UNKNOWNの解除・再起動は[状態記録](#93-状態記録通知受領再起動)の条件に従います。
+
+### 8.1 異常時の診断と報告本文
+
+複数の問題があるときは、見出しに加えて`Work result`・`GitHub report`・`CLI execution`・`Reason`を確認します。たとえば、Codexのプロセス終了コードが0でも、実行中にエラーを通知すれば`CLI execution`にその事実を表示します。投稿が成立していれば`GitHub report`は`posted and verified`で、確認先は当回のCLIセッションです。
+
+```text
+━━━━━━━━━━━━━━━━━━━━
+🔗 🏁 [owner/repo#123] Finished: Runner | ❌ Rejected (exit 3)
+🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
+🔗 ℹ️ [owner/repo#123] Work result: PASS
+🔗 ❌ [owner/repo#123] GitHub report: rejected
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.17
+🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
+🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
+🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
+🔗 ℹ️ [owner/repo#123] Report body (full, safety checked; rejected)
+━━━━━━━━━━━━━━━━━━━━
+〈実際の画面では、ここに投稿用のヘッダとAIの回答全文が入ります〉
+━━━━━━━━━━━━━━━━━━━━
+```
+
+投稿済みの場合は本文を端末に重ねて表示しません。未送信・投稿拒否・投稿結果不明で、端末にも安全に表示できる投稿本文があれば、中央と末尾の罫線の間に全文を表示します。不可視文字・制御文字を含む本文は `Report body: hidden on terminal` と表示し、標準CLIの保存済み会話を確認する案内を出します。本文を作成できなかった場合や秘密・UTF-8検査で止まった場合は、要約に理由を表示します。資格情報を含む可能性のある診断は固定案内で伏せます。投稿結果不明時は `gh issue view 123 -R owner/repo --comments` でも確認できます。
+
+報告本文の不可視文字・制御文字は送信拒否の理由にしません。`Report text warning`で位置などを案内し、本文は削除・置換・正規化・改行変換せず、UTF-8の原文をそのまま送ります。たとえば`U+200C, category Cf, count 1, first in report text at line 33, character 424 (1-based code points)`は、投稿用ヘッダを除いた最終回答の位置です。行・行内位置は1始まりで、LFで次の行に進みます。タブ、結合文字、絵文字も各コードポイントで数えるため、端末の表示幅やUTF-8バイト数とは異なります。警告だけで作業結果やRunner終了値は変えません。GitHub側の拒否・読戻し不一致は送信結果として別に扱います。
+
+端末に直接表示しない文字について、件数と最初の位置を示します。原文にその文字がなくてもJSONエスケープの復号で現れれば、復号文字列全体での検出件数と、最初に検出した文字列内の位置を示します。構造化報告の文字列は、キーを含めた出現順の番号で識別します。該当行やキー名は表示しません。エスケープ表記自体はUTF-8で送れる文字列なので、そのまま投稿対象になります。秘密情報を検出した場合と、原文がUTF-8として送信できない場合は未送信で停止します。UTF-8として解釈できないバイト列にはUnicode位置を付けません。
+
+秘密検査は資格情報と操作の権限状態を区別します。操作名を`_`または`-`で前置した`*_authorization`項目に、次の大文字の状態語が完全な値として入る場合は、資格情報の実値とは扱いません。
+
+`UNKNOWN`、`UNCONFIRMED`、`PENDING`、`REQUIRED`、`NOT_REQUIRED`、`NOT_APPLICABLE`、`NOT_GRANTED`、`NOT_APPROVED`、`NOT_AUTHORIZED`、`DENIED`、`GRANTED`、`APPROVED`、`AUTHORIZED`。
+
+```json
+{"restart_authorization":"UNCONFIRMED","deployment_authorization":"NOT_GRANTED"}
+```
+
+妥当なJSONの復号キー・値と、文章・コマンド例の完全な代入値に同じ区別を適用します。状態語の一部だけの一致、不完全な引用、未知の値、不正JSONの資格情報メンバーには適用しません。パスワード・トークン・APIキー、単独の`Authorization`、および名前に`http`・`proxy`・`header`・`headers`の区切られた要素を含む認証項目は引き続き検査します。`*_authorization_sha256`も状態項目ではありません。秘密署名・秘密鍵・認証ヘッダ等は全文で独立して調べるため、状態語の前後や別項目にある秘密も非表示・未送信の対象です。
+
+この区別は公開・表示のための文字列分類です。`GRANTED`等の記載から操作権限を付与したり、作業結果をPASSへ変更したりしません。原報告の書換え・自動再送・作業の再実行は行いません。
+
+停止時は`Runner version`で実行した版を確認します。正本と導入実体は別なので、`command -v issue`・`issue --version`・`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"`も照合してください。セッション未確定のresumeでは`Requested resume`に要求先を表示しますが、当回の実セッションを確認できたという意味ではありません。
+
+過去の判定不能・投稿結果不明の実行は、そのまま再実行・再送しません。標準CLIの保存済み会話で対象Issueの指示、実行時刻、当回turnの開始・正常完了または中断、最終応答原文を照合します。resumeした会話の過去turnと当回を区別し、実行済みの変更や副作用も確認してください。セッションID不明や当回turn未確定なら、最新の会話を推測で選びません。元の端末の終了表示、標準CLIでの会話確認、同じ作業ルートでの実行残留確認を先に行います。保存済み会話の確認だけを目的に作業指示を送る必要はありません。投稿結果不明なら対象Issueの既存コメントも確認し、読戻しを含む送信結果が分かるまで再送しません。
+
+`CLI execution`が終了コード0、`Work result`がPARTIALでも、`Report validation`が安全検査で拒否ならGitHub報告は未送信です。原本は当回の作業ディレクトリで標準CLIの保存済み会話を開いて確認してください。対象を確定できた場合は`Original`に `codex resume <UUID>` または `claude --resume <UUID>` が出ます。会話を読むだけなら追加指示の入力や `issue` の再実行は不要です。
+
+ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の段階と合わせて読みます。終了値が得られた場合はその値を表示し、非0終了、timeout、起動不能、応答の解析・照合失敗を区別します。stderrは完全な単一行を検査して最大400文字まで表示します。複数行、秘密・制御文字を含む値、期限時点の断片などは固定案内になります。取得で止まったら、同じ端末で `gh issue view 123 -R owner/repo --json number,body,state,url >/dev/null` を実行し、直後の `echo $?` で現在の読取可否を確認できます。現在の成功だけで過去の失敗原因は特定できません。
+
+Agent最終報告の読戻しは、投稿時に取得した正規の受領URLと同じコメントIDへのGETに限り、一時的な通信失敗を初回込み最大3回まで試みます。再取得の前に順に1秒・2秒待ち、各gh実行の40秒タイムアウトは維持します。対象はHTTP 408・500・502・503・504、タイムアウト、接続リセット等の明確な通信障害です。Codex・Claude Code、通知受付の有無に共通で、失敗した報告のPOSTやAgent作業は繰り返しません。
+
+認証・権限エラー、HTTP 404・429等の対象外応答、理由不明の非0終了、不正JSON、コメントID・投稿先・本文の不一致は再取得せず停止します。回復しても、同じID・投稿先・原文全体の一致を確認した場合だけ投稿成功とします。上限まで失敗した場合は`outcome unknown`を維持し、最後の失敗を`Reason: Readback:`に表示します。完全な受領URLを取得できない場合は、この再取得を行わず結果不明とし、推測したコメントや最新コメントを選びません。
+
+この再取得は子RunnerのAgent報告に適用します。サーバのSTATE投稿・読戻しは既存の待機と同じ要求IDの記録照合で扱い、親サーバへ同期的な再試行待機を追加しません。サーバの実行終了記録が確定して`Idle`になっても、Agent報告の確認結果が不明なら、その報告の送信成功を意味しません。報告がGitHubに存在する場合も、作業の再実行・再投稿はせず、受領URLと当回の要求ID・原文を照合してください。
+
+### 8.2 CLIエラーを確認する
+
+実行中はRunnerの見出しと細い罫線の下に、CLIが返した理由を表示します。たとえば、再開直後に `🔗 ❌ [owner/repo#123] Codex error` と出たら、その下のメッセージで内容を確認できます。個々の操作の失敗後もCLIが作業を続けることがあるため、当回の成否は最後の罫線内で確認してください。
+
+| CLI・場面 | 表示する内容 |
+| --- | --- |
+| Codexの項目エラー、エラーイベント、ターン失敗 | `item.completed` のエラー項目、`error`、`turn.failed` に付いたメッセージ。項目単独の通知でRunnerの終了コードは変わりません |
+| Codexのコマンド・ツール・ファイル変更の失敗 | コマンドの終了コードと出力、ツールが返したエラー、ファイル変更の対象と失敗理由 |
+| Claude CodeのAPI・ツールのエラー | エラーの分類と説明、失敗したツールのテキスト。API再試行では理由と取得できたHTTP状態、利用制限の警告・拒否では状態と制限種別 |
+| Claude Codeの実行失敗 | 最終イベントのエラー一覧・起動失敗理由・終了種別。最終回答が届かなかった場合も、取得できた理由を端末で確認できます |
+| Codexの警告・MCP起動失敗（通知対応経路） | 全体または当回の親threadに属する警告、設定警告、MCP起動失敗。MCP等のツール失敗理由も表示 |
+| Claude Codeの重要な状態通知 | informationalの警告・継続停止案内、保存失敗、権限拒否、worker終了通知 |
+| 標準エラー出力（両CLI） | `error:`、`warning:`、`warn:`、`fatal:`、`caused by:` の診断行、日時付きの `ERROR`・`WARN`、JSONのエラーメッセージ。CLI異常時は単独の説明行も対象です |
+
+CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
+
+Claudeの失敗resultでは、エラー理由に加えて `subtype=success, is_error=true` のようにイベントの種別とエラーフラグを表示します。`success` はsubtypeの値であり、`is_error=true` ならCLIの失敗として扱います。作業結果のPASSを意味しません。親APIの利用上限エラーを確認して失敗した場合は、`Usage limit reached`と`USAGE_LIMIT`で識別します。CLIプロセス終了値が0でも、この分類とRunner終了3を維持します。
+
+利用上限の分類はCodexの`usageLimitExceeded`、Claudeの親`assistant.error: rate_limit`、または5時間・週間等の枠が明示された拒否通知／`credits_required`を根拠とします。Claudeの通知は、照合済みの親resultが失敗した場合にだけ終了分類へ反映します。回復して正常完了した場合は成功のままです。Codexは当回thread・turnの再試行しないエラーまたは失敗turnを分類し、`willRetry: true`は標準CLIに委譲します。HTTP 429だけの通知、`rateLimitExceeded`、`allowed_warning`、モデル混雑、ツール本文や子Agentからは親の利用上限を推測しません。分類情報を取得できない経路では`CLI_ERR`を使います。
+
+リセット予定がCLIから通知されれば既存の`Usage:`表示とCLI診断で確認できます。Runnerによるリセット時刻の推定、期限待ちの自動resume、自動再実行、モデルや課金方式の切替はありません。利用上限でも、作業判定・原文投稿・読戻しは既存条件で別々に扱い、投稿結果不明や明示拒否を利用上限の表示で隠しません。GitHubの実行終了STATEでは`end_reason:usage_limit`で終了原因を識別し、取得できた`usage`・`rate_limits`も記録します。schema_versionは1です。`--pause-on-usage-limit`を指定した場合だけ、確認済み共有枠とリセット時刻に従って同じCLIの後続起動を保留します。
+
+別由来のClaude失敗resultは `Finished: Claude Code internal turn | ❌ Failed` と表示し、当回入力に対応する失敗と区別します。警告・ツール失敗・内部turn失敗の表示だけでは、作業判定・Runner終了値・投稿可否を変更しません。CLIの当回完了と報告検査は独立して確認します。
+
+`Claude Code session storage warning` は標準CLIの設定や保存会話が不完全な可能性を示します。保存済み原本が必ず残っているとは判断しないでください。`Claude Code worker shutdown notice` は再開時に過去の通知が含まれる可能性があり、現在のプロセス終了を意味するとは限りません。Runnerはその通知だけで停止せず、当回の終端とプロセス終了を別に確認します。
+
+診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。Codexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は報告本文として扱います。
+
+Claudeの追加通知対応経路では、`isReplay` だけをRunner入力の受領証拠とは扱いません。同じセッション・親ツールなし・userメッセージの形式が成立し、CLIが `isSynthetic: true` と明示した合成replay、またはoriginのkindがtask-notification・peer・channel・coordinator・auto-continuation・unclassifiedの内部通知は、入力の受領として数えず処理を続けます。originで内部通知と確認できればisSyntheticの欠落やfalseは拒否理由にしませんが、明示された値の型が不正なら拒否します。内部由来の通知はUUIDがRunner入力と一致しても受領証拠にせず、受領・完了状態を変更せず、本文も表示・報告に採用しません。それ以外はRunnerが送った入力UUIDと一致する場合だけ受領を更新します。未知の通常replay・不正形式・セッション不一致は未投稿で停止します。
+
+内部通知を受けても未確認入力を受領済みにはせず、最終resultに未知の入力UUIDが含まれた場合も拒否します。初回応答で参照項目自体がなく、originが未指定またはhumanの場合だけ、一意な受領済み初回入力との対応を使います。参照項目が明示されている場合は、その参照を初回入力へ置き換えません。複数入力の `user_message_uuids` と単一入力の `user_message_uuid` が両方ある場合は、単一参照が一覧に含まれることも確認します。
+
+Claudeのresultは入力参照とoriginで帰属を分けます。task-notification・peer・channel・coordinator・auto-continuation・unclassifiedなど別由来の結果が入力参照を持たない場合は、当回報告に採用せず、入力の受領・完了状態や通知受付を変更せずに待ちます。別由来の失敗resultで入力一覧が空の場合も同じです。当回の結果が来ないままEOFになれば未投稿で停止します。別由来のoriginでも当回入力への明示的な参照がある場合は、その参照を照合します。通常の当回結果では空・null・不正な型の参照を拒否します。
+
+Claudeが当回の失敗resultを返した場合は、通常経路と同じ診断処理でCLIのエラー理由を表示し、入力参照の照合エラーと区別します。受領UUIDや最終resultとの対応が成立しない場合は、`Reason` に固定項目の診断を添えます。受信UUID・セッションのUUID、セッション一致、replay・syntheticフラグ、親ツールの有無、originの分類、本文の形式、照合中の件数・受領済み件数、照合対象のUUID（最大2件）などです。識別子は妥当なUUID形式だけを表示し、本文、ツール引数、任意の項目名、不正なUUID値は表示しません。診断は既存の秘密・Unicode検査と最大400文字の制約を通します。CLI内部メッセージを含め、受信イベント全文を保存する独自ログは作成しません。
+
+```text
+🔗 ❌ [owner/repo#123] Reason: Native CLI execution: Unknown Claude Code receipt UUID (event=user; uuid=<UUID>; session=<UUID>; session_match=True; replay=true; synthetic=false; parent=none; origin=missing; content=text; pending=1; acked=1; expected=[<UUID>])
+🔗 ⚠️ [owner/repo#123] CLI cleanup: Runner requested child termination after stopping this run
+```
+
+`CLI cleanup` は停止後の後片付けでRunnerが子CLIに終了シグナルを送った場合に表示します。プロセス終了コードと区別して読み、143などの値だけでCLI自身が最初に異常終了したとは判断しないでください。Grepの利用不可やファイルへのアクセス拒否などのツールエラーも、Runnerの受領照合エラーとは別の問題です。原本は `Session` に示した標準CLIの保存済み会話で確認します。`--resume` による新しい指示の送信や `issue` の再実行は、原本確認だけの操作とは区別してください。
+
+Codexの追加通知対応経路では、JSON-RPCの応答IDと通知を区別します。自分が送った要求の整数IDだけを受領証拠とし、未知ID・boolean ID・未対応のサーバー要求を拒否します。Claudeのreplay用UUID分類をCodexへ流用しません。
+
+Codexが当回のthread・turnについて `error` 通知を出しても、モデル混雑を除き、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。親スレッド内のターン不一致、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
+
+モデル混雑は利用枠の残量とは別です。Codexの当回thread・turnのエラー分類`serverOverloaded`、Claudeの当回sessionの`system/api_retry`で`error: overloaded`またはHTTP 529を確認すると、そのRunnerだけを終了3で停止し、当回の子CLIを後片付けします。Codexの`--no-accept-updates`／`--last`経路はJSONエラーに分類コードがないため、標準の説明`Selected model is at capacity. Please try a different model.`がある場合に限ります。ツール本文や子Agentの説明から親の混雑を推測しません。通常の通信再試行、HTTP 503だけの通知、利用枠の警告はこの停止対象ではありません。利用枠通知だけでは実行を止めず、実際にCLIが失敗したときの終了分類に使います。ClaudeのHTTP 529と429の区別は[公式APIエラー仕様](https://platform.claude.com/docs/en/api/errors)に従います。
+
+停止時は`Reason: Native CLI execution: Model capacity unavailable`、取得済みsession、CLI実終了値と後片付けの有無を表示します。CLI終了0を作業PASSに変換せず、当回の正常完了・最終報告が確定しなければ未投稿・作業判定不能です。他IssueのRunnerとサーバ受付は継続します。Runnerは別モデルへ切り替えず、作業を再実行せず、通知受付をCLIの割込みとみなしません。利用者が保存済み会話と実終端・実行済み副作用を確認した後、必要ならモデルと新しい要求IDを明示してstart／resumeを登録してください。
+
+仕様は [Codex App Server](https://learn.chatgpt.com/docs/app-server) と [Claude Agent SDKのメッセージ仕様](https://code.claude.com/docs/en/agent-sdk/typescript#message-types) を参照してください。SDKをRunnerの依存関係として追加するものではありません。
+
+## 9. コマンド・JSON・状態・イベントリファレンス
+
+各節は独立して参照できます。JSONは常に1行、未指定・null・ゼロを区別します。操作手順は前半の該当章を使い、ここで必須項目・制約・証拠を確認してください。
+
+### 9.1 コマンド
+
+使用法の正本は `issue --help` です。
+
+```text
+usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
+             [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [--hooks {on,off}]
+             [--hook-policy JSON]
+             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
+       issue --server --repo OWNER/REPO [--work-root PATH]
+             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]
+             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]
+             [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]
+       issue --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]
+             [--apply [--setup-plan SHA256]]
+       issue -h | --help | --version
+```
+
+| 引数 | 必須・既定 | 値と意味 |
+| --- | --- | --- |
+| `ISSUE` | 通常実行で必須 | 番号（1～8桁、先頭0不可）、`OWNER/REPO#番号`、またはGitHub IssueのHTTPS URL |
+| `--cli` | 任意、`codex` | `codex` または `claude` |
+| `--mode` | 任意、`review` | `review` は調査、`implement` は実装。権限の渡し方は下表 |
+| `--accept-updates` | 任意、既定有効 | Linuxで実行中の本文更新通知を受付。明示有効化 |
+| `--no-accept-updates` | 任意 | 通知受付を使わず、Codexの `exec` またはClaudeの `--print` で実行 |
+| `--notify` | 任意 | 同じ作業ルートの受付へ最新Issue本文を通知。新規CLIは起動しない |
+| `--last` | 任意、省略時は新規 | Codexの `exec resume --last`、Claudeの `--continue`。同一Issueに限定されない |
+| `--resume SESSION_ID` | 任意、`--last` と排他 | 指定した標準CLIのUUIDを再開。開始イベントのIDも照合 |
+| `--model MODEL` | 任意、標準CLI設定 | モデルIDまたは別名。有効な値や利用資格は選択したCLIが判断 |
+| `--effort LEVEL` | 任意、標準CLI設定 | 選択したCLIとモデルがサポートする推論レベル |
+| `--hooks {on,off}` | 任意、標準CLI設定を継承 | 当回のHooks指定。詳細・JSON・STATEは[Hooks切替](#63-要求別hooks操作)。サーバ共通指定とnotifyでは不可 |
+| `--hook-policy JSON` | 任意、指定なし | --hooks onと併用する当回のprofileと有限上限。新規・明示resume・--lastで共通 |
+| `--` と表示引数 | 任意、追加なし | Runner引数の末尾に置く。Codexは `--color auto\|always\|never`、Claudeは `--name NAME`。区切りは省略可 |
+| `-h`, `--help`, `--version` | 任意、単独使用可 | 使用方法または版を表示して終了 |
+| `--init-hooks` | 独立ローカル操作 | projectのHooks設定候補をプレビュー。Issue・server・実行引数とは併用不可 |
+| `--setup-cli` | 初期化で任意、both | codex／claude／bothを選ぶ |
+| `--apply` | 初期化で任意、既定プレビュー | 当回の基点を照合して明示適用 |
+| `--setup-plan SHA256` | 初期化適用時に任意 | 以前のプレビューとの厳密照合。--applyが必要。不一致は拒否 |
+| `--server` | 任意 | フォアグラウンドで構造化要求を監視。ISSUE、CLI・mode・resume等の実行指定と併用不可 |
+| `--repo OWNER/REPO` | サーバで必須 | 監視repo。Git管理下ではoriginと一致必須 |
+| `--work-root PATH` | サーバ／初期化で任意、現在ディレクトリ | サーバでは子Runnerの作業先、初期化では設定対象project root |
+| `--max-running N` | サーバで任意、1 | 正の整数。2以上の並列実行に対応 |
+| `--queue-policy` | サーバで任意、`fifo` | `fifo`または`ready-fifo`。依存未成立は両方式で起動対象外。ready-fifoは非競合要求の排他待ち追越しを許可 |
+| `--pause-on-usage-limit` | サーバで任意、既定無効 | 確認済みの共有枠枯渇と期限に従い同CLIの新規実行を保留。利用枠公開が必要 |
+| `--poll-interval SECONDS` | サーバで任意、60 | 通常の監視間隔。秒単位、30未満は拒否 |
+| `--idle-timeout SECONDS` | サーバで任意、0 | 正の整数でIdle時間の後半から省通信し、期限で正常終了。0は無効、負数は拒否 |
+| `--publish-rate-limits` | サーバで任意、既定有効 | 観測済みの共有利用枠を実行終了STATEへ記録することを明示指定 |
+| `--no-publish-rate-limits` | サーバで任意 | 共有利用枠を実行終了STATEへ記録しない。有効化指定と同時指定不可。コンソール表示には影響しない |
+| `--exclude-issue NUMBER` | サーバで任意、繰返し可 | 管理用Issue等の明示除外 |
+| `--request-id UUID`, `--body-sha256 HEX` | サーバ子実行で対指定 | 要求対応ヘッダと転送本文SHA照合。通常の手動実行では不要 |
+
+モデル・推論レベル・表示引数の値には、空白だけの値、先頭ハイフン、制御文字、200文字を超える値を使用できません。再開する会話は利用者が標準CLIで確認してください。異なるCLIや同時実行間の共有ファイルへの書込みは利用者が調整します。
+
+| CLI | review | implement |
+| --- | --- | --- |
+| Codex | `--sandbox read-only` | `--sandbox workspace-write` |
+| Claude | `--permission-mode plan --disallowed-tools ExitPlanMode` | `--permission-mode dontAsk` |
+
+Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-prompts none` を使用します。Claudeのplanは標準CLIの操作モードです。OSレベルの読取専用化を保証しません。実際の読み書きは標準CLIと実行環境の権限にも従います。
+
+#### 初期設定の詳細オプション
+
+| 必要な操作 | 指定例 |
+| --- | --- |
+| 別のproject rootを対象にする | issue --init-hooks --work-root /ABS/PROJECT |
+| Codexだけ／Claudeだけ | issue --init-hooks --setup-cli codex ／ --setup-cli claude |
+| 両CLIを明示する | issue --init-hooks --setup-cli both |
+| 以前のプレビューへ厳密に拘束して適用 | issue --init-hooks --apply --setup-plan SHA256_FROM_PREVIEW |
+
+work-rootの既定は現在ディレクトリ、setup-cliの既定はbothです。Git管理下ではGit rootを対象にします。初期化は選択したCLIの--versionだけを確認し、確認済み基準はCodex 0.178.0以上、Claude Code 2.1.346以上です。未導入・古い版・不明な版は拒否し、自動更新しません。版番号だけでモデル利用資格・信頼・実効状態を認定しません。
+
+プレビューのsetup plan SHA-256は、対象root・CLI版と実体・設定原本・権限・候補内容等を拘束します。--setup-planは--applyとの併用時だけ受け付け、指定時は以前のプレビューとの完全一致が必要です。省略時は適用コマンド内で取得した最新の基点を使用します。どちらもOS排他・全対象の基点再照合・権限検査・既存設定保持・一ファイルずつの置換・読戻しを行い、適用中に基点が変われば停止します。SHA省略は、以前のプレビューと適用までの間に行われた変更を拒否する指定ではありません。
+
+既存の同一Stop参照も検査します。初期化が扱うhandler属性はtype:command、command、任意のtimeout（JSONで正確に表現できる整数秒1～9007199254740991）、async:false、文字列statusMessageに限定します。省略したtimeoutはCLI既定を使います。args・shell・asyncRewake・if等の追加属性、不正timeout・非同期指定、対応外のrule属性・matcherは具体的な理由で拒否し、無断修正しません。他のHookの定義は保持します。設定ファイル全体の実効性を認定する機能ではありません。[Codexの設定仕様](https://learn.chatgpt.com/docs/hooks#config-shape)・[Claudeのhandler属性](https://code.claude.com/docs/en/hooks#hook-handler-fields)を確認してください。
+
+### 9.2 実行要求
+
+要求は実行対象Issueのコメント全体を、`ISSUE_RUNNER_REQUEST:`・半角スペース・改行なしJSONの1行にします。JSONコードフェンスや前後の説明は付けません。start／resumeの組立てには[共通テンプレート](#924-並列結果分岐テンプレート)を使います。各JSON例は独立した指定例です。`owner/repo`・番号・UUID・SHAは自分の対象へ置換してください。実際の`request_id`は操作ごとに新しく発行し、`target_request_id`には現在有効な対象要求のUUIDを指定します。
 
 `schema_version`は整数1、`request_id`は要求ごとの新しいUUIDです。`issue`はコメントの実投稿先と一致する小文字の`owner/repo#番号`、SHAは小文字16進64桁です。SHAはJSONの表現や報告契約を含まず、取得されたIssue本文そのもののUTF-8バイト列から計算します。例えば次の読取りで確認できます。コマンドは本文を端末へ表示しません。
 
@@ -238,10 +796,10 @@ gh issue view 123 -R owner/repo --json body |
 
 | action | 操作対象・用途 | 共通項目に加える必須項目 | 任意項目 |
 | --- | --- | --- | --- |
-| `start` | 新規セッションで実行 | `cli`・`mode`・`body_sha256` | `model`・`effort`・`exclusive_with`・`depends_on` |
+| `start` | 新規セッションで実行 | `cli`・`mode`・`body_sha256` | `model`・`effort`・`exclusive_with`・`depends_on`・`hooks` |
 | `resume` | 明示した標準CLIセッションで実行 | startの必須項目と`session_id` | startと同じ。`--last`相当は使わない |
 | `notify` | 実行中の対象へ本文全体を追加配送 | `target_request_id`・`body_sha256` | なし |
-| `update` | 未起動の待機要求を新UUIDへ置換 | `target_request_id`・`body_sha256`・`exclusive_with` | `model`・`effort`・`depends_on`。元要求に依存がある場合は`depends_on`も必須 |
+| `update` | 未起動の待機要求を新UUIDへ置換 | `target_request_id`・`body_sha256`・`exclusive_with` | `model`・`effort`・`depends_on`・`hooks`。元要求に依存がある場合は`depends_on`も必須 |
 | `cancel` | 未起動の待機要求を取り消す | `target_request_id` | なし |
 | `stop` | 当回サーバ管理下の実行中Runnerを協調停止 | `target_request_id` | なし |
 | `release` | 指定実行を根拠とする利用枠保留を明示解除 | `target_request_id` | なし |
@@ -325,7 +883,7 @@ flowchart TD
 
 要求のJSON重複キー・不正型・未知項目・対象不一致を拒否します。GitHubの実投稿者IDを`gh`認証ユーザーのIDと照合し、Closed・PR・除外Issueを実行しません。通常コメント、Runner報告、本文更新だけでは起動しません。同じGitHub認証主体を使うAgentの意図的な偽装は独立して排除できません。
 
-#### 5.3.2 待機要求の変更・取消
+#### 9.2.1 待機要求の変更・取消
 
 現在のサーバの待機列にある、未起動の`start`／`resume`だけを操作できます。起動時に復元された要求も対象です。全枠使用中やFIFO先頭の排他待ち中も処理します。同じ監視周期で取得した管理要求は投稿順に処理し、その後で実行を開始します。未取得の将来コメントまでは待ちません。開始準備を確定した要求、実行中・終了済み・置換済み・取消済み・UNKNOWNの要求は対象外です。
 
@@ -335,7 +893,7 @@ flowchart TD
 ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#123","action":"update","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","exclusive_with":[],"model":"利用可能なモデルID","effort":"high"}
 ```
 
-`body_sha256`と`exclusive_with`は必須です。`exclusive_with:[]`は追加排他なしを意味し、同じIssueの排他は維持します。`model`・`effort`は任意ですが、**省略した項目は元の指定を引き継がず、標準CLIの既定設定へ戻します**。明示する値はstart／resumeと同じ検査を通し、`null`・空文字は使えません。部分マージはしません。`depends_on`も指定した配列で完全置換します。元要求に依存がある場合は省略できず、解除には`"depends_on":[]`を明示します。依存のない要求のupdateでは省略できます。新UUIDについて依存グラフを再検査し、FIFO位置は維持します。repo・Issue・start／resume区分・CLI・mode・sessionは元要求から継承し、変更する項目として指定できません。
+`body_sha256`と`exclusive_with`は必須です。`exclusive_with:[]`は追加排他なしを意味し、同じIssueの排他は維持します。`model`・`effort`は任意ですが、**省略した項目は元の指定を引き継がず、標準CLIの既定設定へ戻します**。明示する値はstart／resumeと同じ検査を通し、`null`・空文字は使えません。`hooks`は省略時に元指定を保持し、Booleanを明示すると変更します（[Hooks切替](#63-要求別hooks操作)）。`depends_on`も指定した配列で完全置換します。元要求に依存がある場合は省略できず、解除には`"depends_on":[]`を明示します。依存のない要求のupdateでは省略できます。新UUIDについて依存グラフを再検査し、FIFO位置は維持します。repo・Issue・start／resume区分・CLI・mode・sessionは元要求から継承し、変更する項目として指定できません。
 
 成立すると元IDは置換済みになり、updateの新IDが実行要求IDになります。FIFO位置は元のままで、枠・相互排他・UNKNOWNを再評価します。起動直前の本文SHA照合も行います。後続のupdate／cancel、実行後のnotify、報告ヘッダには新IDを使います。旧IDを新IDへ自動転送しません。
 
@@ -390,7 +948,223 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"88888888-8888-4888-8888-
 
 サーバ再起動時は、確定済みupdate/cancelを投稿順に適用し、置換後の有効IDを元のFIFO位置へ戻します。置換・取消済みIDや管理操作を再実行せず、成立STATEは投稿者・投稿先・未編集・原文全体・一意性を照合します。未確定の管理要求は通常の処理経路で、復元した対象の起動前に処理します。開始準備が残るUNKNOWNの排他は維持し、実行済みか不明な要求を再実行しません。結果不明時はSTATEと実プロセスを照合してください。既存要求やSTATEの編集・削除による復旧はしません。
 
-#### 5.3.3 通知の受付とCLI受領
+#### 9.2.2 Hooks要求
+
+schema_versionは1で、`hooks`はstart／resume／updateだけに指定できる任意の**JSON Boolean**です。文字列、0／1、null、配列、オブジェクトは拒否します。notify／cancel／stop／releaseには指定できません。
+
+| CLI | `--hooks on`の起動引数 | `--hooks off`の起動引数 | 対象経路 |
+| --- | --- | --- | --- |
+| Codex | `--enable hooks` | `--disable hooks` | App Server stdio、exec、新規・明示resume・exec resume --last |
+| Claude Code | `--settings '{"disableAllHooks":false}'` | `--settings '{"disableAllHooks":true}'` | --printのtext／stream-json入力、新規・resume・continue |
+
+ClaudeのJSONは固定オブジェクトです。任意の設定文字列やシェル式は受け付けません。共有config・settings・資格情報・信頼DBを書き換えないため、同じサーバでon／off要求を並行実行できます。非対応CLIによる引数拒否は既存のCLI異常として扱い、指定を外した再実行や別経路への切替は行いません。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"<本文のUTF-8バイト列のSHA-256>","hooks":true}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","issue":"owner/repo#124","action":"resume","cli":"claude","mode":"implement","session_id":"11111111-1111-4111-8111-111111111111","body_sha256":"<本文のUTF-8バイト列のSHA-256>","hooks":false}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#123","action":"update","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","exclusive_with":[],"hooks":false}
+```
+
+| 要求の指定 | start／resume | update |
+| --- | --- | --- |
+| `hooks:true` | on | onへ変更 |
+| `hooks:false` | off | offへ変更 |
+| 項目なし | CLI設定継承 | 元要求の指定を維持。元も未指定なら未指定を維持 |
+
+updateの`hooks`省略は、`model`／`effort`省略時の既定値復帰とは異なります。明示指定からCLI設定継承へ戻す場合は、未起動要求をcancelして新UUIDでstart／resumeを登録してください。更新の対象資格、FIFO位置、依存条件、本文SHA照合、排他、一回性は[待機要求の変更・取消](#921-待機要求の変更取消)と同じです。
+
+##### hook_policyと当回コンテキスト
+
+| 項目 | 必須・型・範囲 |
+| --- | --- |
+| profile | ASCII英字で始まる英数字・`_`・`-`の1～64文字。パス・コマンド・シェル式不可 |
+| max_continuations | JSON整数0～10。0は自動継続禁止 |
+| max_elapsed_seconds | JSON整数1～86400。起動からStop判定時の継続を許す秒数 |
+| max_no_progress | JSON整数1～10。前回から改善のない連続判定の上限 |
+
+4項目すべて必須、未知項目・重複キー・Booleanの整数代用は拒否します。hook_policyはstart/resume/updateだけが受け付け、start/resumeはhooks:trueが必要です。updateの実効hooksがtrueでないobjectも拒否します。null解除はupdateだけです。新しい有効UUIDへの置換とFIFO・依存・排他・起動時SHA照合は維持します。hooks自体を未指定へ戻す場合はcancelと新規要求を使います。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"11111111-1111-4111-8111-111111111111","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hooks":true,"hook_policy":{"profile":"focused-tests","max_continuations":1,"max_elapsed_seconds":1800,"max_no_progress":1}}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"22222222-2222-4222-8222-222222222222","issue":"owner/repo#123","action":"update","target_request_id":"11111111-1111-4111-8111-111111111111","body_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","exclusive_with":[],"hook_policy":null}
+```
+
+updateでprofile／上限を変えるときはnullを完全なobjectへ置き換えます。依存付きの元要求には既存どおりdepends_onの完全配列も必要です。cancel、stop、release、notifyにhooks／hook_policyを付けません。実行中に変更する新規resumeは別UUIDとsession_idを明示し、ポリシーを省略で引き継ぎません。
+
+Runnerはpolicy指定時だけ、当回CLIの環境変数ISSUE_RUNNER_HOOK_CONTEXTへ次のcompact JSONを渡します。起動元の同名変数は破棄し、policyのない要求へ継承しません。CLIがHookへ環境を引き継ぐ経路の共通契約であり、CLI固有の受領応答ではありません。
+
+```json
+{"schema_version":1,"issue":"owner/repo#123","request_id":"11111111-1111-4111-8111-111111111111","body_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","cli":"codex","workspace_root":"/ABS/PROJECT","hook_policy":{"profile":"focused-tests","max_continuations":1,"max_elapsed_seconds":1800,"max_no_progress":1},"state_path":"/tmp/issue-runner-EXAMPLE/hook-state.json","started_at":1797800000.0,"started_monotonic_ns":1000000000}
+```
+
+issueはrepoを含む対象、request_idはサーバ有効UUIDまたは手動当回UUID、body_sha256は実際に渡す初回本文のSHA、workspace_rootは実行対象の正規化済み絶対rootです。Hook本体のrootとイベントcwdの両方を拘束し、別rootの検査結果を使いません。started_atは起動時Unix秒、started_monotonic_nsは同じホストの単調時計です。すべて当回起動時に固定し、通知で更新しません。秘密・全文・会話履歴は渡しません。
+
+state_pathは当回専用TemporaryDirectory（700）のスロット（600、初期JSON null）です。Hookが回数・進展・判定中の一時状態を所有し、Runnerは内容を解釈しません。通常終端・捕捉可能な例外では削除され、SIGKILL／OS停止時の回収は保証しません。独自永続管理ファイル・共有カウンタ・履歴DBにはしません。共通Hookは既存ファイルの所有者・権限・ロックを検査し、欠落・空・破損・途中中断では継続を拒否します。同一OS利用者による意図的な改変への独立保証ではなく、環境や出力を本人認定・独立審査・作業完了証明に転用しません。
+
+max_elapsed_secondsはStop時の継続可否だけを制御し、実行中Agentを強制終了しません。stop_hook_active、Hook timeout、CLI固有の継続制限も要求全体の絶対上限ではありません。全体の停止は既存stopと実終端確認を使います。標準CLIから適用を直接確認できない場合はSTATEの未確認値を維持します。
+
+#### 9.2.3 個別停止・利用枠解除
+
+`stop`は当回サーバが管理する同一Issueの実行中Runnerだけを対象にします。新しい管理UUIDと、現在有効な実行UUIDを指定し、本文SHA・モデル・実行引数・依存条件は含めません。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","issue":"owner/repo#123","action":"stop","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","issue":"owner/repo#123","state":"prepared","action":"stop","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","issue":"owner/repo#123","state":"finished","stop":"signal_sent"}
+```
+
+preparedの完全読戻し後にだけ、保持している対象子Runner実体へ一度SIGTERMを送ります。標準CLIの停止と後片付けは既存Runnerの経路を使い、無関係なPIDへ送りません。受付・送信・対象実終端は別段階です。`stop`結果は`signal_sent`・`not_sent`・`unknown`で、送信直前に自然終了していれば`not_sent`です。対象外・既に停止中等は`rejected`で固定理由を残します。未起動なら`cancel`を使用し、UNKNOWNや終了済み要求へstopしません。
+
+送信後も実終端と対象実行のfinished読戻しまで排他を保持します。停止結果不明時のシグナル再送、過去stopの再実行はしません。送信済み又は未確認の停止を受けた実行は、報告にPASSがあっても自動依存成立に使いません。報告原文や作業結果を書き換えず、副作用を取り消したとも扱いません。他のRunner・通知・管理・監視は継続します。
+
+```sh
+issue --server --repo owner/repo --max-running 2 --poll-interval 60 --queue-policy ready-fifo --pause-on-usage-limit
+```
+
+`--pause-on-usage-limit`は既定無効です。有効時は、親CLIの正規USAGE_LIMIT終端と、同じCLIが報告した共有枠の使用率100%以上・残量0・有効なリセット時刻を根拠に、同じCLIの新規start／resumeを保留します。Codexは共有`bucket:codex`のprimary／secondary、Claude Codeは`five_hour`／`seven_day`を対象にし、モデル固有の枠を共有枠へ推定拡大しません。共有範囲・枯渇・期限を特定できなければ診断だけを出します。複数の有効な共有制限がある場合はすべての制限を扱います。
+
+別CLI・既存実行・通知・管理要求・監視は止めません。リセット時刻到達後は起動条件を再評価するだけで、回復を認定せず、失敗したUUIDを再実行しません。警告・混雑・通常リトライ・子Agentだけのエラーでは保留を生成しません。定期的な利用枠照会・追加AI呼出し・モデル切替・購入はありません。復元にはGitHubの終了原因と`rate_limits`を使うため、`--no-publish-rate-limits`との併用は引数エラーです。
+
+手動で回復を確認した場合は、現在有効な保留の根拠となる実行UUIDを対象にreleaseします。同じIssueへ新しい管理UUIDで追記します。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"99999999-9999-4999-8999-999999999999","issue":"owner/repo#123","action":"release","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"99999999-9999-4999-8999-999999999999","issue":"owner/repo#123","action":"release","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","state":"released"}
+```
+
+一つのreleased STATEを完全読戻し後、その対象実行を根拠とする保留だけを解除します。他の枯渇条件・依存・排他・UNKNOWNは解除しません。未成立・期限切れ・別Issue・解除済みは拒否します。結果不明なら保留を維持して同ID照会だけを行い、再投稿・再実行しません。
+
+通常ログの`Queue:`は、実行中件数／上限、`ready`（起動可能・枠待ち）、`dependency`（依存確認待ち）、`exclusive`（排他・FIFO待ち）、`blocked`、`usage`（利用枠保留）、`unconfirmed`（終端・管理・通知の確認待ち）を、待機列と要求の分類が揃った時点で、集計値が変化した場合だけ表示します。要求の起動可否を判定している間の一時的な待機列の増減は出力せず、未分類要求をBLOCKEDとして表示しません。集計を確定できるまでQueue行の更新を待ち、その間もCLI出力・通知受領・固定イベント行の表示は継続します。待機の理由は対象Issue・要求UUID・必要な依存先と固定理由で識別します。開始・終了・SKIPPED・停止・解除は既存固定イベント行にも表示します。依存待ち・BLOCKED・利用枠保留・未確定処理が残る間はIdleやIdleタイムアウトへ進みません。表示失敗は実行結果を変えません。
+
+起動時は全履歴の要求・prepared・finished・通知・変更・取消・skipped・停止・解除を照合し、未起動要求だけを復元します。互換性のあるschema_version 1の既存記録は読み込みますが、依存成立に必要な証拠がない終了記録からPASSを補いません。新項目を解釈できない版への切戻しは、その記録が存在するrepoでサーバ起動に失敗する可能性があります。記録の削除・編集・再作成・再実行で回避せず、読取互換のある実体を使用してください。GitHub権限で記録が削除された場合、独自永続記録を持たないRunnerは完全復元と一回性を保証できません。404だけで削除・取消・実終端を判定せず、利用者が保存会話・OS実体・GitHub記録を照合してください。
+
+#### 9.2.4 並列・結果分岐テンプレート
+
+##### 共通テンプレート
+
+この例は同じrepoの別Issueを使い、サーバの`--max-running 2`を前提にします。既定の実行枠は1で、そのままでは並列になりません。空き枠があれば同じ監視周期で複数の要求を開始できますが、厳密な同時刻の開始は保証しません。実行枠やqueue-policyは利用者がサーバ起動時に指定する設定で、要求JSONから変更できません。稼働中のサーバがある場合、例のために二重起動しないでください。
+
+本節の並列はIssueごとのRunnerの並列です。CLI内部の[サブエージェント](#53-サブエージェント)の数を`max-running`で制限するものではありません。依存待ちは両queue-policyで実行枠を占有しないため、以下の例はいずれでも使えます。図は通常の対象照合・起動条件を満たす場合の順序を示します。
+
+`<H_A>`～`<H_D>`は、それぞれのIssue本文を完全読戻しして計算したSHA-256へ置き換えます。この例では実行中のnotifyを行わないため、先行の期待`instruction_revision`もその先行本文のSHAと同じです。本文SHAは自身の配送本文、依存の指示版は先行実行の入力列を識別します。`request_id`は新規生成し、例のUUIDを再使用しません。依存先UUID・target_request_id・セッションID・SHAは確認した値を使い、推測しません。
+
+| 記号 | 対象と役割 | 本文SHA |
+| --- | --- | --- |
+| A | #123で先行作業 | `<H_A>` |
+| B | #124でClaude Codeによるレビュー | `<H_B>` |
+| C | #125でCodexによるレビュー | `<H_C>` |
+| D | #126でB・Cの結果を受けた後続作業 | `<H_D>` |
+
+```mermaid
+flowchart LR
+    A["A #123 先行作業"] -->|PASS・期待指示版一致| B["B #124 レビュー"]
+    A -->|PASS・期待指示版一致| C["C #125 レビュー"]
+    B -->|PASS・期待指示版一致| D["D #126 後続作業"]
+    C -->|PASS・期待指示版一致| D
+```
+
+次の4行は**それぞれ別のIssueへ投稿する別コメント**です。複数Issueの要求を一つのJSONや配列へまとめません。依存先を先に正規登録し、その要求コメントを読み戻してから後続を登録します。この例の登録順はA、B、C、Dです。待機要求は実行枠を使わないので、実行枠2でも4件を事前登録できます。
+
+```text
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"<H_A>"}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","action":"start","cli":"claude","mode":"review","body_sha256":"<H_B>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<H_A>","results":["PASS"]}]}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"77777777-7777-4777-8777-777777777777","issue":"owner/repo#125","action":"start","cli":"codex","mode":"review","body_sha256":"<H_C>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<H_A>","results":["PASS"]}]}
+ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"66666666-6666-4666-8666-666666666666","issue":"owner/repo#126","action":"start","cli":"codex","mode":"implement","body_sha256":"<H_D>","depends_on":[{"issue":124,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","instruction_revision":"<H_B>","results":["PASS"]},{"issue":125,"request_id":"77777777-7777-4777-8777-777777777777","instruction_revision":"<H_C>","results":["PASS"]}]}
+```
+
+各Issue本文に、その担当作業・完了条件・許可範囲を記載します。B・Cが同じ作業ルートを使っても、Runnerは作業コピーの分離やファイル競合判断をしません。並列にできない組合せには[相互排他](#排他と待機列)を指定します。B・Cを並列にしたい場合、互いを`exclusive_with`へ列挙しません。相互排他だけではPASS待ちにならず、結果確認が必要なら`depends_on`を使います。
+
+モデル・effortは各要求に明示するか、標準CLIの設定へ委譲します。Runnerが利用可能なモデルや作業に適したモデルを選ぶことはありません。継続作業では該当要求を`action:resume`へ変更し、対象CLIの確認済み`session_id`を追加します。実行要求UUIDと標準CLIのセッションUUIDは別です。
+
+##### 結果別分岐
+
+A・B・Cの共通テンプレートを使い、B・CのAへの依存の`results`だけを次のように置き換えます。分岐先の作業内容・CLI・model・effortも要求作成時に決めます。
+
+| 分岐先 | Aの結果の許容集合 | 意図 |
+| --- | --- | --- |
+| B | `["PASS"]` | AがPASSなら進める |
+| C | `["PARTIAL","FAIL","未受入"]` | Aの確定結果がこのいずれかなら進める |
+
+```mermaid
+flowchart TD
+    A["Aを実行"] --> E{"正常終端・報告・期待指示版を確認？"}
+    E -->|未確定・不成立| H["待機またはBLOCKED<br/>自動分岐しない"]
+    E -->|確認済み| R{"ISSUE_REPORT.result"}
+    R -->|PASS| B["Bが起動候補<br/>CはSKIPPED"]
+    R -->|PARTIAL・FAIL・未受入| C["Cが起動候補<br/>BはSKIPPED"]
+    R -->|UNKNOWN| W["B・Cとも依存待ち"]
+```
+
+RunnerはB・Cの条件を独立に判定します。許容集合が重なれば両方が起動候補になり、一方だけを優先選択する動作ではありません。1本だけ選びたい場合は集合を重ねません。ここでの`FAIL`は、正常な報告に記された作業結果です。CLI異常、利用上限、投稿失敗を`FAIL`へ読み替えて別CLIを自動実行することはありません。
+
+##### 組み合わせるときの制限と確認手順
+
+| 組み立て方 | 扱い |
+| --- | --- |
+| `depends_on`にBとCを列挙 | AND。両方の証拠・指示版・許容結果が必要 |
+| 一つの依存の`results`に複数値を列挙 | その依存の結果についてOR |
+| 「BまたはCのどちらかが完了したらD」 | 要求間のOR合流は非対応。必要な分岐を確認して、後続要求を明示登録する |
+| 排他的な結果分岐の後に、B・C両方へ依存するDを置く | 一方がSKIPPEDになるためDは自動開始しない。待機要求が残ればIdleにもならない |
+| 同じIssueの2要求を同時実行 | 同一Issue排他により同時には実行しない |
+
+要求コメントの投稿・完全読戻しで確認できるのはGitHubへの登録です。待機中のstart／resumeに専用のaccepted／queued STATEはないため、preparedがないことだけで「未受付」や「待機中」を断定しません。必要なら利用者にUUID付きのコンソール表示を確認してもらいます。
+
+投稿後は各実行要求UUIDでSTATEを追います。`prepared`だけでCLI開始成功や作業PASSを宣言せず、開始された可能性がある要求を再発行しません。終了判定には、[終了STATEの照合情報](#93-状態記録通知受領再起動)が指す報告全文を読み、当回の作業結果とDoneを確認します。`runner_exit:0`だけでは後続条件や作業成功を判断しません。
+
+通知や変更で指示版・要求UUIDを変える場合は、[後続への影響表](#依存条件と実行指示版)に従い、必要な待機要求を明示update／cancelします。型・形式・未編集条件等で拒否された要求を、同じUUIDの編集や再投稿で修正しません。結果不明時は同じ記録を照合し、自動再送しません。サーバの稼働設定や実終端をGitHubだけから確定できない場合は、その点を不足情報として利用者に確認します。
+
+各パターンで現れる開始・終了・待機・通知の共通メッセージは[コンソール例](#サーバの開始追加通知管理表示)、実行順の見え方は[固定イベント行のパターン例](#パターン別の固定イベント行)にまとめています。
+
+### 9.3 状態記録・通知受領・再起動
+
+起動時の全履歴取得後は、初回取得の最早HTTP Dateから1秒重ねた時刻を、新着取得の下限に固定します。ページ取得中や同秒の新着も照合し、取得済みコメントIDと要求IDで重複を除外します。この時刻は実行を許可する投稿時刻の境界ではありません。応答時刻や新しいコメントの時刻へ取得下限を進めないため、起動後に投稿された要求が遅れてAPIに現れても、以降の監視で取得対象に残ります。取得ページ途中の失敗では索引を確定しません。起動後のコメントが増えるとページ数とAPI呼出し量も増えます。監視間隔とrate limit時の待機はそのまま適用します。取得対象の`since`は、[GitHubのコメントAPI](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)の最終更新時刻による絞込みです。
+
+
+GitHubには`ISSUE_RUNNER_STATE: {...}`の1行コメントで開始準備と終了を記録します。指定した`exclusive_with`と`depends_on`は開始準備記録にも保存します。開始準備の全文読戻し後だけ実行・配送し、結果不明の書込みを無条件に再投稿しません。報告ヘッダの`Runner request`で要求へ対応付け、Agent最終報告原文は変更しません。実行終了STATEの項目は下表と[HooksのSTATE](#hooksのstate)、[使用量](#96-使用量json)、[利用枠](#95-利用枠json)で定義します。CLI・session・モデルは使用量の観測情報にも含まれ得ますが、報告全文や同じ作業結果をSTATEへ複製しません。通知は受付・受領を段階別に記録します。終了コード0でも作業PASSとは限りません。3から未投稿・作業失敗を推測せず、報告とコンソールを確認します。
+
+実行終了STATEには、確認できた場合だけ`report_comment_id`（報告コメントID）、`report_sha256`（ヘッダを含む投稿本文全体のUTF-8 SHA-256）、`instruction_revision`（当回の実効指示版）、固定値`end_reason`を含めます。作業結果はSTATEへ複製せず、照合済み報告のISSUE_REPORTから取得します。`usage`・`rate_limits`とAgentの原文は同じ取得・検査経路を使います。preparedには指定された`depends_on`も保存します。
+
+| end_reason | 意味 |
+| --- | --- |
+| `completed` | CLIと構造化報告・投稿・全文読戻しが正常完了。作業PASSとは別 |
+| `not_started` | CLI起動前に停止 |
+| `cli_error` | CLI異常、応答欠落、途中中断等 |
+| `usage_limit` | 親CLIの正規イベントで利用枠枯渇を確認 |
+| `report_error` | 報告の公開検査・投稿・読戻しが正常完了していない |
+| `invalid_report` | ISSUE_REPORTの判定が不正 |
+| `stopped` | 明示停止された実行 |
+| `unknown` | 投稿等の結果が未確定 |
+
+終了記録の例です。山括弧の値は実際に確認した小文字16進64桁へ置換します。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0,"end_reason":"completed","report_comment_id":1234567890,"report_sha256":"<投稿本文全体SHA-256>","instruction_revision":"<確定した指示版SHA-256>"}
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","state":"skipped","reason":"dependency_result"}
+```
+
+任意の終了メタデータを含まない終了記録も読み込めます。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0}
+```
+
+実終了を回収した子の終了STATEは、未確認の間メモリに保持します。GitHubの通信・rate limit待機によってまだ初回送信していない記録は、待機解除後に一度送信します。複数の子が同時に終わった場合も未送信の記録を破棄しません。送信または読戻しが不明な場合は、同じ要求ID・投稿先・投稿者・未編集・原文全体・一意性を既存コメントの全ページで照合し、自動再投稿しません。存在しない記録を成功とみなさず、不一致・重複した終了記録ではUNKNOWNを解除しません。確定するとIdle・排他の状態を再評価します。
+
+診断には`request`、実際の`runner_exit`、失敗段階`phase=post`（投稿）・`readback`（読戻し）・`reconcile`（既存記録照合）を表示します。未送信は`state record pending (not sent)`、送信後の未確定は`state record UNKNOWN`として区別します。Agentの報告投稿・作業結果とは別の管理記録であり、終了STATEの失敗だけから報告未投稿や作業失敗を推測しません。未確定記録が残る間はIdleを表示しません。
+
+開始準備があり終了確認のないstart／resumeはUNKNOWNです。同じ要求IDは再実行せず、そのIssueや排他で関係するIssueの新しいIDの要求も起動しません。UNKNOWNにより拒否された要求は、そのサーバ内で自動再試行しません。次回起動時もUNKNOWNが残れば起動できません。拒否理由には未確定の元Issueと要求IDを表示します。通知の結果不明も再送しません。利用者が元のコンソール・標準CLI保存済み会話・OS上の実行残留・GitHub報告を照合し、子Runnerと関連CLIが実際に終端したことを確認した場合だけ、UNKNOWNとなった元実行のIssueへ、次の確認記録を新しいコメントで追記します。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"resolved"}
+```
+
+これは`gh`認証ユーザーによる実終端確認であり、元作業のPASS・報告送信成功・未実行を宣言するものではありません。元要求IDは再使用できません。続行するなら、実行済み副作用も確認して新しいIDのstart／resumeを登録します。自動UNKNOWN解消や過去実行への再接続はありません。要求・状態記録は運用上追記専用とし、削除・書換えによる完全復元は保証しません。GitHubへの記録とOS起動の厳密な原子性も保証しません。
+
+Ctrl+Cの初回は新規受付・起動を止め、待機要求を破棄し、実行中のRunnerと報告処理の正常終端を待ち、未送信の終了STATEはGitHubの待機解除後に初回送信します。送信結果不明の記録の確定を無期限には待たず、停止時に要求ID・終了値・段階を警告します。子を独立セッションで起動するため、親へのCtrl+CはCLIへ直接伝播しません。もう一度中断すると、管理中の子RunnerへSIGTERMを送り、その既存のCLI後片付けを待ちます。終了STATEの未送信待機も打ち切り、未確認記録を警告します。強制終了やホスト停止時は残留・報告成否を確認し、必要ならUNKNOWNとして扱ってください。GitHub経由で対象一件だけを停止する場合は`stop`を使います。
+
+サーバと管理下の実行が終端し、不明状態を照合した後は通常の手動コマンドへ戻れます。待機要求がサーバ停止後に起動することはありません。GitHub通信失敗・rate limitでは受付処理を待機し、取得GETは再開できますが、Agent実行・不明な投稿・通知は自動再試行しません。`Retry-After`・利用枠リセット予定を考慮します。[GitHubのページング](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api)では、repo名形式と数値repo ID形式の次ページリンクに対応し、数値IDは対象repoの実IDと照合します。ページ途中の失敗では要求索引を進めません。
+
+独自の永続設定・ログ・DB・キュー・session保存・ソケットファイルは作成しません。OS排他と実行状態はメモリで扱い、永続記録はGitHub、CLI履歴は標準CLIへ委譲します。サーバはLLMを使いませんが、起動されたCLIには契約に応じた利用枠・料金が発生します。サーバ経路は合成GitHubと隔離プロセスで検証し、実GitHubの要求投稿から実モデル起動までの受入は別途必要です。
 
 サーバの通知は、要求ID・対象実行要求ID・本文SHAを開始準備へ記録し、Runner受付とCLI受領を別々に確認します。
 
@@ -460,7 +1234,48 @@ sequenceDiagram
 
 結果は`gh issue view 123 -R owner/repo --comments`またはGitHub上で、通知要求IDに対応するprepared・finished・receiptを確認します。手動`issue 123 --notify`の操作と終了値は同じです。手動通知にも固定行の受付・受領を表示しますが、GitHubの通知要求がないため専用のreceipt STATEは作成しません。
 
-#### 5.3.4 記録・UNKNOWN・停止
+#### HooksのSTATE
+
+明示指定した要求は、prepared・updated・finishedへBooleanの`hooks`を保持します。updatedには省略によって継承した値も記録し、その新UUIDで起動・終了を照合します。実行前拒否のrejectedにも、要求で明示した値を保持します。Agentの報告原文、ISSUE_REPORT、Runner報告ヘッダは変更しません。
+
+| 終了STATEの任意項目 | 型 | 意味 |
+| --- | --- | --- |
+| `hooks` | Boolean | 当回要求のon／off。未指定ならHooks関連3項目とも省略 |
+| `hooks_override_applied` | Boolean | 起動時指定の適用を直接確認できた場合だけ記録。CLI未起動ならfalse。通常の初期化応答や引数構築だけでは適用を確認できないため省略 |
+| `hooks_effective` | Booleanまたはnull | 利用者が制御できるHooksの確認済み実効状態。不明ならnull。現在利用するCLIイベントは実効状態を提供しないためnull |
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#123","state":"finished","runner_exit":0,"hooks":false,"hooks_effective":null}
+```
+
+例はHooks項目に絞っています。実際の終了STATEには既存のusage・報告照合情報等も条件に応じて含まれます。on指定はHookの**定義済み・信頼済み・発火済み・作業完了**を証明しません。管理者ポリシーが優先し、offでも管理者が必須とするHooksの停止は保証しません。管理者による強制無効化、プロジェクト信頼、個別Hookの信頼確認を迂回せず、信頼を付与する操作や`/hooks`画面の操作は利用者に委ねます。仕様は[Codex Hooks](https://learn.chatgpt.com/docs/hooks)、[Claude Code Hooks](https://code.claude.com/docs/en/hooks)、[Claude Code設定](https://code.claude.com/docs/en/settings)に従います。
+
+hook_policy指定時はprepared、updated、finishedへ実効objectを記録し、要求と履歴の一致を検査します。解除はupdatedのhook_policy:nullに限ります。
+
+| finished項目 | 意味 |
+| --- | --- |
+| hook_policy | 要求された実効設定。Hookが実際に使った証拠ではない |
+| hook_policy_applied | CLI未起動が確認できる場合だけfalse、起動後・不明時はnull。trueは受け付けない |
+| hook_policy_stop_reason | 直接確認できる正規証拠がないためnull |
+
+現行経路ではHookプログラムによる受領・適用・停止理由を直接証明する共通CLIイベントを採用していません。したがって起動後はapplied:null／stop_reason:nullです。未起動のfalseはend_reason:not_startedまたはhooks_override_applied:false等の未起動証拠と照合し、子のstarted／launchedとの矛盾を拒否します。終了イベント・投稿前検査・履歴復元で同じ条件を使います。起動引数・環境設定・初期化成功からtrueや停止理由を推定せず、Agent報告・作業結果も改変しません。必要な実適用は利用者が隔離試験や正規CLIで確認します。
+
+**機械検査と作業報告の契約**：AgentのISSUE_REPORT:PASS、Hookの有限継続停止、検査合格、Hookの適用確認は別の判定です。
+
+| 観測内容 | 扱い |
+| --- | --- |
+| AgentのPASS報告 | 報告した作業結果。Hook検査の合格・適用を保証しない |
+| Hookのcondition_met | その時点の固定入力に対する検査成立。永続的な受入証拠やAgentのPASSには変換しない |
+| 上限到達・検査未達・Hook未適用 | 機械検査の合格として扱わない。診断から報告を生成・変更しない |
+| applied:null／stop_reason:null | 適用・停止理由は未確認。合格へ補完しない |
+
+depends_onのresults:["PASS"]は検査済み報告と指示版を条件にする機能で、Hook検査の合格条件を追加する機能ではありません。機械検査の合格が必須の後続は、利用側で対象入力に対する正規の検査証拠を確認してから要求を登録するか、既存update／cancelで保留・調整します。AgentのPASSやCLI正常終了だけで未達検査を合格扱いして自動起動する運用はしません。Runnerは一時Hook状態を終了後の証拠として採用せず、追加LLM・永続台帳・独自反復制御を追加しません。
+
+```text
+ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"11111111-1111-4111-8111-111111111111","issue":"owner/repo#123","state":"finished","runner_exit":0,"hooks":true,"hooks_effective":null,"hook_policy":{"profile":"focused-tests","max_continuations":1,"max_elapsed_seconds":1800,"max_no_progress":1},"hook_policy_applied":null,"hook_policy_stop_reason":null}
+```
+
+### 9.4 コンソールイベント・状態分類
 
 通常ログはコンソールだけへ出します。子Runnerの英語・アイコン・Issue表示を維持し、識別のない本文行にはIssueを補います。コンソール文字列から成功を判定しません。正常な定期監視ごとの表示はありません。
 
@@ -503,230 +1318,8 @@ tmuxとbyobu（tmuxバックエンド）では固定表示・リサイズに対�
 
 正常終了、Ctrl+C、捕捉可能な異常ではスクロール領域・カーソル・装飾を通常状態へ戻します。端末制御の失敗時は固定表示を止め、Runnerの結果には反映しません。SIGKILLや接続消失後の復元は保証しません。必要なら端末の標準リセット機能を使ってください。固定行は実行・承認・評価の正本ではなく、ベル・再通知・評価管理・永続通知履歴はありません。tmux・screen・byobuのステータスバーや設定は変更せず、pane／window内の最下段を使います。これらを製品の必須依存として追加することもありません。
 
-GitHubには`ISSUE_RUNNER_STATE: {...}`の1行コメントで開始準備と終了を記録します。指定した`exclusive_with`と`depends_on`は開始準備記録にも保存します。開始準備の全文読戻し後だけ実行・配送し、結果不明の書込みを無条件に再投稿しません。報告ヘッダの`Runner request`で要求へ対応付け、Agent最終報告原文は変更しません。実行終了STATEには要求ID・Runner終了コード・確認済みの報告照合情報・指示版・終了原因と、取得できた使用量・利用枠を記録します。CLI・session・モデルは使用量の観測情報にも含まれ得ますが、報告全文や同じ作業結果をSTATEへ複製しません。通知は受付・受領を段階別に記録します。終了コード0でも作業PASSとは限りません。3から未投稿・作業失敗を推測せず、報告とコンソールを確認します。
 
-実行終了STATEには、確認できた場合だけ`report_comment_id`（報告コメントID）、`report_sha256`（ヘッダを含む投稿本文全体のUTF-8 SHA-256）、`instruction_revision`（当回の実効指示版）、固定値`end_reason`を含めます。作業結果はSTATEへ複製せず、照合済み報告のISSUE_REPORTから取得します。`usage`・`rate_limits`とAgentの原文は同じ取得・検査経路を使います。preparedには指定された`depends_on`も保存します。
-
-| end_reason | 意味 |
-| --- | --- |
-| `completed` | CLIと構造化報告・投稿・全文読戻しが正常完了。作業PASSとは別 |
-| `not_started` | CLI起動前に停止 |
-| `cli_error` | CLI異常、応答欠落、途中中断等 |
-| `usage_limit` | 親CLIの正規イベントで利用枠枯渇を確認 |
-| `report_error` | 報告の公開検査・投稿・読戻しが正常完了していない |
-| `invalid_report` | ISSUE_REPORTの判定が不正 |
-| `stopped` | 明示停止された実行 |
-| `unknown` | 投稿等の結果が未確定 |
-
-終了記録の例です。山括弧の値は実際に確認した小文字16進64桁へ置換します。
-
-```text
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0,"end_reason":"completed","report_comment_id":1234567890,"report_sha256":"<投稿本文全体SHA-256>","instruction_revision":"<確定した指示版SHA-256>"}
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","state":"skipped","reason":"dependency_result"}
-```
-
-任意の終了メタデータを含まない終了記録も読み込めます。
-
-```text
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"finished","runner_exit":0}
-```
-
-実終了を回収した子の終了STATEは、未確認の間メモリに保持します。GitHubの通信・rate limit待機によってまだ初回送信していない記録は、待機解除後に一度送信します。複数の子が同時に終わった場合も未送信の記録を破棄しません。送信または読戻しが不明な場合は、同じ要求ID・投稿先・投稿者・未編集・原文全体・一意性を既存コメントの全ページで照合し、自動再投稿しません。存在しない記録を成功とみなさず、不一致・重複した終了記録ではUNKNOWNを解除しません。確定するとIdle・排他の状態を再評価します。
-
-診断には`request`、実際の`runner_exit`、失敗段階`phase=post`（投稿）・`readback`（読戻し）・`reconcile`（既存記録照合）を表示します。未送信は`state record pending (not sent)`、送信後の未確定は`state record UNKNOWN`として区別します。Agentの報告投稿・作業結果とは別の管理記録であり、終了STATEの失敗だけから報告未投稿や作業失敗を推測しません。未確定記録が残る間はIdleを表示しません。
-
-開始準備があり終了確認のないstart／resumeはUNKNOWNです。同じ要求IDは再実行せず、そのIssueや排他で関係するIssueの新しいIDの要求も起動しません。UNKNOWNにより拒否された要求は、そのサーバ内で自動再試行しません。次回起動時もUNKNOWNが残れば起動できません。拒否理由には未確定の元Issueと要求IDを表示します。通知の結果不明も再送しません。利用者が元のコンソール・標準CLI保存済み会話・OS上の実行残留・GitHub報告を照合し、子Runnerと関連CLIが実際に終端したことを確認した場合だけ、UNKNOWNとなった元実行のIssueへ、次の確認記録を新しいコメントで追記します。
-
-```text
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","state":"resolved"}
-```
-
-これは`gh`認証ユーザーによる実終端確認であり、元作業のPASS・報告送信成功・未実行を宣言するものではありません。元要求IDは再使用できません。続行するなら、実行済み副作用も確認して新しいIDのstart／resumeを登録します。自動UNKNOWN解消や過去実行への再接続はありません。要求・状態記録は運用上追記専用とし、削除・書換えによる完全復元は保証しません。GitHubへの記録とOS起動の厳密な原子性も保証しません。
-
-Ctrl+Cの初回は新規受付・起動を止め、待機要求を破棄し、実行中のRunnerと報告処理の正常終端を待ち、未送信の終了STATEはGitHubの待機解除後に初回送信します。送信結果不明の記録の確定を無期限には待たず、停止時に要求ID・終了値・段階を警告します。子を独立セッションで起動するため、親へのCtrl+CはCLIへ直接伝播しません。もう一度中断すると、管理中の子RunnerへSIGTERMを送り、その既存のCLI後片付けを待ちます。終了STATEの未送信待機も打ち切り、未確認記録を警告します。強制終了やホスト停止時は残留・報告成否を確認し、必要ならUNKNOWNとして扱ってください。GitHub経由で対象一件だけを停止する場合は`stop`を使います。
-
-サーバと管理下の実行が終端し、不明状態を照合した後は通常の手動コマンドへ戻れます。待機要求がサーバ停止後に起動することはありません。GitHub通信失敗・rate limitでは受付処理を待機し、取得GETは再開できますが、Agent実行・不明な投稿・通知は自動再試行しません。`Retry-After`・利用枠リセット予定を考慮します。[GitHubのページング](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api)では、repo名形式と数値repo ID形式の次ページリンクに対応し、数値IDは対象repoの実IDと照合します。ページ途中の失敗では要求索引を進めません。
-
-独自の永続設定・ログ・DB・キュー・session保存・ソケットファイルは作成しません。OS排他と実行状態はメモリで扱い、永続記録はGitHub、CLI履歴は標準CLIへ委譲します。サーバはLLMを使いませんが、起動されたCLIには契約に応じた利用枠・料金が発生します。サーバ経路は合成GitHubと隔離プロセスで検証し、実GitHubの要求投稿から実モデル起動までの受入は別途必要です。
-
-#### 5.3.5 個別停止・利用枠保留と解除
-
-`stop`は当回サーバが管理する同一Issueの実行中Runnerだけを対象にします。新しい管理UUIDと、現在有効な実行UUIDを指定し、本文SHA・モデル・実行引数・依存条件は含めません。
-
-```text
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","issue":"owner/repo#123","action":"stop","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","issue":"owner/repo#123","state":"prepared","action":"stop","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"ffffffff-ffff-4fff-8fff-ffffffffffff","issue":"owner/repo#123","state":"finished","stop":"signal_sent"}
-```
-
-preparedの完全読戻し後にだけ、保持している対象子Runner実体へ一度SIGTERMを送ります。標準CLIの停止と後片付けは既存Runnerの経路を使い、無関係なPIDへ送りません。受付・送信・対象実終端は別段階です。`stop`結果は`signal_sent`・`not_sent`・`unknown`で、送信直前に自然終了していれば`not_sent`です。対象外・既に停止中等は`rejected`で固定理由を残します。未起動なら`cancel`を使用し、UNKNOWNや終了済み要求へstopしません。
-
-送信後も実終端と対象実行のfinished読戻しまで排他を保持します。停止結果不明時のシグナル再送、過去stopの再実行はしません。送信済み又は未確認の停止を受けた実行は、報告にPASSがあっても自動依存成立に使いません。報告原文や作業結果を書き換えず、副作用を取り消したとも扱いません。他のRunner・通知・管理・監視は継続します。
-
-```sh
-issue --server --repo owner/repo --max-running 2 --poll-interval 60 --queue-policy ready-fifo --pause-on-usage-limit
-```
-
-`--pause-on-usage-limit`は既定無効です。有効時は、親CLIの正規USAGE_LIMIT終端と、同じCLIが報告した共有枠の使用率100%以上・残量0・有効なリセット時刻を根拠に、同じCLIの新規start／resumeを保留します。Codexは共有`bucket:codex`のprimary／secondary、Claude Codeは`five_hour`／`seven_day`を対象にし、モデル固有の枠を共有枠へ推定拡大しません。共有範囲・枯渇・期限を特定できなければ診断だけを出します。複数の有効な共有制限がある場合はすべての制限を扱います。
-
-別CLI・既存実行・通知・管理要求・監視は止めません。リセット時刻到達後は起動条件を再評価するだけで、回復を認定せず、失敗したUUIDを再実行しません。警告・混雑・通常リトライ・子Agentだけのエラーでは保留を生成しません。定期的な利用枠照会・追加AI呼出し・モデル切替・購入はありません。復元にはGitHubの終了原因と`rate_limits`を使うため、`--no-publish-rate-limits`との併用は引数エラーです。
-
-手動で回復を確認した場合は、現在有効な保留の根拠となる実行UUIDを対象にreleaseします。同じIssueへ新しい管理UUIDで追記します。
-
-```text
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"99999999-9999-4999-8999-999999999999","issue":"owner/repo#123","action":"release","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
-ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"99999999-9999-4999-8999-999999999999","issue":"owner/repo#123","action":"release","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","state":"released"}
-```
-
-一つのreleased STATEを完全読戻し後、その対象実行を根拠とする保留だけを解除します。他の枯渇条件・依存・排他・UNKNOWNは解除しません。未成立・期限切れ・別Issue・解除済みは拒否します。結果不明なら保留を維持して同ID照会だけを行い、再投稿・再実行しません。
-
-通常ログの`Queue:`は、実行中件数／上限、`ready`（起動可能・枠待ち）、`dependency`（依存確認待ち）、`exclusive`（排他・FIFO待ち）、`blocked`、`usage`（利用枠保留）、`unconfirmed`（終端・管理・通知の確認待ち）を、待機列と要求の分類が揃った時点で、集計値が変化した場合だけ表示します。要求の起動可否を判定している間の一時的な待機列の増減は出力せず、未分類要求をBLOCKEDとして表示しません。集計を確定できるまでQueue行の更新を待ち、その間もCLI出力・通知受領・固定イベント行の表示は継続します。待機の理由は対象Issue・要求UUID・必要な依存先と固定理由で識別します。開始・終了・SKIPPED・停止・解除は既存固定イベント行にも表示します。依存待ち・BLOCKED・利用枠保留・未確定処理が残る間はIdleやIdleタイムアウトへ進みません。表示失敗は実行結果を変えません。
-
-起動時は全履歴の要求・prepared・finished・通知・変更・取消・skipped・停止・解除を照合し、未起動要求だけを復元します。互換性のあるschema_version 1の既存記録は読み込みますが、依存成立に必要な証拠がない終了記録からPASSを補いません。新項目を解釈できない版への切戻しは、その記録が存在するrepoでサーバ起動に失敗する可能性があります。記録の削除・編集・再作成・再実行で回避せず、読取互換のある実体を使用してください。GitHub権限で記録が削除された場合、独自永続記録を持たないRunnerは完全復元と一回性を保証できません。404だけで削除・取消・実終端を判定せず、利用者が保存会話・OS実体・GitHub記録を照合してください。
-
-#### 5.3.6 ChatGPTによる並列実行と結果分岐
-
-ChatGPTは作業内容・並列可否・結果の扱いを判断し、Runnerは要求に書かれた条件だけを照合します。「Aが終わったらB」のような本文中の説明を、Runnerが依存条件へ変換することはありません。次の表でパターンを選び、共通テンプレートの必要な要求だけを各Issueへ投稿します。
-
-| やりたいこと | 投稿する要求 | 共通テンプレートからの変更 |
-| --- | --- | --- |
-| 独立した2件を並列にする | B・C | B・Cを`depends_on:[]`にする。A・Dは投稿しない |
-| Aの結果確認後、B・Cを並列にする | A・B・C | 変更なし。Dは投稿しない |
-| 独立したB・Cの両方を確認後、Dへ進む | B・C・D | B・Cを`depends_on:[]`にする。Dの2依存は残す |
-| A → B・Cの並列 → Dの順にする | A・B・C・D | 変更なし |
-| Aの結果ごとにBまたはCへ分岐する | A・B・C | [結果別分岐](#結果別分岐)の表でB・Cの許容結果を置き換える。Dは投稿しない |
-
-##### 共通テンプレート
-
-この例は同じrepoの別Issueを使い、サーバの`--max-running 2`を前提にします。既定の実行枠は1で、そのままでは並列になりません。空き枠があれば同じ監視周期で複数の要求を開始できますが、厳密な同時刻の開始は保証しません。実行枠やqueue-policyは利用者がサーバ起動時に指定する設定で、要求JSONから変更できません。稼働中のサーバがある場合、例のために二重起動しないでください。
-
-本節の並列はIssueごとのRunnerの並列です。CLI内部の[サブエージェント](#52-サブエージェントを使う作業)の数を`max-running`で制限するものではありません。依存待ちは両queue-policyで実行枠を占有しないため、以下の例はいずれでも使えます。図は通常の対象照合・起動条件を満たす場合の順序を示します。
-
-`<H_A>`～`<H_D>`は、それぞれのIssue本文を完全読戻しして計算したSHA-256へ置き換えます。この例では実行中のnotifyを行わないため、先行の期待`instruction_revision`もその先行本文のSHAと同じです。本文SHAは自身の配送本文、依存の指示版は先行実行の入力列を識別します。`request_id`は新規生成し、例のUUIDを再使用しません。依存先UUID・target_request_id・セッションID・SHAは確認した値を使い、推測しません。
-
-| 記号 | 対象と役割 | 本文SHA |
-| --- | --- | --- |
-| A | #123で先行作業 | `<H_A>` |
-| B | #124でClaude Codeによるレビュー | `<H_B>` |
-| C | #125でCodexによるレビュー | `<H_C>` |
-| D | #126でB・Cの結果を受けた後続作業 | `<H_D>` |
-
-```mermaid
-flowchart LR
-    A["A #123 先行作業"] -->|PASS・期待指示版一致| B["B #124 レビュー"]
-    A -->|PASS・期待指示版一致| C["C #125 レビュー"]
-    B -->|PASS・期待指示版一致| D["D #126 後続作業"]
-    C -->|PASS・期待指示版一致| D
-```
-
-次の4行は**それぞれ別のIssueへ投稿する別コメント**です。複数Issueの要求を一つのJSONや配列へまとめません。依存先を先に正規登録し、その要求コメントを読み戻してから後続を登録します。この例の登録順はA、B、C、Dです。待機要求は実行枠を使わないので、実行枠2でも4件を事前登録できます。
-
-```text
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","issue":"owner/repo#123","action":"start","cli":"codex","mode":"implement","body_sha256":"<H_A>"}
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","issue":"owner/repo#124","action":"start","cli":"claude","mode":"review","body_sha256":"<H_B>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<H_A>","results":["PASS"]}]}
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"77777777-7777-4777-8777-777777777777","issue":"owner/repo#125","action":"start","cli":"codex","mode":"review","body_sha256":"<H_C>","depends_on":[{"issue":123,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","instruction_revision":"<H_A>","results":["PASS"]}]}
-ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"66666666-6666-4666-8666-666666666666","issue":"owner/repo#126","action":"start","cli":"codex","mode":"implement","body_sha256":"<H_D>","depends_on":[{"issue":124,"request_id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","instruction_revision":"<H_B>","results":["PASS"]},{"issue":125,"request_id":"77777777-7777-4777-8777-777777777777","instruction_revision":"<H_C>","results":["PASS"]}]}
-```
-
-各Issue本文に、その担当作業・完了条件・許可範囲を記載します。B・Cが同じ作業ルートを使っても、Runnerは作業コピーの分離やファイル競合判断をしません。並列にできない組合せには[相互排他](#排他と待機列)を指定します。B・Cを並列にしたい場合、互いを`exclusive_with`へ列挙しません。相互排他だけではPASS待ちにならず、結果確認が必要なら`depends_on`を使います。
-
-モデル・effortは各要求に明示するか、標準CLIの設定へ委譲します。Runnerが利用可能なモデルや作業に適したモデルを選ぶことはありません。継続作業では該当要求を`action:resume`へ変更し、対象CLIの確認済み`session_id`を追加します。実行要求UUIDと標準CLIのセッションUUIDは別です。
-
-##### 結果別分岐
-
-A・B・Cの共通テンプレートを使い、B・CのAへの依存の`results`だけを次のように置き換えます。分岐先の作業内容・CLI・model・effortも要求作成時に決めます。
-
-| 分岐先 | Aの結果の許容集合 | 意図 |
-| --- | --- | --- |
-| B | `["PASS"]` | AがPASSなら進める |
-| C | `["PARTIAL","FAIL","未受入"]` | Aの確定結果がこのいずれかなら進める |
-
-```mermaid
-flowchart TD
-    A["Aを実行"] --> E{"正常終端・報告・期待指示版を確認？"}
-    E -->|未確定・不成立| H["待機またはBLOCKED<br/>自動分岐しない"]
-    E -->|確認済み| R{"ISSUE_REPORT.result"}
-    R -->|PASS| B["Bが起動候補<br/>CはSKIPPED"]
-    R -->|PARTIAL・FAIL・未受入| C["Cが起動候補<br/>BはSKIPPED"]
-    R -->|UNKNOWN| W["B・Cとも依存待ち"]
-```
-
-RunnerはB・Cの条件を独立に判定します。許容集合が重なれば両方が起動候補になり、一方だけを優先選択する動作ではありません。1本だけ選びたい場合は集合を重ねません。ここでの`FAIL`は、正常な報告に記された作業結果です。CLI異常、利用上限、投稿失敗を`FAIL`へ読み替えて別CLIを自動実行することはありません。
-
-##### 組み合わせるときの制限と確認手順
-
-| 組み立て方 | 扱い |
-| --- | --- |
-| `depends_on`にBとCを列挙 | AND。両方の証拠・指示版・許容結果が必要 |
-| 一つの依存の`results`に複数値を列挙 | その依存の結果についてOR |
-| 「BまたはCのどちらかが完了したらD」 | 要求間のOR合流は非対応。必要な分岐を確認して、後続要求を明示登録する |
-| 排他的な結果分岐の後に、B・C両方へ依存するDを置く | 一方がSKIPPEDになるためDは自動開始しない。待機要求が残ればIdleにもならない |
-| 同じIssueの2要求を同時実行 | 同一Issue排他により同時には実行しない |
-
-要求コメントの投稿・完全読戻しで確認できるのはGitHubへの登録です。待機中のstart／resumeに専用のaccepted／queued STATEはないため、preparedがないことだけで「未受付」や「待機中」を断定しません。必要なら利用者にUUID付きのコンソール表示を確認してもらいます。
-
-投稿後は各実行要求UUIDでSTATEを追います。`prepared`だけでCLI開始成功や作業PASSを宣言せず、開始された可能性がある要求を再発行しません。終了判定には、[終了STATEの照合情報](#534-記録unknown停止)が指す報告全文を読み、当回の作業結果とDoneを確認します。`runner_exit:0`だけでは後続条件や作業成功を判断しません。
-
-通知や変更で指示版・要求UUIDを変える場合は、[後続への影響表](#依存条件と実行指示版)に従い、必要な待機要求を明示update／cancelします。型・形式・未編集条件等で拒否された要求を、同じUUIDの編集や再投稿で修正しません。結果不明時は同じ記録を照合し、自動再送しません。サーバの稼働設定や実終端をGitHubだけから確定できない場合は、その点を不足情報として利用者に確認します。
-
-各パターンで現れる開始・終了・待機・通知の共通メッセージは[コンソール例](#サーバの開始追加通知管理表示)、実行順の見え方は[固定イベント行のパターン例](#パターン別の固定イベント行)にまとめています。
-
-## 6. コマンドリファレンス
-
-使用法の正本は `issue --help` です。
-
-```text
-usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
-             [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]
-             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
-       issue --server --repo OWNER/REPO [--work-root PATH]
-             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]
-             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]
-             [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]
-       issue -h | --help | --version
-```
-
-| 引数 | 必須・既定 | 値と意味 |
-| --- | --- | --- |
-| `ISSUE` | 通常実行で必須 | 番号（1～8桁、先頭0不可）、`OWNER/REPO#番号`、またはGitHub IssueのHTTPS URL |
-| `--cli` | 任意、`codex` | `codex` または `claude` |
-| `--mode` | 任意、`review` | `review` は調査、`implement` は実装。権限の渡し方は下表 |
-| `--accept-updates` | 任意、既定有効 | Linuxで実行中の本文更新通知を受付。明示有効化 |
-| `--no-accept-updates` | 任意 | 通知受付を使わず、Codexの `exec` またはClaudeの `--print` で実行 |
-| `--notify` | 任意 | 同じ作業ルートの受付へ最新Issue本文を通知。新規CLIは起動しない |
-| `--last` | 任意、省略時は新規 | Codexの `exec resume --last`、Claudeの `--continue`。同一Issueに限定されない |
-| `--resume SESSION_ID` | 任意、`--last` と排他 | 指定した標準CLIのUUIDを再開。開始イベントのIDも照合 |
-| `--model MODEL` | 任意、標準CLI設定 | モデルIDまたは別名。有効な値や利用資格は選択したCLIが判断 |
-| `--effort LEVEL` | 任意、標準CLI設定 | 選択したCLIとモデルがサポートする推論レベル |
-| `--` と表示引数 | 任意、追加なし | Runner引数の末尾に置く。Codexは `--color auto\|always\|never`、Claudeは `--name NAME`。区切りは省略可 |
-| `-h`, `--help`, `--version` | 任意、単独使用可 | 使用方法または版を表示して終了 |
-| `--server` | 任意 | フォアグラウンドで構造化要求を監視。ISSUE、CLI・mode・resume等の実行指定と併用不可 |
-| `--repo OWNER/REPO` | サーバで必須 | 監視repo。Git管理下ではoriginと一致必須 |
-| `--work-root PATH` | サーバで任意、現在ディレクトリ | すべての子Runnerの作業ルート |
-| `--max-running N` | サーバで任意、1 | 正の整数。2以上の並列実行に対応 |
-| `--queue-policy` | サーバで任意、`fifo` | `fifo`または`ready-fifo`。依存未成立は両方式で起動対象外。ready-fifoは非競合要求の排他待ち追越しを許可 |
-| `--pause-on-usage-limit` | サーバで任意、既定無効 | 確認済みの共有枠枯渇と期限に従い同CLIの新規実行を保留。利用枠公開が必要 |
-| `--poll-interval SECONDS` | サーバで任意、60 | 通常の監視間隔。秒単位、30未満は拒否 |
-| `--idle-timeout SECONDS` | サーバで任意、0 | 正の整数でIdle時間の後半から省通信し、期限で正常終了。0は無効、負数は拒否 |
-| `--publish-rate-limits` | サーバで任意、既定有効 | 観測済みの共有利用枠を実行終了STATEへ記録することを明示指定 |
-| `--no-publish-rate-limits` | サーバで任意 | 共有利用枠を実行終了STATEへ記録しない。有効化指定と同時指定不可。コンソール表示には影響しない |
-| `--exclude-issue NUMBER` | サーバで任意、繰返し可 | 管理用Issue等の明示除外 |
-| `--request-id UUID`, `--body-sha256 HEX` | サーバ子実行で対指定 | 要求対応ヘッダと転送本文SHA照合。通常の手動実行では不要 |
-
-モデル・推論レベル・表示引数の値には、空白だけの値、先頭ハイフン、制御文字、200文字を超える値を使用できません。再開する会話は利用者が標準CLIで確認してください。異なるCLIや同時実行間の共有ファイルへの書込みは利用者が調整します。
-
-| CLI | review | implement |
-| --- | --- | --- |
-| Codex | `--sandbox read-only` | `--sandbox workspace-write` |
-| Claude | `--permission-mode plan --disallowed-tools ExitPlanMode` | `--permission-mode dontAsk` |
-
-Codexは両モードで `--ask-for-approval never`、Claudeは `--permission-prompts none` を使用します。Claudeのplanは標準CLIの操作モードです。OSレベルの読取専用化を保証しません。実際の読み書きは標準CLIと実行環境の権限にも従います。
-
-## 7. 実行結果の確認とトラブル対応
-
-### 7.1 終了画面の読み方
-
-Issue Runner 0.2.16の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.17の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━
@@ -755,7 +1348,7 @@ Runnerが生成する日時は、サーバ起動時の`monitoring updates since`
 🔗 🚀 [runner] Started: server for owner/repo; slots 2; interval 60s; restored 0 pending requests; monitoring updates since 2026/12/19 09:00:00 JST
 ```
 
-Ctrl+Cを1回押したときの停止受付と、管理下のRunner・報告処理を待った後の終了表示です。この間には各Runnerの終了要約が入る場合があります。Idleタイムアウト時の停止理由と最終行は[サーバの自動終了](#53-サーバモード)を参照してください。
+Ctrl+Cを1回押したときの停止受付と、管理下のRunner・報告処理を待った後の終了表示です。この間には各Runnerの終了要約が入る場合があります。Idleタイムアウト時の停止理由と最終行は[サーバの自動終了](#6-サーバモード並列実行hooks)を参照してください。
 
 ```text
 🔗 ⏹️ [runner] Stopping: new requests disabled; waiting for running Runners and reports
@@ -785,11 +1378,11 @@ Ctrl+Cを1回押したときの停止受付と、管理下のRunner・報告処�
 🔗 📨 [owner/repo#123] CLI received the update (work completion unconfirmed)
 ```
 
-最後の行が出なければ、受付だけを根拠にCLI受領を宣言しません。GitHubから確認する際は[通知STATEの意味](#533-通知の受付とcli受領)に従います。Queueは集計の変化を示すもので、個別要求の確定状態はUUID付きの理由とSTATEで照合します。
+最後の行が出なければ、受付だけを根拠にCLI受領を宣言しません。GitHubから確認する際は[通知STATEの意味](#93-状態記録通知受領再起動)に従います。Queueは集計の変化を示すもので、個別要求の確定状態はUUID付きの理由とSTATEで照合します。
 
 #### パターン別の固定イベント行
 
-以下は[使用パターン](#536-chatgptによる並列実行と結果分岐)に対応する、特徴部分だけの表示例です。実際には直前のイベントも残り、表示幅を超えると古いイベントから省略されます。時刻・並列の終了順・別要求間の表示順は例です。`Started`と`Ended`の間の経過ログは通常ログ領域へ出ます。
+以下は[使用パターン](#924-並列結果分岐テンプレート)に対応する、特徴部分だけの表示例です。実際には直前のイベントも残り、表示幅を超えると古いイベントから省略されます。時刻・並列の終了順・別要求間の表示順は例です。`Started`と`Ended`の間の経過ログは通常ログ領域へ出ます。
 
 | パターン | 固定行の特徴部分 |
 | --- | --- |
@@ -802,9 +1395,7 @@ Ctrl+Cを1回押したときの停止受付と、管理下のRunner・報告処�
 | 待機要求のupdate／cancel | `09:02 #124 Updated -> 09:03 #125 Cancelled` |
 | 実行は終わり、起動できない待機要求が残る | `19:07 #168 Ended FAIL -> 19:07 #263 Skipped -> Blocked` |
 
-分岐の非選択側は`Skipped`と表示され、`Started`は出ません。末尾の`Idle`・`Blocked`は現在状態で、履歴イベントではありません。表示条件と終了・通知・管理イベントの詳細は[固定行のイベント一覧](#534-記録unknown停止)を使います。
-
-### 7.2 メッセージの分類
+分岐の非選択側は`Skipped`と表示され、`Started`は出ません。末尾の`Idle`・`Blocked`は現在状態で、履歴イベントではありません。表示条件と終了・通知・管理イベントの詳細は[固定行のイベント一覧](#93-状態記録通知受領再起動)を使います。
 
 開始は `🚀 Started: <処理名>`、終了は `🏁 Finished: <処理名> | <状態絵文字> <結果>` に統一します。終了の種別は常に🏁で、成功・失敗・結果不明などはその後半に表示します。
 
@@ -854,106 +1445,7 @@ Runner全体の終了コードは最後の太い罫線内の `Finished: Runner`�
 | `rejected` | GitHubの明示拒否。対象Issue・アクセス権・投稿内容を確認 |
 | `outcome unknown` | 送信を試みたが受領や全文一致を確認できていない。再送前に受領URLや対象Issueを確認。自動再送はしない |
 
-### 7.3 異常時の診断と報告本文
-
-複数の問題があるときは、見出しに加えて`Work result`・`GitHub report`・`CLI execution`・`Reason`を確認します。たとえば、Codexのプロセス終了コードが0でも、実行中にエラーを通知すれば`CLI execution`にその事実を表示します。投稿が成立していれば`GitHub report`は`posted and verified`で、確認先は当回のCLIセッションです。
-
-```text
-━━━━━━━━━━━━━━━━━━━━
-🔗 🏁 [owner/repo#123] Finished: Runner | ❌ Rejected (exit 3)
-🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
-🔗 ℹ️ [owner/repo#123] Work result: PASS
-🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.16
-🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
-🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
-🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
-🔗 ℹ️ [owner/repo#123] Report body (full, safety checked; rejected)
-━━━━━━━━━━━━━━━━━━━━
-〈実際の画面では、ここに投稿用のヘッダとAIの回答全文が入ります〉
-━━━━━━━━━━━━━━━━━━━━
-```
-
-投稿済みの場合は本文を端末に重ねて表示しません。未送信・投稿拒否・投稿結果不明で、端末にも安全に表示できる投稿本文があれば、中央と末尾の罫線の間に全文を表示します。不可視文字・制御文字を含む本文は `Report body: hidden on terminal` と表示し、標準CLIの保存済み会話を確認する案内を出します。本文を作成できなかった場合や秘密・UTF-8検査で止まった場合は、要約に理由を表示します。資格情報を含む可能性のある診断は固定案内で伏せます。投稿結果不明時は `gh issue view 123 -R owner/repo --comments` でも確認できます。
-
-報告本文の不可視文字・制御文字は送信拒否の理由にしません。`Report text warning`で位置などを案内し、本文は削除・置換・正規化・改行変換せず、UTF-8の原文をそのまま送ります。たとえば`U+200C, category Cf, count 1, first in report text at line 33, character 424 (1-based code points)`は、投稿用ヘッダを除いた最終回答の位置です。行・行内位置は1始まりで、LFで次の行に進みます。タブ、結合文字、絵文字も各コードポイントで数えるため、端末の表示幅やUTF-8バイト数とは異なります。警告だけで作業結果やRunner終了値は変えません。GitHub側の拒否・読戻し不一致は送信結果として別に扱います。
-
-端末に直接表示しない文字について、件数と最初の位置を示します。原文にその文字がなくてもJSONエスケープの復号で現れれば、復号文字列全体での検出件数と、最初に検出した文字列内の位置を示します。構造化報告の文字列は、キーを含めた出現順の番号で識別します。該当行やキー名は表示しません。エスケープ表記自体はUTF-8で送れる文字列なので、そのまま投稿対象になります。秘密情報を検出した場合と、原文がUTF-8として送信できない場合は未送信で停止します。UTF-8として解釈できないバイト列にはUnicode位置を付けません。
-
-秘密検査は資格情報と操作の権限状態を区別します。操作名を`_`または`-`で前置した`*_authorization`項目に、次の大文字の状態語が完全な値として入る場合は、資格情報の実値とは扱いません。
-
-`UNKNOWN`、`UNCONFIRMED`、`PENDING`、`REQUIRED`、`NOT_REQUIRED`、`NOT_APPLICABLE`、`NOT_GRANTED`、`NOT_APPROVED`、`NOT_AUTHORIZED`、`DENIED`、`GRANTED`、`APPROVED`、`AUTHORIZED`。
-
-```json
-{"restart_authorization":"UNCONFIRMED","deployment_authorization":"NOT_GRANTED"}
-```
-
-妥当なJSONの復号キー・値と、文章・コマンド例の完全な代入値に同じ区別を適用します。状態語の一部だけの一致、不完全な引用、未知の値、不正JSONの資格情報メンバーには適用しません。パスワード・トークン・APIキー、単独の`Authorization`、および名前に`http`・`proxy`・`header`・`headers`の区切られた要素を含む認証項目は引き続き検査します。`*_authorization_sha256`も状態項目ではありません。秘密署名・秘密鍵・認証ヘッダ等は全文で独立して調べるため、状態語の前後や別項目にある秘密も非表示・未送信の対象です。
-
-この区別は公開・表示のための文字列分類です。`GRANTED`等の記載から操作権限を付与したり、作業結果をPASSへ変更したりしません。原報告の書換え・自動再送・作業の再実行は行いません。
-
-停止時は`Runner version`で実行した版を確認します。正本と導入実体は別なので、`command -v issue`・`issue --version`・`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"`も照合してください。セッション未確定のresumeでは`Requested resume`に要求先を表示しますが、当回の実セッションを確認できたという意味ではありません。
-
-過去の判定不能・投稿結果不明の実行は、そのまま再実行・再送しません。標準CLIの保存済み会話で対象Issueの指示、実行時刻、当回turnの開始・正常完了または中断、最終応答原文を照合します。resumeした会話の過去turnと当回を区別し、実行済みの変更や副作用も確認してください。セッションID不明や当回turn未確定なら、最新の会話を推測で選びません。元の端末の終了表示、標準CLIでの会話確認、同じ作業ルートでの実行残留確認を先に行います。保存済み会話の確認だけを目的に作業指示を送る必要はありません。投稿結果不明なら対象Issueの既存コメントも確認し、読戻しを含む送信結果が分かるまで再送しません。
-
-`CLI execution`が終了コード0、`Work result`がPARTIALでも、`Report validation`が安全検査で拒否ならGitHub報告は未送信です。原本は当回の作業ディレクトリで標準CLIの保存済み会話を開いて確認してください。対象を確定できた場合は`Original`に `codex resume <UUID>` または `claude --resume <UUID>` が出ます。会話を読むだけなら追加指示の入力や `issue` の再実行は不要です。
-
-ghの失敗は`Issue fetch`・`Destination recheck`・`Posting`・`Readback`の段階と合わせて読みます。終了値が得られた場合はその値を表示し、非0終了、timeout、起動不能、応答の解析・照合失敗を区別します。stderrは完全な単一行を検査して最大400文字まで表示します。複数行、秘密・制御文字を含む値、期限時点の断片などは固定案内になります。取得で止まったら、同じ端末で `gh issue view 123 -R owner/repo --json number,body,state,url >/dev/null` を実行し、直後の `echo $?` で現在の読取可否を確認できます。現在の成功だけで過去の失敗原因は特定できません。
-
-### 7.4 Codex・Claude Codeからのエラー通知
-
-実行中はRunnerの見出しと細い罫線の下に、CLIが返した理由を表示します。たとえば、再開直後に `🔗 ❌ [owner/repo#123] Codex error` と出たら、その下のメッセージで内容を確認できます。個々の操作の失敗後もCLIが作業を続けることがあるため、当回の成否は最後の罫線内で確認してください。
-
-| CLI・場面 | 表示する内容 |
-| --- | --- |
-| Codexの項目エラー、エラーイベント、ターン失敗 | `item.completed` のエラー項目、`error`、`turn.failed` に付いたメッセージ。項目単独の通知でRunnerの終了コードは変わりません |
-| Codexのコマンド・ツール・ファイル変更の失敗 | コマンドの終了コードと出力、ツールが返したエラー、ファイル変更の対象と失敗理由 |
-| Claude CodeのAPI・ツールのエラー | エラーの分類と説明、失敗したツールのテキスト。API再試行では理由と取得できたHTTP状態、利用制限の警告・拒否では状態と制限種別 |
-| Claude Codeの実行失敗 | 最終イベントのエラー一覧・起動失敗理由・終了種別。最終回答が届かなかった場合も、取得できた理由を端末で確認できます |
-| Codexの警告・MCP起動失敗（通知対応経路） | 全体または当回の親threadに属する警告、設定警告、MCP起動失敗。MCP等のツール失敗理由も表示 |
-| Claude Codeの重要な状態通知 | informationalの警告・継続停止案内、保存失敗、権限拒否、worker終了通知 |
-| 標準エラー出力（両CLI） | `error:`、`warning:`、`warn:`、`fatal:`、`caused by:` の診断行、日時付きの `ERROR`・`WARN`、JSONのエラーメッセージ。CLI異常時は単独の説明行も対象です |
-
-CLI実行が異常なら、終了要約の`CLI diagnostic`に直近のイベント診断を最大4件と、取得できた標準エラーの診断を表示します。正常時は短い終了要約を維持し、標準エラーの診断があれば罫線の前に表示します。イベントに説明がなければ`No details provided`と表示します。これらの診断をGitHub報告に追記することはありません。
-
-Claudeの失敗resultでは、エラー理由に加えて `subtype=success, is_error=true` のようにイベントの種別とエラーフラグを表示します。`success` はsubtypeの値であり、`is_error=true` ならCLIの失敗として扱います。作業結果のPASSを意味しません。親APIの利用上限エラーを確認して失敗した場合は、`Usage limit reached`と`USAGE_LIMIT`で識別します。CLIプロセス終了値が0でも、この分類とRunner終了3を維持します。
-
-利用上限の分類はCodexの`usageLimitExceeded`、Claudeの親`assistant.error: rate_limit`、または5時間・週間等の枠が明示された拒否通知／`credits_required`を根拠とします。Claudeの通知は、照合済みの親resultが失敗した場合にだけ終了分類へ反映します。回復して正常完了した場合は成功のままです。Codexは当回thread・turnの再試行しないエラーまたは失敗turnを分類し、`willRetry: true`は標準CLIに委譲します。HTTP 429だけの通知、`rateLimitExceeded`、`allowed_warning`、モデル混雑、ツール本文や子Agentからは親の利用上限を推測しません。分類情報を取得できない経路では`CLI_ERR`を使います。
-
-リセット予定がCLIから通知されれば既存の`Usage:`表示とCLI診断で確認できます。Runnerによるリセット時刻の推定、期限待ちの自動resume、自動再実行、モデルや課金方式の切替はありません。利用上限でも、作業判定・原文投稿・読戻しは既存条件で別々に扱い、投稿結果不明や明示拒否を利用上限の表示で隠しません。GitHubの実行終了STATEでは`end_reason:usage_limit`で終了原因を識別し、取得できた`usage`・`rate_limits`も記録します。schema_versionは1です。`--pause-on-usage-limit`を指定した場合だけ、確認済み共有枠とリセット時刻に従って同じCLIの後続起動を保留します。
-
-別由来のClaude失敗resultは `Finished: Claude Code internal turn | ❌ Failed` と表示し、当回入力に対応する失敗と区別します。警告・ツール失敗・内部turn失敗の表示だけでは、作業判定・Runner終了値・投稿可否を変更しません。CLIの当回完了と報告検査は独立して確認します。
-
-`Claude Code session storage warning` は標準CLIの設定や保存会話が不完全な可能性を示します。保存済み原本が必ず残っているとは判断しないでください。`Claude Code worker shutdown notice` は再開時に過去の通知が含まれる可能性があり、現在のプロセス終了を意味するとは限りません。Runnerはその通知だけで停止せず、当回の終端とプロセス終了を別に確認します。
-
-診断は同じイベントの表示対象をまとめて検査してから短縮します。診断の要約は最大400文字で、長いものは先頭と末尾を残します。Codexのコマンド出力とClaudeのツール結果は、途中経過で全文を読めます。資格情報の疑い、制御文字、作業結果の原文を含む場合は固定案内に置き換えます。標準エラーは最大16 KiBの全文を検査します。上限超過やUTF-8として読めない場合も断片を表示しません。Claude Codeの最終回答は報告本文として扱います。
-
-Claudeの追加通知対応経路では、`isReplay` だけをRunner入力の受領証拠とは扱いません。同じセッション・親ツールなし・userメッセージの形式が成立し、CLIが `isSynthetic: true` と明示した合成replay、またはoriginのkindがtask-notification・peer・channel・coordinator・auto-continuation・unclassifiedの内部通知は、入力の受領として数えず処理を続けます。originで内部通知と確認できればisSyntheticの欠落やfalseは拒否理由にしませんが、明示された値の型が不正なら拒否します。内部由来の通知はUUIDがRunner入力と一致しても受領証拠にせず、受領・完了状態を変更せず、本文も表示・報告に採用しません。それ以外はRunnerが送った入力UUIDと一致する場合だけ受領を更新します。未知の通常replay・不正形式・セッション不一致は未投稿で停止します。
-
-内部通知を受けても未確認入力を受領済みにはせず、最終resultに未知の入力UUIDが含まれた場合も拒否します。初回応答で参照項目自体がなく、originが未指定またはhumanの場合だけ、一意な受領済み初回入力との対応を使います。参照項目が明示されている場合は、その参照を初回入力へ置き換えません。複数入力の `user_message_uuids` と単一入力の `user_message_uuid` が両方ある場合は、単一参照が一覧に含まれることも確認します。
-
-Claudeのresultは入力参照とoriginで帰属を分けます。task-notification・peer・channel・coordinator・auto-continuation・unclassifiedなど別由来の結果が入力参照を持たない場合は、当回報告に採用せず、入力の受領・完了状態や通知受付を変更せずに待ちます。別由来の失敗resultで入力一覧が空の場合も同じです。当回の結果が来ないままEOFになれば未投稿で停止します。別由来のoriginでも当回入力への明示的な参照がある場合は、その参照を照合します。通常の当回結果では空・null・不正な型の参照を拒否します。
-
-Claudeが当回の失敗resultを返した場合は、通常経路と同じ診断処理でCLIのエラー理由を表示し、入力参照の照合エラーと区別します。受領UUIDや最終resultとの対応が成立しない場合は、`Reason` に固定項目の診断を添えます。受信UUID・セッションのUUID、セッション一致、replay・syntheticフラグ、親ツールの有無、originの分類、本文の形式、照合中の件数・受領済み件数、照合対象のUUID（最大2件）などです。識別子は妥当なUUID形式だけを表示し、本文、ツール引数、任意の項目名、不正なUUID値は表示しません。診断は既存の秘密・Unicode検査と最大400文字の制約を通します。CLI内部メッセージを含め、受信イベント全文を保存する独自ログは作成しません。
-
-```text
-🔗 ❌ [owner/repo#123] Reason: Native CLI execution: Unknown Claude Code receipt UUID (event=user; uuid=<UUID>; session=<UUID>; session_match=True; replay=true; synthetic=false; parent=none; origin=missing; content=text; pending=1; acked=1; expected=[<UUID>])
-🔗 ⚠️ [owner/repo#123] CLI cleanup: Runner requested child termination after stopping this run
-```
-
-`CLI cleanup` は停止後の後片付けでRunnerが子CLIに終了シグナルを送った場合に表示します。プロセス終了コードと区別して読み、143などの値だけでCLI自身が最初に異常終了したとは判断しないでください。Grepの利用不可やファイルへのアクセス拒否などのツールエラーも、Runnerの受領照合エラーとは別の問題です。原本は `Session` に示した標準CLIの保存済み会話で確認します。`--resume` による新しい指示の送信や `issue` の再実行は、原本確認だけの操作とは区別してください。
-
-Codexの追加通知対応経路では、JSON-RPCの応答IDと通知を区別します。自分が送った要求の整数IDだけを受領証拠とし、未知ID・boolean ID・未対応のサーバー要求を拒否します。Claudeのreplay用UUID分類をCodexへ流用しません。
-
-Codexが当回のthread・turnについて `error` 通知を出しても、モデル混雑を除き、`willRetry: true` なら標準CLI自身の再試行を案内として表示して待ちます。Runnerは再試行・再送・再開を追加しません。親スレッド内のターン不一致、再試行を示さないエラー、failed・interruptedの完了は未投稿で停止します。最終回答の項目が届いていても、当回turnが正常完了していなければ報告には採用しません。RPC拒否・エラー通知・失敗turnの説明と、RPC ID・照合状態・再試行フラグは共通の安全な診断経路へ渡します。
-
-モデル混雑は利用枠の残量とは別です。Codexの当回thread・turnのエラー分類`serverOverloaded`、Claudeの当回sessionの`system/api_retry`で`error: overloaded`またはHTTP 529を確認すると、そのRunnerだけを終了3で停止し、当回の子CLIを後片付けします。Codexの`--no-accept-updates`／`--last`経路はJSONエラーに分類コードがないため、標準の説明`Selected model is at capacity. Please try a different model.`がある場合に限ります。ツール本文や子Agentの説明から親の混雑を推測しません。通常の通信再試行、HTTP 503だけの通知、利用枠の警告はこの停止対象ではありません。利用枠通知だけでは実行を止めず、実際にCLIが失敗したときの終了分類に使います。ClaudeのHTTP 529と429の区別は[公式APIエラー仕様](https://platform.claude.com/docs/en/api/errors)に従います。
-
-停止時は`Reason: Native CLI execution: Model capacity unavailable`、取得済みsession、CLI実終了値と後片付けの有無を表示します。CLI終了0を作業PASSに変換せず、当回の正常完了・最終報告が確定しなければ未投稿・作業判定不能です。他IssueのRunnerとサーバ受付は継続します。Runnerは別モデルへ切り替えず、作業を再実行せず、通知受付をCLIの割込みとみなしません。利用者が保存済み会話と実終端・実行済み副作用を確認した後、必要ならモデルと新しい要求IDを明示してstart／resumeを登録してください。
-
-仕様は [Codex App Server](https://learn.chatgpt.com/docs/app-server) と [Claude Agent SDKのメッセージ仕様](https://code.claude.com/docs/en/agent-sdk/typescript#message-types) を参照してください。SDKをRunnerの依存関係として追加するものではありません。
-
-### 7.5 利用枠の残量とリセット予定
+### 9.5 利用枠JSON
 
 標準CLIから利用枠通知が届くと、報告された残量とリセット予定を表示します。Codexは通知対応経路の`account/rateLimits/updated`、Claudeは両経路の`rate_limit_event`を使います。Codexの使用率と枠の長さ、Claudeの`utilization`・`resetsAt`・取得できた`unifiedWindows`を読み、5時間枠は`5h`、週間枠は`7d`として表示します。枠の長さが確認できないCodex通知は`primary`・`secondary`で区別します。モデル別など別の枠が報告されれば、その区別も表示します。
 
@@ -1010,7 +1502,7 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"bbbbbbbb-bbbb-4bbb-8bbb-bb
 
 Runnerによる定期的な利用枠取得、`account/rateLimits/read`の追加呼出し、専用CLI起動、追加AI推論、外部API連携、認証情報の直接読取り、常駐監視やローカル永続保存は行いません。確認したい時点の利用枠には標準CLIの対話画面も利用できます。
 
-### 7.6 使用量のサマリとJSON
+### 9.6 使用量JSON
 
 Codex・Claude Codeから届いた利用量フィールドを、計算せずに出力します。Runnerはトークン数の合算、親子合算、モデル別集計、resume前後の差分計算、キャッシュ区分の換算、料金計算を行いません。フィールド名・値・欠落・明示的な`null`を、CLIイベントの正規JSONデコード後の状態で保持します。JSONの空白、エスケープ表記、キーの順序を含む通信原文のバイト列を保存する機能ではありません。
 
@@ -1129,47 +1621,60 @@ ISSUE_RUNNER_STATE: {"schema_version":1,"request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aa
 
 累積値には以前の実行分が含まれる場合があります。`total`と`last`、同じthreadの複数回の値、Claudeの`usage`と`modelUsage`を独立した使用量として重ねて加算しないでください。取得できなかった子threadや、CLIが返さないモデル別・課金区分別の情報をRunnerは推測しません。通知受付なしのCodexでは、標準exec出力から子threadの利用量を取得できない場合があります。
 
-#### 外部での費用概算
+### 9.7 CLIイベント・最終応答照合
 
-このJSONと項目定義から利用量の範囲を判別できますが、金額をトークン数だけで確定することはできません。ChatGPT等で概算する場合は、対象モデルの最新の[OpenAI公式単価](https://developers.openai.com/api/docs/pricing)または[Anthropic公式単価](https://platform.claude.com/docs/en/about-claude/pricing)を別途確認し、適用した単価・計算対象・仮定を示します。API単価による換算額を、CLIのサブスクリプションで実際に追加請求された金額とは扱いません。料金表をRunnerやこの文書へ固定しません。
+```mermaid
+flowchart LR
+    R["一つのRunner要求"] --> C["標準CLIの実行"]
+    C --> H{"CLIのStop Hook判定"}
+    H -->|継続| C
+    H -->|正常終端| F["確定最終応答の照合"]
+    F --> P["既存の検査・一回投稿・完全読戻し"]
+```
 
-| 取得元・項目 | 外部評価時の扱い |
-| --- | --- |
-| Codex `tokenUsage.total` | threadの累計。再開前の実行分を含み得るため、そのまま今回1回のRunner実行費用としない |
-| Codex `tokenUsage.last` | CLIが保持する直近のモデル応答の使用量。複数のモデル応答を含むRunner実行全体やturn全体の合計とは扱わない |
-| Codex `inputTokens`・`cachedInputTokens` | 入力総数と、そのうちのキャッシュ読込数。キャッシュ読込を入力総数に追加しない。通常入力とキャッシュ読込の単価を分ける場合の差分計算は外部で行う |
-| Codex `cacheWriteInputTokens` | キャッシュ書込数。課金条件や保持時間を取得値だけで判断できない場合は仮定を明示する。項目の欠落をゼロにしない |
-| Claude `modelUsage`のトークン数 | `inputTokens`・`cacheReadInputTokens`・`cacheCreationInputTokens`・`outputTokens`を各課金区分として確認する。キャッシュ書込合計に、その内訳である5分・1時間の書込数を重ねて加算しない |
-| 推論・コンテキスト関連値 | 出力に含まれるCodexの`reasoningOutputTokens`やClaudeの`thinkingTokens`を出力へ再加算しない。`modelContextWindow`・`contextWindow`・`maxOutputTokens`は容量・上限であり、消費量として課金計算しない |
-| Claude `costUSD`・`total_cost_usd` | CLIが返した概算額。確定請求額ではない。モデル別金額と全体金額を重ねて加算しない。`costBasis`・`canonicalModel`・`provider`が存在する場合は算定根拠の確認に使う |
+反復条件・回数・作業完了はCLIとHooksが扱い、Runnerは評価・自動resume・新規モデル呼出を行いません。Codexの同一turn内で、当回thread／turnに一致する同期Stop Hookの開始・完了、各Stop判定のblocked記録とhookPromptを照合した場合だけ、継続前の応答を最終候補から除きます。同じHookのrun IDは再利用されるため、各判定と固有のhookPrompt項目IDを対応付けます。開始・完了の欠落、hookPromptの先行、未解決のblocked、継続後応答の欠落、矛盾する順序は拒否します。同じ判定の全開始・完了を確認でき、その中にstoppedがある場合は、CLIの停止優先に従って継続を要求しません。異なる判定のstoppedで別のblockedを解除せず、正常なcompleted／failedだけから継続を作りません。証拠のない複数候補は拒否します。execは標準CLIの最終メッセージファイル、Claudeは当回入力に対応する最終resultを使い、Hookの診断出力は報告本文として採用しません。ClaudeのHookが入力を拒否・停止した場合の`num_turns:0`のresultは、successや有効なISSUE_REPORTを含んでもAgentの最終報告として採用しません。notifyの受領と指示版、停止、利用枠到達、異常終了、UNKNOWNの契約は維持します。
 
-今回のCodex実行分を外部で切り出すには、同じthreadの`baseline_data.tokenUsage.total`と`data.tokenUsage.total`が揃い、累計の範囲が比較可能であることを確認します。基準値がなければ今回分を推測せず、累計の参考換算と区別します。モデル切替、リセット、欠落等で比較できない場合も、今回分やモデル・effort別の正確な内訳は不明とします。
+live streamとcompletion summaryは項目IDを共有する一つの前後関係として照合します。両列の順序と確認済みStop境界を統合し、矛盾・循環を拒否します。順序を確定できる片側省略のhookPromptも照合して継続前の応答を候補から除外し、すべての継続より後と確認できる新しい最終応答を必要とします。summaryに古いPASSを再掲しても採用しません。同一項目の同一内容の重複は新しい応答として数えません。
 
-長い入力の料金区分、処理速度・service tier、キャッシュ保持時間、API提供元、ツール課金等はトークン数だけで決まらない場合があります。取得していない条件を補って単一の確定額を示さず、明示した仮定による概算または算出不能とします。`requested_*`・`configured_*`だけから、個々のAPI要求の課金モデルや実効effortを断定しません。
+Stop判定の専用UUIDは公開イベントにないため、開始が逐次か並列かだけで判定を分割しません。同期Hookの開始→完了と、hookPrompt／Agent応答の項目境界を照合します。run IDの再利用は許容し、hookPromptの固有項目IDと対応させます。continue:falseのstoppedはCLIの停止制御であって、PARTIAL等の生成、報告の完全性や作業成功の証拠ではありません。Hook理由をAgent本文に採用せず、明示的な最終応答がなければ未投稿です。原文を回収できてもISSUE_REPORT欠落・不正なら作業判定は不正／判定不能で、PASSを補いません。
 
-使用量のための追加推論、履歴ファイル解析、子Agentの再開、料金表、定期取得、独自の保存ファイル・DBは不要です。親子関係と最新観測は当回のメモリだけで保持します。使用量の公開前には既存の秘密・制御文字検査とJSON表現可能性の検査を行います。安全に出せないメタデータは本文を引用せず非表示にし、数値を削除・補正して通過させません。使用量だけの不成立を理由にAgent作業や報告投稿を失敗へ変えません。
+更新・切戻しと実CLI受入の条件は[更新手順](#34-更新切戻し)、合成試験は[開発・試験](#101-試験と実機受入)を参照してください。
 
-正規CLIの最終応答の選択、Agent報告原文、一回投稿、全文読戻し、結果不明時の再送禁止は維持します。終了使用量は既存の匿名パイプで管理中の子・要求・CLIへ対応付け、同じ終了STATEに記録します。通常ログの文字列解析は使いません。使用量の形式が解釈できなくても、確認済み終端を未実行へ戻しません。
+### 9.8 実行経路と公開検査の契約
 
-メタデータの親子関係・観測threadはそれぞれ最大256件、内部終了イベントは最大64KiBです。超過時は数値を切り詰めず、記録可能な範囲または`records:[]`とします。Agentの報告原文の容量制約ではありません。
+```mermaid
+flowchart LR
+    U[利用者] <-->|仕様・評価| A[ChatGPT等のGitHub連携AI]
+    A <-->|本文の登録・報告確認| I[GitHub Issue]
+    U -->|対象ディレクトリで起動| R[Issue Runner]
+    R <-->|本文取得・投稿・読戻し| G[GitHub CLI]
+    G <--> I
+    R <-->|選択時| C[Codex CLI]
+    R <-->|選択時| H[Claude Code CLI]
+    C <--> W[対象ローカル作業環境]
+    H <--> W
+    R -->|進捗と終了表示| U
+```
 
-ネイティブフィールドの定義は[Codex App Server](https://learn.chatgpt.com/docs/app-server)、[Claudeの使用量フィールド](https://code.claude.com/docs/en/agent-sdk/cost-tracking)、[Claudeのモデル別使用量](https://code.claude.com/docs/en/agent-sdk/typescript#modelusage)を参照してください。
-
-
-## 8. 開発・保守
 
 ルート直下の [issue](issue) が実行・配布の正本、このREADMEが唯一の説明文書、[test_issue.py](test_issue.py) が合成回帰試験です。公開helpは実行ファイルが生成します。サーバは同じ配布物を子として起動します。独自の永続管理ファイルは作成しません。
 
 - 入力は対象を照合済みのOPEN Issue本文（空白だけは不可、UTF-8）です。両CLIとも、標準入力は本文の元のバイト列と共通の報告生成契約です。手動実行では追加コメントを取得しません。サーバは構造化コメントの許可済み引数だけを解析し、指示本文は同じ取得経路を使います。GitHubとの通信はgh、AIとの通信は選択した標準CLIが行います。
-- Runnerの端末表示は共通の `🔗`・種別絵文字・`[owner/repo#番号]`・英語で統一します。表示用の識別情報は当回の呼出経路で受け渡し、専用のローカル永続記録は作りません。サーバの要求ID・対象Issue等はGitHubの要求・STATEに記録します。CLIの本文・エラー理由は検査後に細い罫線内で元の言語を保ちます。終了要約と安全検査済み報告全文は太い罫線で区切ります。
-- サーバの端末制御は`ServerConsole`へ集約します。標準CLIや手動モードへ固定行を追加しません。子の匿名イベントパイプは、時刻・通知照合用UUIDとSHA・実行終端・報告照合情報・指示版・使用量・利用枠を運び、CLIへ継承しません。表示の失敗は実行・報告の判定から分離し、欠落した受領を成功へ補いません。
+- 端末表示の識別・罫線・固定行・フォールバックは[コンソールイベント](#94-コンソールイベント状態分類)へ集約します。表示だけからCLI受領・作業成功・投稿成功を判定しません。
+- 端末制御はServerConsoleへ集約します。子の匿名イベントパイプは固定の識別情報・終端・受領・報告照合・指示版・usage・rate_limits・要求Hooks設定を運び、CLIへ継承しません。表示失敗と実行判定を分離します。
 - 途中経過は秘密署名・制御文字に配慮して中継します。開始セッションと一意な終端から応答の所属を確認し、通知受付を使わないCodex exec経路は新規・resumeとも標準のoutput-last-messageファイルを使い、通知対応経路はApp Serverの当回turn完了項目と通知を照合します。Claudeは同じセッションの終端応答を使います。Runnerは子を待機し、処理可能な中断では自身の子と一時物を片付けます。強制終了やOS停止後の回収は保証されません。
 - 作業結果を返すには、コードブロック外の最終行に `ISSUE_REPORT: {"schema_version":1,"result":"PASS"}` を一度置きます。結果はPASS、FAIL、PARTIAL、UNKNOWN、未受入。追加項目は任意です。形式不正や欠落は判定不能となり、送信条件を満たした原文はそのまま投稿されます。
 - 報告にはUTF-8で送信可能な日本語・Markdownを使います。不可視文字や制御文字は警告対象で、本文の送信拒否条件にはしません。端末表示・引数・識別情報の文字検査は別に維持します。不要な不可視文字やANSIエスケープを挿入せず、説明には `U+200C` などの表記を使います。秘密値を引用せず、提出前に本文と作業判定を確認します。CLIイベントの正規のJSONデコードで取得した原文を、削除・置換・正規化・改行変換・再生成せず投稿します。
-- 送信前に原文とJSON文字列の復号表現を検査します。制御文字を除いた検査用表現も既存の秘密検査へ渡し、既知の資格情報が不可視文字で分断された場合も検査します。検査用JSON文字列は再エスケープして文脈を保ち、投稿原文とは分離します。秘密署名の全文検査と資格情報の代入検査を共通経路で行い、[権限状態の文字列](#73-異常時の診断と報告本文)は項目名・完全な値・文脈で区別します。既知の資格情報署名、秘密鍵、パスワード付きURL、資格情報の実値代入などが対象です。妥当なJSONでは未設定の値 `null` と文字列の値を区別します。資格情報欄の空でない文字列は、文字列の `"null"` やシェル変数参照に似た表記も実値として検査します。シェル代入の変数参照はその文脈で扱います。長いファイル名やハッシュだけでは拒否しません。同一イベントの表示断片はまとめて検査します。署名のない未知の秘密や、独立したイベント間に分かれた断片には検出の保証がありません。公開してよい内容だけを報告してください。
+- 送信前に原文とJSON文字列の復号表現を検査します。制御文字を除いた検査用表現も既存の秘密検査へ渡し、既知の資格情報が不可視文字で分断された場合も検査します。検査用JSON文字列は再エスケープして文脈を保ち、投稿原文とは分離します。秘密署名の全文検査と資格情報の代入検査を共通経路で行い、[権限状態の文字列](#81-異常時の診断と報告本文)は項目名・完全な値・文脈で区別します。既知の資格情報署名、秘密鍵、パスワード付きURL、資格情報の実値代入などが対象です。妥当なJSONでは未設定の値 `null` と文字列の値を区別します。資格情報欄の空でない文字列は、文字列の `"null"` やシェル変数参照に似た表記も実値として検査します。シェル代入の変数参照はその文脈で扱います。長いファイル名やハッシュだけでは拒否しません。同一イベントの表示断片はまとめて検査します。署名のない未知の秘密や、独立したイベント間に分かれた断片には検出の保証がありません。公開してよい内容だけを報告してください。
 - JSONの開始候補は本文中の引用符の位置にかかわらず探し、標準デコーダで一つの値を読みます。成功した範囲内の入れ子や文字列を別の候補として再走査しません。曖昧な長い候補の再試行が検査予算を超えた場合やデコーダの深さ制限に達した場合は、保守的に非表示・未送信とします。Codex・Claudeの単一表示、複数断片、診断、モデル等の表示値、最終送信は同じ秘密判定を通ります。
 - ヘッダと原文を連結し、所属・対象・秘密の検査を経て、OPEN状態を再確認します。同じIssueに一度送信して受領コメントのID・URL・本文を読み戻します。容量は標準CLI・OS・GitHub・ghの制約に従います。投稿が拒否された場合は投稿状態と表示可能な理由を示し、本文が端末表示にも安全な場合だけ全文を表示します。
 - 認証、権限、課金、設定、セッション、履歴、ログは標準CLI・OS・利用者に委ねます。Runnerは独自の永続管理ファイルを持ちません。サーバの要求・最小状態はGitHub、当回の受付・排他・実行枠はメモリと抽象ソケットで扱います。サーバの受付・待機列・並列枠・明示された依存条件とIssue間排他・個別停止・利用枠保留は機械的な管理だけを行い、作業内容や成果を判断しません。
+
+## 10. 開発・保守・試験・利用条件
+
+配布するのは`issue`一点です。変更対象は本体・このREADME・test_issue.pyで、新規依存や独自永続管理基盤は追加しません。
+
+### 10.1 試験と実機受入
 
 この3ファイルがあるディレクトリから、次のコマンドで全試験を実行します。試験は標準unittestを使い、一時ディレクトリでgh・Codex・Claudeと配置先を合成します。
 
@@ -1179,4 +1684,12 @@ python3 -B -m unittest -v test_issue
 
 引数や表示を変えた場合は、パーサーのhelp、コードの説明、READMEのusage・例、該当試験を同期してください。配置手順はREADMEの各ブロックを直接試験します。
 
-版番号は `issue` 本体を修正したときに更新します。README・試験だけの変更や不要資産の整理では現行版を維持します。版を上げるだけの本体編集は行いません。配布物は `issue` 一点とし、版別候補・配布目録・補助スクリプト・独自ログ・エビデンス管理機構は作成しません。
+版番号は新しい改訂候補の `issue` 本体を修正したときに更新し、同じ未コミット候補の補修では維持します。README・試験だけの変更や不要資産の整理では現行版を維持します。版を上げるだけの本体編集は行いません。配布物は `issue` 一点です。Hook本体・設定テンプレート・生成・統合・検査は本体へ内包し、初期化時に利用側projectへ必要ファイルだけを生成します。別配布の補助スクリプト・テンプレート・追加パッケージ・独自管理台帳は必要としません。
+
+### 10.2 文書・版の整合
+
+READMEのコード・JSON・手順は試験から抽出して確認します。章を移したら内部リンク、help、対応する試験の参照先を更新し、文字数・UTF-8バイト数・行数も比較します。
+
+### 10.3 問い合わせ・保守担当・利用条件
+
+問い合わせ入口は[登録リポジトリのIssues](https://github.com/infocore/issue-runner/issues)です。再現条件、実体SHA-256、Runner／CLI版、要求UUIDと検査済み診断を提示し、秘密・資格情報・顧客データは添付しません。リポジトリにはLICENSEファイルや明示のライセンス条項がなく、保守担当者・サポート期限・SLAも明記されていません。公開閲覧可能であることから利用・改変・再配布条件を推定せず、配布管理者へ確認します。

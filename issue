@@ -9,10 +9,13 @@
 使い方
     issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
                 [--accept-updates | --no-accept-updates | --notify]
-                [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [-- 表示引数]
+                [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]
+                [--hooks {on,off}] [--hook-policy JSON] [-- 表示引数]
     issue --server --repo owner/repo [--max-running 2] [--poll-interval 60] [--idle-timeout 1800]
                  [--publish-rate-limits | --no-publish-rate-limits]
                  [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]
+    issue --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]
+                       [--apply [--setup-plan SHA256]]
     issue --help       使用法と引数
     issue --version    導入版
 
@@ -28,6 +31,10 @@
     issue 'owner/repo#123' --cli claude --resume 11111111-1111-4111-8111-111111111111
 
     既定は通知受付有効・Codex・review・新規会話。モデルと推論レベルの省略時は標準CLIの設定を使う。
+    --init-hooksはIssue不要のローカル初期設定プレビュー。--applyで明示適用し、任意のSHAで厳密照合する。
+    --hooks on/offは当回だけのHooks指定。省略時は標準CLI設定を継承し、信頼・管理者設定を迂回しない。
+    Hooks定義・発火・継続判断はCLIに委ねる。サーバ要求のhooksはBooleanで、updateの省略時は継承する。
+    --hook-policyは信頼済みprofileと有限上限を当回Hookへ渡す。継続判断・一時的な計数はプロジェクトのHookが行う。
     --no-accept-updatesは通知受付なしで実行する。--lastは通知受付なしで標準CLIを再開する。
     --lastが選ぶ直近会話は同じIssueに限られない。利用者が再開先を確認する。
     reviewはCodexではread-only、Claudeではplan。implementはそれぞれworkspace-write、
@@ -36,6 +43,7 @@
 結果の見方
     正常終了でも作業結果は要修正や一部完了の場合がある。GitHub報告が投稿済みなら
     コメントURLで原文を確認できる。投稿結果不明時は再送せず対象Issueを確認する。
+    報告の読戻しの一時通信失敗は同じコメントIDで最大3回確認し、投稿は繰り返さない。
     Runnerの表示は🔗・種別絵文字・[owner/repo#番号]・英語で識別する。CLI出力は罫線内で原文の言語を保つ。
     CLIのエラー通知は途中経過に理由を示す。CLI実行異常時は終了要約の「CLI diagnostic」を確認する。
     親CLIの正規イベントでモデル混雑を確認すると当回のRunnerだけを停止する。モデル切替や再実行は行わない。
@@ -67,6 +75,7 @@
     0は省通信・自動終了なし。終了直前の要求取得に成功した場合だけ終了する。
 """
 import argparse
+import ast
 import copy
 import errno
 import hashlib
@@ -84,6 +93,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import signal
 import stat
 import subprocess
@@ -95,7 +105,232 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.16"
+VERSION = "0.2.17"
+HOOK_PROGRAM = r'''import contextlib
+import fcntl
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import sys
+import time
+import unittest
+import uuid
+import warnings
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[1]
+CONTROLLER_VERSION = "0.2.17"
+PROFILES = {
+    "syntax-check": ("candidate.py",),
+    "focused-tests": ("candidate.py", "test_candidate.py"),
+    "documentation-check": ("README.md",),
+}
+TERMINAL = {"continuation_limit", "elapsed_limit", "no_progress", "unavailable", "workspace_mismatch"}
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def decode(raw):
+    return json.loads(raw, object_pairs_hook=unique,
+                      parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+
+
+def stop(reason):
+    return {"continue": False, "stopReason": reason + "; Hook diagnostic, not an Agent report"}
+
+
+def check(profile, contents):
+    if profile == "syntax-check":
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                compile(contents[0], "candidate.py", "exec")
+        except SyntaxError:
+            return 1
+        return 0
+    if profile == "documentation-check":
+        text = contents[0].decode("utf-8")
+        return sum(heading not in text.splitlines() for heading in ("# Candidate", "## Usage", "## Checks"))
+    # 信頼済みの固定試験だけを実行し、要求値をパス・コマンドとして使わない。
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        namespace = runpy.run_path(str(ROOT / "test_candidate.py"))
+        case = namespace["CandidateTests"]
+        suite = unittest.TestSuite([case("test_focused")])
+        result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+    if result.errors or result.skipped or result.testsRun != 1:
+        raise ValueError("check unavailable")
+    return len(result.failures)
+
+
+def main():
+    supplied = os.environ.get("ISSUE_RUNNER_HOOK_CONTEXT")
+    if supplied is None:
+        while sys.stdin.buffer.read(65536):
+            pass
+        return {}
+    context = decode(supplied)
+    policy = context["hook_policy"]
+    if not isinstance(context.get("workspace_root"), str) or not Path(context["workspace_root"]).is_absolute():
+        raise ValueError("invalid workspace root")
+    workspace = Path(context["workspace_root"]).resolve(strict=True)
+    if not workspace.is_dir() or str(workspace) != context["workspace_root"]:
+        raise ValueError("invalid workspace root")
+    if (type(context.get("schema_version")) is not int or context["schema_version"] != 1
+            or context.get("cli") not in ("codex", "claude")
+            or not re.fullmatch(r"[^/#\s]+/[^/#\s]+#[1-9][0-9]*", context["issue"])
+            or str(uuid.UUID(context["request_id"])) != context["request_id"]
+            or not re.fullmatch(r"[0-9a-f]{64}", context["body_sha256"])
+            or set(policy) != {"profile", "max_continuations", "max_elapsed_seconds", "max_no_progress"}
+            or policy["profile"] not in PROFILES
+            or any(type(policy[key]) is not int or not low <= policy[key] <= high for key, low, high in (
+                ("max_continuations", 0, 10), ("max_elapsed_seconds", 1, 86400), ("max_no_progress", 1, 10)))
+            or type(context["started_at"]) not in (int, float) or not math.isfinite(context["started_at"])
+            or context["started_at"] <= 0 or type(context["started_monotonic_ns"]) is not int
+            or not 0 < context["started_monotonic_ns"] <= time.monotonic_ns()):
+        raise ValueError("invalid context")
+    fingerprint = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    path = Path(context["state_path"])
+    if not path.is_absolute():
+        raise ValueError("invalid state path")
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r+", encoding="utf-8") as state_file:
+        mode = os.fstat(state_file.fileno())
+        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid() or stat.S_IMODE(mode.st_mode) != 0o600:
+            raise ValueError("invalid state owner or permissions")
+        fcntl.flock(state_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = state_file.read(65537)
+        if len(previous) > 65536:
+            raise ValueError("state too large")
+        state = decode(previous)
+        if state is None:
+            state = dict(context=fingerprint, continuations=0, no_progress=0, score=None, digest=None, outcome="initial")
+        if (not isinstance(state, dict) or set(state) != {"context", "continuations", "no_progress", "score", "digest", "outcome"}
+                or state.get("context") != fingerprint
+                or type(state.get("continuations")) is not int or not 0 <= state["continuations"] <= policy["max_continuations"]
+                or type(state.get("no_progress")) is not int or not 0 <= state["no_progress"] <= policy["max_no_progress"]
+                or state.get("score") is not None and (type(state["score"]) is not int or state["score"] < 0)
+                or state.get("digest") is not None and not re.fullmatch(r"[0-9a-f]{64}", state["digest"])
+                or (state["score"] is None) != (state["digest"] is None)
+                or state.get("outcome") not in {"initial", "condition_met", "continue", "checking"} | TERMINAL
+                or state["outcome"] == "initial" and (state["continuations"] or state["no_progress"] or state["score"] is not None)
+                or state["outcome"] == "condition_met" and state["score"] != 0
+                or state["outcome"] == "continue" and (not state["continuations"] or state["score"] is None or state["score"] == 0)
+                or state["outcome"] == "continuation_limit" and state["continuations"] != policy["max_continuations"]
+                or state["outcome"] == "no_progress" and state["no_progress"] != policy["max_no_progress"]):
+            raise ValueError("state unavailable or interrupted")
+
+        def save():
+            payload = json.dumps(state, separators=(",", ":"))
+            state_file.seek(0)
+            state_file.truncate(0)  # 更新中断時に古い有効状態へ戻さない。
+            state_file.write(payload)
+            state_file.flush()
+            os.fsync(state_file.fileno())
+
+        def halt(reason):
+            state["outcome"] = reason
+            save()
+            return stop(reason)
+
+        if state["outcome"] in TERMINAL:
+            return stop(state["outcome"])
+        if state["outcome"] == "checking":
+            return halt("unavailable")
+        try:
+            if workspace != ROOT:
+                return halt("workspace_mismatch")
+            elapsed = (time.monotonic_ns() - context["started_monotonic_ns"]) / 1_000_000_000
+            if elapsed >= policy["max_elapsed_seconds"]:
+                return halt("elapsed_limit")
+            raw = sys.stdin.buffer.read(65537)
+            if len(raw) > 65536:
+                raise ValueError("input too large")
+            event = decode(raw)
+            if (not isinstance(event, dict) or event.get("hook_event_name") != "Stop"
+                    or type(event.get("stop_hook_active")) is not bool or not isinstance(event.get("cwd"), str)
+                    or not Path(event["cwd"]).is_absolute()):
+                raise ValueError("invalid input")
+            cwd = Path(event["cwd"]).resolve(strict=True)
+            # root配下の通常サブディレクトリだけを許可し、別checkout・worktreeは自動対応しない。
+            if not cwd.is_dir() or not cwd.is_relative_to(ROOT):
+                return halt("workspace_mismatch")
+            nested = cwd
+            while nested != ROOT:
+                if (nested / ".git").exists():
+                    return halt("workspace_mismatch")
+                nested = nested.parent
+            contents = []
+            for name in PROFILES[policy["profile"]]:
+                relative = (ROOT / name).resolve(strict=True).relative_to(ROOT)
+                directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    for component in relative.parts[:-1]:
+                        child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                        os.close(directory)
+                        directory = child
+                    descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                finally:
+                    os.close(directory)
+                with os.fdopen(descriptor, "rb") as source:
+                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                        raise ValueError("check input is not a regular file")
+                    content = source.read(131073)
+                if len(content) > 131072:
+                    raise ValueError("check input too large")
+                contents.append(content)
+            digest = hashlib.sha256(b"".join(hashlib.sha256(value).digest() for value in contents)).hexdigest()
+            old_score = state["score"]
+            # unittestは外部依存の不変性を証明できないので、純粋な二つの検査だけを再利用する。
+            if policy["profile"] in ("syntax-check", "documentation-check") and state["digest"] == digest and old_score is not None:
+                score = old_score
+            else:
+                state["outcome"] = "checking"
+                save()
+                score = check(policy["profile"], contents)
+            if type(score) is not int or score < 0:
+                raise ValueError("invalid check result")
+            state["digest"], state["score"] = digest, score
+            if (time.monotonic_ns() - context["started_monotonic_ns"]) / 1_000_000_000 >= policy["max_elapsed_seconds"]:
+                return halt("elapsed_limit")
+            if score == 0:
+                state["outcome"] = "condition_met"
+                save()
+                return {}
+            state["no_progress"] = state["no_progress"] + 1 if old_score is not None and old_score > 0 and score >= old_score else 0
+            if state["continuations"] >= policy["max_continuations"]:
+                return halt("continuation_limit")
+            if state["no_progress"] >= policy["max_no_progress"]:
+                return halt("no_progress")
+            state["continuations"] += 1
+            state["outcome"] = "continue"
+            save()  # 継続要求を返す前に計数する。通知やstop_hook_activeでリセットしない。
+            return {"decision": "block", "reason": "The approved " + policy["profile"] +
+                    " check failed. Fix only within the authorized scope, verify progress, and report honestly. "
+                    "Do not continue for permission, approval or external waits, UNKNOWN, or unchanged failures."}
+        except (Exception, SystemExit):
+            return halt("unavailable")
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+    except (Exception, SystemExit):
+        result = stop("Context, state or check unavailable; automatic continuation stopped")
+    print(json.dumps(result, ensure_ascii=False))
+'''
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 NUMBER = r"[1-9][0-9]{0,7}"
@@ -104,6 +339,7 @@ REPO = rf"({OWNER})/([A-Za-z0-9_.-]{{1,100}})"
 RAW_REPORT = re.compile(r'(?i)ISSUE_REPORT\s*:|["\\]+schema_version["\\]+\s*:')
 REPORT_PREFIX = "ISSUE_REPORT: "
 GH_STDERR_BYTE_LIMIT = 24_000
+GH_READBACK_DELAYS = (1, 2)
 CLI_STDERR_BYTE_LIMIT = 16_384
 SERVER_EVENT_BYTE_LIMIT = 65_536
 REPORT_MARKER = re.compile(r" {0,3}(?:>[ \t]*)*ISSUE_REPORT[ \t]*:", re.I)
@@ -365,14 +601,39 @@ def gh_failure(result, detail=""):
     return " / ".join(filter(None, (status, detail, "stderr " + gh_stderr(result.stderr))))
 
 
-def gh_json(*args):
+def transient_gh_read_failure(result):
+    """明示された一時的なHTTP・通信障害だけを、読戻しの再取得対象とする。"""
+    if isinstance(result, OSError):
+        return result.errno in (errno.ETIMEDOUT, errno.ECONNRESET, errno.ECONNREFUSED,
+                                errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EPIPE, socket.EAI_AGAIN)
+    if not isinstance(result, subprocess.TimeoutExpired) and result.returncode <= 0:
+        return False
+    raw = result.stderr or b""
+    if not isinstance(raw, bytes) or len(raw) > GH_STDERR_BYTE_LIMIT:
+        return False
+    codes = set(re.findall(rb"\bHTTP[ \t]+([1-5][0-9]{2})\b", raw))
+    if codes:
+        return codes <= {b"408", b"500", b"502", b"503", b"504"}
+    return isinstance(result, subprocess.TimeoutExpired) or bool(re.search(
+        rb"\b(?:connection reset by peer|connection refused|TLS handshake timeout|i/o timeout|"
+        rb"context deadline exceeded|temporary failure in name resolution|unexpected EOF)\b|: EOF(?:\r?\n|\Z)", raw))
+
+
+def gh_json(*args, retry_readback=False):
     """読取用ghの終了とオブジェクト応答を確認し、照合用に実行結果も返す。"""
-    try:
-        result = gh(*args)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Refused(gh_failure(exc)) from None
-    if result.returncode:
-        raise Refused(gh_failure(result))
+    attempts = len(GH_READBACK_DELAYS) + 1 if retry_readback else 1
+    for attempt in range(attempts):
+        try:
+            result = gh(*args)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            failure = exc
+        else:
+            if not result.returncode:
+                break
+            failure = result
+        if attempt + 1 == attempts or not transient_gh_read_failure(failure):
+            raise Refused(gh_failure(failure)) from None
+        time.sleep(GH_READBACK_DELAYS[attempt])
     try:
         row = json.loads(result.stdout, object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
         if not isinstance(row, dict):
@@ -409,7 +670,7 @@ def read_issue(target, number, *, for_post=False):
 def cli_env():
     """GitHubとGitの環境変数を除いた開発CLI用の環境を返す。"""
     return {key: value for key, value in os.environ.items()
-            if not key.startswith(("GH_", "GITHUB_", "GIT_"))}
+            if not key.startswith(("GH_", "GITHUB_", "GIT_")) and key != "ISSUE_RUNNER_HOOK_CONTEXT"}
 
 
 def cli_value(name, value):
@@ -1535,19 +1796,39 @@ def parse_args(argv):
                     description="Run an OPEN Issue body with a native CLI and post this run's response once.",
                     formatter_class=argparse.RawDescriptionHelpFormatter,
                     usage="%(prog)s ISSUE [--cli {codex,claude}] [--mode {review,implement}]\n"
-                          "             [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]\n"
-                          "             [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
+                          "             [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL] [--hooks {on,off}]\n"
+                          "             [--hook-policy JSON] [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
                           "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
                           "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
                           "             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
                           "             [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]\n"
+                          "       %(prog)s --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]\n"
+                          "             [--apply [--setup-plan SHA256]]\n"
                           "       %(prog)s -h | --help | --version",
                     epilog="Place display arguments after Runner arguments (the -- separator is optional).\n"
                            "  Codex: --color auto|always|never    Claude Code: --name NAME\n"
                            "Example: issue 'owner/repo#123' --cli claude --mode implement -- --name 'Implementation'\n"
                            "Outside Git, qualify the repository. --last uses the native path without updates; check the session.\n"
+                           "--hooks on/off overrides user-controllable Hooks for this run; omission passes no override.\n"
+                           "Off also affects other user-controllable Hooks; do not use it to disable required safety Hooks.\n"
+                           "Codex uses --enable/--disable hooks; Claude uses fixed --settings disableAllHooks JSON.\n"
+                           "Administrator policy, Hook trust and sandbox remain native; enabling is not proof of registration or execution.\n"
+                           "start/resume/update accept Boolean hooks; update omission inherits it. notify and server-wide overrides are forbidden.\n"
+                           "Finished STATE records requested hooks and hooks_effective:null when native effective state is unavailable.\n"
+                           "hooks_override_applied is omitted when application cannot be confirmed; false means no native CLI was launched.\n"
+                           "--hook-policy JSON requires --hooks on: profile, max_continuations (0..10), max_elapsed_seconds (1..86400), max_no_progress (1..10).\n"
+                           "Project Hooks enforce the limits; Runner passes fixed ISSUE_RUNNER_HOOK_CONTEXT and a private temporary state slot only.\n"
+                           "start/resume require hooks:true for hook_policy; update omission inherits, null clears, hooks:false clears it.\n"
+                           "Notify never changes or resets Hook policy. hook_policy_applied is null after launch, false only for confirmed non-launch; true is rejected.\n"
+                           "Hook policy stop reasons remain null; project Hooks retain terminal limits for the entire request.\n"
+                           "Stop Hook continuation stays inside the native CLI; Runner posts only its confirmed final response once.\n"
+                           "--init-hooks previews setup in the current directory for both CLIs; --apply explicitly applies it.\n"
+                           "Optional --setup-plan SHA256 requires --apply and matches a previous preview; base rechecks always run.\n"
+                           "Setup merges project Stop definitions only, preserves settings and custom profiles, and never grants trust.\n"
+                           "Unresolved blocked Hooks require matching hookPrompt and subsequent final output; confirmed same-round stops take precedence.\n"
                            "Runner messages use 🔗 + a type icon + [OWNER/REPO#NUMBER] + English; native CLI text stays in its original language.\n"
                            "Unsafe terminal output is hidden. Reports pass secret and UTF-8 checks, then are posted unchanged once and read back in full.\n"
+                           "Report readback retries transient GET failures up to 3 attempts with 1s/2s waits; posting is never retried.\n"
                            "Recognized operation authorization states are not credentials; passwords, tokens and authorization headers remain checked.\n"
                            "If validation stops, check the reason and session, then read the native CLI's saved conversation.\n"
                            "Quota notices show reported remaining usage and reset times; warnings occur at 20%, 10% and 0%.\n"
@@ -1602,11 +1883,15 @@ def parse_args(argv):
                            "Old fixed events drop by whole entries.\n"
                            "Runner-generated dates use the local time zone; GitHub API timestamps and native text are preserved.\n"
                            "Prepared requests are never replayed. For UNKNOWN, confirm actual termination before a resolved state record.\n"
-                           "No local persistent server state, model calls, automatic retries or work evaluation.")
+                           "No local persistent server state, model calls, automatic Agent retries or work evaluation.")
     parser.add_argument("issue", metavar="ISSUE", nargs="?", help="number, OWNER/REPO#NUMBER or GitHub Issue URL")
     parser.add_argument("--server", action="store_true", help="poll explicit GitHub requests in the foreground (Linux)")
+    parser.add_argument("--init-hooks", action="store_true", help="preview local project Hook setup without an Issue")
+    parser.add_argument("--setup-cli", choices=("codex", "claude", "both"), default="both", help="Hook setup targets (default: both)")
+    parser.add_argument("--apply", action="store_true", help="apply the reviewed Hook setup plan")
+    parser.add_argument("--setup-plan", metavar="SHA256", help="optional strict preview digest for --init-hooks --apply")
     parser.add_argument("--repo", help="server repository OWNER/REPO")
-    parser.add_argument("--work-root", help="server working directory (default: current directory)")
+    parser.add_argument("--work-root", help="server/setup project directory (default: current directory)")
     parser.add_argument("--max-running", type=int, default=1, help="server execution slots (default: 1)")
     parser.add_argument("--queue-policy", choices=("fifo", "ready-fifo"), default="fifo",
                         help="server runnable request ordering (default: fifo)")
@@ -1630,6 +1915,8 @@ def parse_args(argv):
     parser.add_argument("--mode", choices=("review", "implement"), default="review", help="work mode (default: review)")
     parser.add_argument("--model", metavar="MODEL", help="model ID or alias (default: native CLI settings)")
     parser.add_argument("--effort", metavar="LEVEL", help="reasoning effort (default: native CLI settings)")
+    parser.add_argument("--hooks", choices=("on", "off"), help="override user-controllable Hooks for this run (default: native CLI settings)")
+    parser.add_argument("--hook-policy", metavar="JSON", help="per-run verified Hook profile and finite limits (requires --hooks on)")
     updates = parser.add_mutually_exclusive_group()
     updates.add_argument("--accept-updates", action="store_true", default=None, help="accept Issue body updates on Linux (enabled by default)")
     updates.add_argument("--no-accept-updates", action="store_true", help="use the native CLI path without accepting updates")
@@ -1637,9 +1924,32 @@ def parse_args(argv):
     parser.add_argument("--version", action="version", version="Issue Runner " + VERSION)
     runner, native = split_cli_options(list(sys.argv[1:] if argv is None else argv), parser._option_string_actions)
     options = parser.parse_args(runner)
+    setup_flags = {"--init-hooks", "--setup-cli", "--apply", "--setup-plan"}
+    if options.init_hooks:
+        allowed = setup_flags | {"--work-root"}
+        if (not sys.platform.startswith("linux") or options.issue or native
+                or any(token.partition("=")[0] in parser._option_string_actions and token.partition("=")[0] not in allowed for token in runner)
+                or any(sum(token.partition("=")[0] == key for token in runner) > 1 for key in allowed)
+                or options.setup_plan is not None and not options.apply
+                or options.setup_plan is not None and not valid_sha256(options.setup_plan)):
+            raise Refused("Invalid Hooks setup arguments; --setup-plan SHA256 is optional and requires --apply")
+        return options
+    if any(token.partition("=")[0] in setup_flags for token in runner):
+        raise Refused("Hooks setup arguments require --init-hooks")
+    if sum(token.partition("=")[0] == "--hooks" for token in runner) > 1:
+        raise Refused("Specify --hooks only once")
+    if sum(token.partition("=")[0] == "--hook-policy" for token in runner) > 1:
+        raise Refused("Specify --hook-policy only once")
+    if options.hook_policy is not None:
+        try:
+            options.hook_policy = json.loads(options.hook_policy, object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
+            if options.hooks != "on" or not valid_hook_policy(options.hook_policy):
+                raise ValueError()
+        except (ValueError, TypeError, RecursionError):
+            raise Refused("Invalid Hook policy; requires --hooks on and a profile with finite integer limits") from None
     if options.server:
         if (options.issue or not options.repo or native or options.last or options.resume
-                or options.model or options.effort or options.accept_updates is not None or options.no_accept_updates
+                or options.model or options.effort or options.hooks is not None or options.hook_policy is not None or options.accept_updates is not None or options.no_accept_updates
                 or options.notify or options.request_id or options.body_sha256 or options.server_event_fd is not None
                 or options.max_running < 1 or options.poll_interval < 30
                 or any(n < 1 or n > 99999999 for n in options.exclude_issue)):
@@ -1685,16 +1995,407 @@ def parse_args(argv):
     options.updates_notice = options.last and not options.no_accept_updates
     if options.accept_updates and options.cli == "codex" and options.cli_args:
         raise Refused("Codex display arguments require --no-accept-updates")
-    if options.notify and (options.last or options.resume or options.model or options.effort or options.cli_args):
-        raise Refused("--notify does not accept resume, model or display arguments")
+    if options.notify and (options.last or options.resume or options.model or options.effort or options.hooks is not None or options.hook_policy is not None or options.cli_args):
+        raise Refused("--notify does not accept resume, model, Hooks or display arguments")
     return options
+
+
+def valid_hook_policy(value):
+    """プロジェクト識別子と上限だけを受け付け、実行コード・任意コマンドを渡さない。"""
+    return (isinstance(value, dict) and set(value) == {"profile", "max_continuations", "max_elapsed_seconds", "max_no_progress"}
+            and isinstance(value["profile"], str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", value["profile"]) is not None
+            and public_metadata(value["profile"])
+            and all(type(value[key]) is int and low <= value[key] <= high for key, low, high in (
+                ("max_continuations", 0, 10), ("max_elapsed_seconds", 1, 86400), ("max_no_progress", 1, 10))))
+
+
+def hook_environment(options):
+    """当回だけの固定コンテキストを渡し、呼出元からの古い設定は継承しない。"""
+    env = cli_env()
+    if getattr(options, "hook_policy", None) is not None:
+        context = getattr(options, "hook_context", None)
+        root = context.get("workspace_root") if isinstance(context, dict) else None
+        if (not isinstance(context, dict) or not valid_hook_policy(context.get("hook_policy"))
+                or not isinstance(root, str) or not Path(root).is_absolute()
+                or str(Path(root).resolve(strict=True)) != root or not Path(root).is_dir()):
+            raise Refused("Hook policy context unavailable")
+        if "started_at" not in context:
+            context.update(started_at=time.time(), started_monotonic_ns=time.monotonic_ns())
+        env["ISSUE_RUNNER_HOOK_CONTEXT"] = json.dumps(context, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    return env
+
+
+def hooks_arguments(cli, options):
+    """当回の明示指定だけを、標準CLIの固定引数へ変換する。"""
+    value = getattr(options, "hooks", None)
+    if value is None:
+        return []
+    if value not in ("on", "off"):
+        raise Refused("Invalid Hooks override")
+    if cli == "codex":
+        return ["--enable" if value == "on" else "--disable", "hooks"]
+    return ["--settings", '{"disableAllHooks":false}' if value == "on" else '{"disableAllHooks":true}']
+
+
+def hooks_record(options, item):
+    """要求と確実な未適用を記録し、公開されない設定の適用・実効状態は推定しない。"""
+    if getattr(options, "hooks", None) is None:
+        return {}
+    row = dict(hooks=options.hooks == "on", hooks_effective=None)
+    if not item.get("launch_started"):
+        row["hooks_override_applied"] = False
+    if getattr(options, "hook_policy", None) is not None:
+        row.update(hook_policy=options.hook_policy, hook_policy_applied=None if item.get("launch_started") else False,
+                   hook_policy_stop_reason=None)
+    return row
+
+
+def valid_hooks_record(row):
+    """要求値と確認済み付加情報を区別し、未確認の適用・停止理由を補わない。"""
+    keys = {"hooks", "hooks_override_applied", "hooks_effective"}
+    if row.keys() & keys and (type(row.get("hooks")) is not bool
+            or "hooks_override_applied" in row and type(row["hooks_override_applied"]) is not bool
+            or "hooks_effective" in row and row["hooks_effective"] is not None and type(row["hooks_effective"]) is not bool):
+        return False
+    if "hook_policy" in row:
+        if row["hook_policy"] is None:
+            if row.get("state") not in ("updated", "rejected"):
+                return False
+        elif (not valid_hook_policy(row["hook_policy"])
+              or row.get("state") != "rejected" and row.get("hooks") is not True):
+            return False
+    if "hook_policy_applied" in row:
+        applied = row["hook_policy_applied"]
+        if not valid_hook_policy(row.get("hook_policy")) or applied is not None and applied is not False:
+            return False
+        unlaunched = (row.get("launched") is False or row.get("hooks_override_applied") is False
+                      or row.get("end_reason") == "not_started")
+        if ("launched" in row and (type(row["launched"]) is not bool
+                or row["launched"] and unlaunched or (applied is False) == row["launched"])
+                or "launched" not in row and (applied is False) != unlaunched
+                or unlaunched and (row.get("end_reason") not in (None, "not_started")
+                                   or row.get("hooks_override_applied") not in (None, False))):
+            return False
+    if "hook_policy_stop_reason" in row and (not valid_hook_policy(row.get("hook_policy")) or row["hook_policy_stop_reason"] is not None):
+        return False
+    return True
+
+
+def hook_setup_entry(root, relative):
+    """設定対象を追跡せずに読取り、所有者・種類・権限と照合用の基点を返す。"""
+    path = root / relative
+    parents, directories = [], [root]
+    for component in Path(relative).parent.parts:
+        directories.append(directories[-1] / component)
+    for directory in directories:
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            parents.append(None)
+            continue
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
+                or info.st_mode & 0o500 != 0o500):
+            raise Refused("Unsafe Hooks setup directory; require an owned, non-shared real directory")
+        parents.append((info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid))
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return dict(path=relative, raw=None, attributes={}, base=None, parents=parents)
+    with os.fdopen(descriptor, "rb") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or info.st_mode & 0o022 or not info.st_mode & 0o400 or info.st_size > 1_048_576):
+            raise Refused("Unsafe Hooks setup file; check owner, permissions, links and size")
+        raw = source.read(1_048_577)
+        attributes = {key: os.getxattr(source.fileno(), key) for key in os.listxattr(source.fileno())}
+        if len(raw) > 1_048_576 or sum(len(value) for value in attributes.values()) > 65_536:
+            raise Refused("Hooks setup file metadata exceeds the supported size")
+        after = os.fstat(source.fileno())
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_nlink,
+                                  value.st_size, value.st_mtime_ns, value.st_ctime_ns, value.st_gid)
+        if identity(info) != identity(after) or path.lstat().st_ino != info.st_ino:
+            raise Refused("Hooks setup source changed while reading")
+    base = dict(identity=identity(info), sha256=hashlib.sha256(raw).hexdigest(),
+                attributes={key: hashlib.sha256(value).hexdigest() for key, value in attributes.items()})
+    return dict(path=relative, raw=raw, attributes=attributes, base=base, parents=parents)
+
+
+def hook_setup_script_valid(raw):
+    """有限制御本体を保持し、信頼済みのprofileと検査関数だけの変更を許容する。"""
+    try:
+        tree = ast.parse(raw.decode("utf-8"))
+        profiles = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "PROFILES"]
+        checks = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"]
+        canonical_check = next(node for node in ast.parse(HOOK_PROGRAM).body if isinstance(node, ast.FunctionDef) and node.name == "check")
+        if (len(profiles) != 1 or len(checks) != 1 or checks[0].decorator_list
+                or ast.dump(checks[0].args) != ast.dump(canonical_check.args)):
+            return False
+        values = ast.literal_eval(profiles[0].value)
+        if not isinstance(values, dict) or not values:
+            return False
+        for key, paths in values.items():
+            if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", key)
+                    or not public_metadata(key) or not isinstance(paths, (list, tuple)) or not paths):
+                return False
+            if any(not isinstance(value, str) or not value or has_control(value) or Path(value).is_absolute()
+                   or ".." in Path(value).parts for value in paths):
+                return False
+        def core(module):
+            return ast.dump(ast.Module(body=[node for node in module.body if not (
+                isinstance(node, ast.FunctionDef) and node.name == "check" or
+                isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "PROFILES"
+                                                    for target in node.targets))], type_ignores=[]))
+        return core(tree) == core(ast.parse(HOOK_PROGRAM))
+    except (ValueError, TypeError, SyntaxError, UnicodeError, RecursionError):
+        return False
+
+
+def hook_setup_settings(raw, command, script):
+    """Stop定義だけを統合し、他の設定値や一致済みの定義を変更しない。"""
+    original = {} if raw is None else json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json,
+                                                parse_constant=invalid_json_constant)
+    if not isinstance(original, dict):
+        raise Refused("Hooks settings must be a JSON object")
+    result = copy.deepcopy(original)
+    hooks = result.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise Refused("Invalid Hooks settings object")
+    rules = hooks.setdefault("Stop", [])
+    if not isinstance(rules, list):
+        raise Refused("Invalid Stop Hooks settings")
+    matches = 0
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("hooks"), list):
+            raise Refused("Invalid Stop Hook rule")
+        for handler in rule["hooks"]:
+            if not isinstance(handler, dict):
+                raise Refused("Invalid Stop Hook handler")
+            value = handler.get("command", "")
+            if not isinstance(value, str):
+                raise Refused("Invalid Stop Hook command")
+            try:
+                args = shlex.split(value)
+            except ValueError:
+                raise Refused("Invalid Stop Hook command quoting") from None
+            if str(script) in value or "/scripts/stop_once.py" in value:
+                normalized = (len(args) in (2, 3) and args[-1] == str(script)
+                              and (args[0] == "python3" or Path(args[0]).resolve() == Path(sys.executable).resolve())
+                              and args[1:-1] in ([], ["-B"]))
+                if not normalized or handler.get("type") != "command":
+                    raise Refused("Conflicting existing Stop Hook reference; review it before setup")
+                if set(rule) - {"hooks", "matcher"} or rule.get("matcher", "") not in ("", "*"):
+                    raise Refused("Unsupported Stop Hook rule attributes or matcher; no settings changed")
+                allowed = {"type", "command", "timeout", "async", "statusMessage"}
+                extra = set(handler) - allowed
+                if extra:
+                    known = extra & {"args", "shell", "asyncRewake", "onFailure", "if", "once", "commandWindows", "additionalContextLimit"}
+                    raise Refused("Unsupported Stop Hook execution attributes: " + (", ".join(sorted(known)) if known else "unknown field")
+                                  + "; no settings changed")
+                if "timeout" in handler and (type(handler["timeout"]) is not int or not 0 < handler["timeout"] <= 2**53 - 1):
+                    raise Refused("Invalid Stop Hook timeout; require integer seconds from 1 to 9007199254740991; no settings changed")
+                if "async" in handler and handler["async"] is not False:
+                    raise Refused("Invalid Stop Hook async; only synchronous execution is supported; no settings changed")
+                if "statusMessage" in handler and not isinstance(handler["statusMessage"], str):
+                    raise Refused("Invalid Stop Hook statusMessage; require a string; no settings changed")
+                matches += 1
+    if matches > 1:
+        raise Refused("Duplicate existing Stop Hook references; no automatic deletion")
+    if not matches:
+        rules.append(dict(hooks=[dict(type="command", command=command, timeout=15)]))
+    if result == original and raw is not None:
+        return raw
+    payload = (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    if len(payload) > 1_048_576:
+        raise Refused("Merged Hooks settings exceed the supported size; no files changed")
+    return payload
+
+
+def hook_setup_plan(options, root):
+    """CLI版とプロジェクト設定だけを確認し、永続ファイルなしで適用基点を作る。"""
+    selected = ("codex", "claude") if options.setup_cli == "both" else (options.setup_cli,)
+    versions = {}
+    for cli in selected:
+        executable = shutil.which(cli)
+        if not executable:
+            raise Refused("Selected native CLI not found: " + cli)
+        result = run([executable, "--version"], cwd=root, env={**cli_env(), "DISABLE_AUTOUPDATER": "1"}, timeout=10)
+        pattern = (rb"codex-cli ([0-9]+)\.([0-9]+)\.([0-9]+)(?:-[A-Za-z0-9.-]+)?" if cli == "codex" else
+                   rb"([0-9]+)\.([0-9]+)\.([0-9]+) \(Claude Code\)")
+        match = re.fullmatch(pattern, result.stdout.strip()) if len(result.stdout) < 1024 else None
+        minimum = (0, 178, 0) if cli == "codex" else (2, 1, 346)
+        if result.returncode or not match or tuple(map(int, match.groups())) < minimum:
+            raise Refused("Cannot confirm a supported Hooks CLI version: " + cli)
+        versions[cli] = dict(path=str(Path(executable).resolve()), version=".".join(value.decode() for value in match.groups()))
+    script = root / "scripts/stop_once.py"
+    command = shlex.join([sys.executable, "-B", str(script)])
+    entries = [hook_setup_entry(root, "scripts/stop_once.py")]
+    if entries[0]["raw"] is not None and not hook_setup_script_valid(entries[0]["raw"]):
+        raise Refused("Existing Stop script differs from controller " + VERSION + "; existing SHA-256 "
+                      + hashlib.sha256(entries[0]["raw"]).hexdigest() + "; distributed SHA-256 "
+                      + hashlib.sha256(HOOK_PROGRAM.encode()).hexdigest() + "; review/backup and regenerate explicitly; no overwrite")
+    entries[0]["after"] = entries[0]["raw"] if entries[0]["raw"] is not None else HOOK_PROGRAM.encode("utf-8")
+    watched = []
+    for cli in selected:
+        relative = ".codex/hooks.json" if cli == "codex" else ".claude/settings.json"
+        entry = hook_setup_entry(root, relative)
+        entry["after"] = hook_setup_settings(entry["raw"], command, script)
+        entries.append(entry)
+        extra = hook_setup_entry(root, ".codex/config.toml" if cli == "codex" else ".claude/settings.local.json")
+        watched.append(extra)
+        if extra["raw"] is not None:
+            if cli == "codex":
+                import tomllib
+                data = tomllib.loads(extra["raw"].decode("utf-8"))
+            else:
+                data = json.loads(extra["raw"].decode("utf-8"), object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
+            if not isinstance(data, dict):
+                raise Refused("Invalid higher-priority or inline project settings")
+            def references(value):
+                if isinstance(value, str):
+                    return str(script) in value or "/scripts/stop_once.py" in value
+                if isinstance(value, dict):
+                    return any(references(item) for item in value.values())
+                return isinstance(value, list) and any(references(item) for item in value)
+            if references(data.get("hooks", {})):
+                raise Refused("Existing inline/local Stop Hook reference requires manual reconciliation")
+    facts = dict(root=str(root), cli=versions, entries=[dict(path=e["path"], base=e["base"], parents=e["parents"],
+                   after=hashlib.sha256(e["after"]).hexdigest() if "after" in e else None) for e in (*entries, *watched)])
+    digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return dict(root=root, entries=entries, watched=watched, versions=versions, command=command, digest=digest)
+
+
+def write_hook_setup_entry(root, entry):
+    """一ファイル単位で基点を再照合し、設定値・権限・拡張属性を保持して置換する。"""
+    path = root / entry["path"]
+    for directory in reversed(path.parents):
+        if directory != root and directory.is_relative_to(root) and not directory.exists():
+            directory.mkdir(mode=0o700)
+    current = hook_setup_entry(root, entry["path"])
+    if (current["base"] != entry["base"] or any(old is not None and old != new
+            for old, new in zip(entry["parents"], current["parents"]))):
+        raise Refused("Hooks setup base changed before writing; preview again")
+    descriptor, temporary = tempfile.mkstemp(prefix=".issue-hooks-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(entry["after"])
+            output.flush()
+            attributes = entry["attributes"]
+            if entry["base"] is not None:
+                if os.fstat(output.fileno()).st_gid != entry["base"]["identity"][-1]:
+                    os.fchown(output.fileno(), -1, entry["base"]["identity"][-1])
+                for key in os.listxattr(output.fileno()):
+                    if key not in attributes:
+                        os.removexattr(output.fileno(), key)
+                for key, value in attributes.items():
+                    os.setxattr(output.fileno(), key, value)
+            os.fchmod(output.fileno(), stat.S_IMODE(entry["base"]["identity"][2]) if entry["base"] else 0o600)
+            if entry["base"] is not None and {key: os.getxattr(output.fileno(), key) for key in os.listxattr(output.fileno())} != attributes:
+                raise Refused("Cannot preserve existing Hooks settings permissions/attributes")
+            os.fsync(output.fileno())
+        if hook_setup_entry(root, entry["path"])["base"] != entry["base"]:
+            raise Refused("Hooks setup source changed during staging; preview again")
+        if entry["base"] is None:
+            os.link(temporary, path, follow_symlinks=False)
+            os.unlink(temporary)
+        else:
+            os.replace(temporary, path)
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        if hook_setup_entry(root, entry["path"])["raw"] != entry["after"]:
+            raise Refused("Hooks setup readback mismatch; check current files")
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def run_hook_setup(options):
+    """当回の基点を照合して明示適用し、信頼付与や稼働プロセスの操作は行わない。"""
+    import fcntl
+    root = Path(options.work_root or Path.cwd()).expanduser().resolve(strict=True)
+    if not root.is_dir():
+        raise Refused("Hooks setup requires an existing project root directory")
+    guard = None
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("Another Hooks setup owns this project") from None
+        if shutil.which("git"):
+            current = git(root, "rev-parse", "--show-toplevel")
+            if not current.returncode:
+                if Path(current.stdout.decode().strip()).resolve() != root:
+                    raise Refused("Specify the Git project root for Hooks setup")
+                origin = git(root, "remote", "get-url", "origin")
+                try:
+                    repo = origin_repo(origin.stdout.decode().strip()) if not origin.returncode else None
+                except ValueError:
+                    repo = None
+                if repo is not None:
+                    guard = socket.socket(socket.AF_UNIX)
+                    identity = json.dumps([os.getuid(), repo]).encode()
+                    try:
+                        guard.bind(b"\0issue-runner-server-" + hashlib.sha256(identity).hexdigest().encode())
+                    except OSError:
+                        raise Refused("A server or setup owns this repository; finish all runs first") from None
+        plan = hook_setup_plan(options, root)
+        runner_line("Hooks setup: project " + str(root), issue="runner")
+        for cli, version in plan["versions"].items():
+            runner_line("Hooks setup CLI: " + cli + " " + version["version"], issue="runner")
+        runner_line("Project settings only; stop all Runners/native sessions before apply. Trust and managed settings remain native.", "⚠️", issue="runner")
+        for entry in plan["entries"]:
+            status = "unchanged" if entry["raw"] == entry["after"] else "create" if entry["raw"] is None else "merge"
+            runner_line("Hooks setup " + status + ": " + entry["path"] + " / before " + (entry["base"]["sha256"] if entry["base"] else "absent")
+                        + " / after " + hashlib.sha256(entry["after"]).hexdigest(), issue="runner")
+        runner_line("Distributed Hook controller: " + VERSION + " / SHA-256 " + hashlib.sha256(HOOK_PROGRAM.encode()).hexdigest(), issue="runner")
+        runner_line("Stop Hook: " + json.dumps(dict(type="command", command=plan["command"], timeout=15), ensure_ascii=False), issue="runner")
+        runner_line("Setup plan SHA-256: " + plan["digest"], issue="runner")
+        if not options.apply:
+            args = [str(Path(__file__).resolve()), "--init-hooks", "--apply"]
+            if options.work_root is not None:
+                args += ["--work-root", str(root)]
+            if options.setup_cli != "both":
+                args += ["--setup-cli", options.setup_cli]
+            runner_line("Apply after review: " + shlex.join(args), issue="runner")
+            runner_line("Finished: Hooks setup | ✅ Preview only; no files changed", "🏁", issue="runner")
+            return 0
+        if options.setup_plan is not None and options.setup_plan != plan["digest"]:
+            raise Refused("Hooks setup preview no longer matches; preview again, no automatic overwrite")
+        if any(entry["raw"] != entry["after"] for entry in plan["entries"]):
+            for entry in plan["entries"]:
+                if entry["raw"] == entry["after"]:
+                    continue
+                if entry["base"] is not None and not entry["base"]["identity"][2] & 0o200:
+                    raise Refused("Hooks setup target is read-only; permissions were not changed")
+                for directory in (root, *[p for p in (root / entry["path"]).parents if p != root and p.is_relative_to(root)]):
+                    if directory.exists() and not directory.stat().st_mode & 0o200:
+                        raise Refused("Hooks setup directory is read-only; permissions were not changed")
+        for entry in (*plan["entries"], *plan["watched"]):
+            current = hook_setup_entry(root, entry["path"])
+            if current["base"] != entry["base"] or current["parents"] != entry["parents"]:
+                raise Refused("Hooks setup changed after preview; no files were applied")
+        for entry in plan["entries"]:
+            if entry["raw"] != entry["after"]:
+                options.setup_changed = True
+                write_hook_setup_entry(root, entry)
+        runner_line("Finished: Hooks setup | ✅ Applied and verified; Hook trust/effective policy remain unconfirmed", "🏁", issue="runner")
+        runner_line("Review the script and definitions; use native /hooks and workspace trust before execution. Keep original settings for rollback.", issue="runner")
+        return 0
+    finally:
+        if guard is not None:
+            guard.close()
+        os.close(root_fd)
+
 
 
 def codex_command(executable, options, target, final_path):
     """Codexの標準権限と新規・直近・明示再開を指定する。"""
     policy = "read-only" if options.mode == "review" else "workspace-write"
     args = [executable, "--sandbox", policy, "--ask-for-approval", "never", "-C", target.root,
-            "exec", *options.cli_args]
+            *hooks_arguments("codex", options), "exec", *options.cli_args]
     if options.last or options.resume:
         args.append("resume")
         if options.last:
@@ -1711,7 +2412,7 @@ def codex_command(executable, options, target, final_path):
 
 def claude_command(executable, options):
     """Claudeの標準権限と現在ディレクトリの継続・明示再開を指定する。"""
-    args = [executable, "--print", "--verbose", "--input-format", "text", "--output-format", "stream-json"]
+    args = [executable, *hooks_arguments("claude", options), "--print", "--verbose", "--input-format", "text", "--output-format", "stream-json"]
     args += (["--permission-mode", "plan", "--disallowed-tools", "ExitPlanMode"]
              if options.mode == "review" else ["--permission-mode", "dontAsk"])
     args += ["--permission-prompts", "none"]
@@ -1776,6 +2477,9 @@ def handle_event(item, event, options):
                 raise Refused("Claude Code final response and start session ID mismatch")
             if item["response_valid"]:
                 collect_token_usage(item, "claude", event)
+            if type(event.get("num_turns")) is int and event["num_turns"] == 0:
+                item["response_valid"] = False
+                item["event_failure"] = "No Agent turn reported (Hook or control output)"
             subtype, is_error = event.get("subtype"), event.get("is_error")
             result = event.get("result")
             if (not isinstance(result, str) or not isinstance(subtype, str) or type(is_error) is not bool
@@ -1935,7 +2639,7 @@ def execute_cli(options, item, target, args, prompt, final_path):
         stdin.seek(0)
         item["launch_started"] = True
         try:
-            proc = subprocess.Popen(args, cwd=target.root, env=cli_env(), stdin=stdin,
+            proc = subprocess.Popen(args, cwd=target.root, env=hook_environment(options), stdin=stdin,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     start_new_session=True)
             server_display_event(options, "started")
@@ -1996,8 +2700,101 @@ def execute_cli(options, item, target, args, prompt, final_path):
             raise Refused("Missing current final response")
 
 
+def codex_hook_prompts(rows, completed_rows):
+    """同期Stop判定の開始・終了と継続項目を照合し、停止優先と欠落を区別する。"""
+    rounds, starts, completions, bindings, live_order = [], set(), {}, {}, []
+    live_seen = set()
+
+    def finish():
+        if starts and starts != completions.keys():
+            raise Refused("Codex Stop Hook completion unconfirmed")
+        blocked = {key for key, status in completions.items() if status == "blocked"}
+        result = None
+        if blocked:
+            if "stopped" in completions.values():
+                if not starts:
+                    raise Refused("Cannot verify Codex Stop Hook stop precedence")
+            else:
+                result = len(rounds)
+                rounds.append((blocked, len(live_order)))
+        starts.clear()
+        completions.clear()
+        return result
+
+    for row in rows:
+        if row.get("type") == "agentMessage" and row.get("delivery") == "async":
+            continue
+        if row.get("method") in ("hook/started", "hook/completed"):
+            params = row.get("params")
+            run = params.get("run") if isinstance(params, dict) else None
+            if (not isinstance(run, dict) or run.get("eventName") != "stop" or run.get("executionMode") != "sync"
+                    or run.get("scope") != "turn" or not isinstance(run.get("id"), str) or not run["id"]):
+                raise Refused("Invalid Codex Stop Hook evidence")
+            if row["method"] == "hook/started":
+                if run.get("status") != "running":
+                    raise Refused("Invalid Codex Stop Hook start status")
+                if run["id"] in completions:
+                    raise Refused("Codex Stop Hook restarted before a verified item boundary")
+                starts.add(run["id"])
+            else:
+                status = run.get("status")
+                if (run["id"] not in starts or status not in ("completed", "failed", "blocked", "stopped")
+                        or run["id"] in completions and completions[run["id"]] != status):
+                    raise Refused("Missing start or conflicting Codex Stop Hook completion")
+                completions[run["id"]] = status
+        else:
+            observed = bool(starts or completions)
+            position = finish()
+            if row.get("type") == "hookPrompt":
+                identifier = row.get("id")
+                if not isinstance(identifier, str) or not identifier:
+                    raise Refused("Invalid Codex Hook continuation item ID")
+                if identifier not in bindings:
+                    bindings[identifier] = position
+                elif observed and bindings[identifier] != position:
+                    raise Refused("Conflicting Codex Hook continuation boundary")
+            if row.get("type") in ("agentMessage", "hookPrompt") and row["id"] not in live_seen:
+                live_seen.add(row["id"])
+                live_order.append(row["id"])
+    finish()
+    prompts, orders = {}, []
+    for sequence in (rows, completed_rows):
+        order = []
+        for row in sequence:
+            if row.get("type") != "hookPrompt":
+                continue
+            identifier, fragments = row.get("id"), row.get("fragments")
+            if (not isinstance(identifier, str) or not identifier or not isinstance(fragments, list) or not fragments
+                    or any(not isinstance(fragment, dict) or not isinstance(fragment.get("text"), str)
+                           or not isinstance(fragment.get("hookRunId"), str) or not fragment["hookRunId"] for fragment in fragments)):
+                raise Refused("Invalid Codex Hook continuation item")
+            if identifier in prompts and prompts[identifier] != fragments:
+                raise Refused("Conflicting Codex Hook continuation records")
+            prompts[identifier] = fragments
+            if identifier not in order:
+                order.append(identifier)
+        orders.append(order)
+    common = set(orders[0]) & set(orders[1])
+    if [key for key in orders[0] if key in common] != [key for key in orders[1] if key in common]:
+        raise Refused("Conflicting Codex Hook continuation order")
+    order = next((order for order in orders if set(order) == prompts.keys()), None)
+    if order is None or len(order) != len(rounds):
+        raise Refused("Codex Stop Hook continuation unconfirmed")
+    relations = []
+    for position, identifier in enumerate(order):
+        blocked, offset = rounds[position]
+        if ({fragment["hookRunId"] for fragment in prompts[identifier]} != blocked
+                or identifier in bindings and bindings[identifier] != position):
+            raise Refused("Codex Stop Hook and continuation item mismatch")
+        if offset:
+            relations.append((live_order[offset - 1], identifier))
+        if offset < len(live_order) and live_order[offset] != identifier:
+            relations.append((identifier, live_order[offset]))
+    return prompts, relations
+
+
 def codex_final(rows, completed_rows=()):
-    """当回turnの通常配送の最終項目を、同じitem IDの記録と照合して返す。"""
+    """同一turnの項目を照合し、確認済みStop Hook継続前の応答だけを除外する。"""
     if not isinstance(rows, (list, tuple)) or not isinstance(completed_rows, (list, tuple)):
         raise Refused("Invalid Codex completion items")
     items = {}
@@ -2015,8 +2812,48 @@ def codex_final(rows, completed_rows=()):
         if identifier in items and items[identifier] != identity:
             raise Refused("Conflicting records for the same Codex response item")
         items[identifier] = identity
+    prompts, relations = codex_hook_prompts(rows, completed_rows)
+    if prompts.keys() & items.keys():
+        raise Refused("Conflicting Codex response and Hook item IDs")
+    # 両列とStop境界の前後関係を統合し、項目の出現順だけで最終応答を選ばない。
+    successors = {identifier: set() for identifier in (*items, *prompts)}
+    predecessors = {identifier: set() for identifier in successors}
+    for sequence in (rows, completed_rows):
+        order, seen = [], set()
+        for row in sequence:
+            if (row.get("type") == "hookPrompt" or row.get("type") == "agentMessage" and row.get("delivery") is None) and row["id"] not in seen:
+                seen.add(row["id"])
+                order.append(row["id"])
+        relations.extend(zip(order, order[1:]))
+    for before, after in relations:
+        if before == after:
+            continue
+        successors[before].add(after)
+        predecessors[after].add(before)
+    incoming = {identifier: len(values) for identifier, values in predecessors.items()}
+    ready = deque(identifier for identifier, count in incoming.items() if not count)
+    checked = 0
+    while ready:
+        checked += 1
+        for identifier in successors[ready.popleft()]:
+            incoming[identifier] -= 1
+            if not incoming[identifier]:
+                ready.append(identifier)
+    if checked != len(incoming):
+        raise Refused("Conflicting Codex live and completion item order")
+
+    def ancestors(identifiers):
+        found, pending = set(), list(identifiers)
+        while pending:
+            for identifier in predecessors[pending.pop()]:
+                if identifier not in found:
+                    found.add(identifier)
+                    pending.append(identifier)
+        return found
+
+    obsolete = ancestors(prompts)
     regular = [(identifier, text, phase) for identifier, (text, phase, delivery) in items.items()
-               if delivery is None]
+               if delivery is None and identifier not in obsolete]
     if any(delivery not in (None, "async") for _, _, delivery in items.values()):
         raise Refused("Cannot verify Codex response delivery")
     finals = [(identifier, text) for identifier, text, phase in regular if phase == "final_answer"]
@@ -2024,6 +2861,8 @@ def codex_final(rows, completed_rows=()):
         finals = [(identifier, text) for identifier, text, phase in regular if phase is None]
     if len(finals) != 1 or not finals[0][1].strip():
         raise Refused("Cannot uniquely identify the Codex final response")
+    if not prompts.keys() <= ancestors((finals[0][0],)):
+        raise Refused("Codex final response after Hook continuation unconfirmed")
     completed = [row for row in completed_rows if row.get("type") == "agentMessage"]
     if completed and not any(row["id"] == finals[0][0] for row in completed):
         raise Refused("Codex final response and completion summary mismatch")
@@ -2309,6 +3148,7 @@ def execute_updates(options, item, target, executable, source):
 
     def response(connection, status, receipt=None):
         server_display_event(options, "notify_" + status, receipt=receipt)
+        tickets.pop(connection, None)
         try:
             connection.sendall(json.dumps(dict(run=run_id, status=status)).encode() + b"\n")
         except OSError:
@@ -2336,15 +3176,19 @@ def execute_updates(options, item, target, executable, source):
             stderr.append(read_cli_stderr(proc.stderr))
 
     try:
-        args = ([executable, "app-server", "--stdio"] if options.cli == "codex"
+        args = ([executable, *hooks_arguments("codex", options), "app-server", "--stdio"] if options.cli == "codex"
                 else claude_command(executable, options))
         if options.cli == "claude":
             args[args.index("text")] = "stream-json"
             args.append("--replay-user-messages")
         init_usage(item, options, args)
         item["launch_started"] = True
-        proc = subprocess.Popen(args, cwd=target.root, env=cli_env(), stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            proc = subprocess.Popen(args, cwd=target.root, env=hook_environment(options), stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        except (OSError, Refused):
+            item["launch_started"] = False
+            raise
         server_display_event(options, "started")
         reader = threading.Thread(target=consume_stderr, daemon=True)
         reader.start()
@@ -2385,11 +3229,18 @@ def execute_updates(options, item, target, executable, source):
                         selector.register(connection, selectors.EVENT_READ, b"")
                         clients.append(connection)
                     except (OSError, Refused):
+                        tickets.pop(connection, None)
                         connection.close()
                     continue
                 if isinstance(key.data, bytes):
                     connection = key.fileobj
-                    chunk = connection.recv(65536)
+                    try:
+                        chunk = connection.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        # CLIへ渡す前の通知接続切断は、その接続だけを閉じる。
+                        chunk = b""
                     data = key.data + chunk
                     if chunk and b"\n" not in data:
                         selector.modify(connection, selectors.EVENT_READ, data)
@@ -2531,6 +3382,15 @@ def execute_updates(options, item, target, executable, source):
                         if method == "account/rateLimits/updated":
                             display_rate_limits(item, options.cli, params.get("rateLimits"), issue=issue)
                         metrics.observe(event, sid, turn_id)
+                        if method in ("hook/started", "hook/completed") and params.get("threadId") == sid and sid is not None:
+                            run = params.get("run")
+                            if isinstance(run, dict) and run.get("eventName") == "stop" and run.get("executionMode") != "async":
+                                if (turn_id is None or params.get("turnId") != turn_id or closing
+                                        or run.get("executionMode") != "sync" or run.get("scope") != "turn"
+                                        or not isinstance(run.get("id"), str) or not run["id"]):
+                                    raise Refused("Codex Stop Hook continuation does not match the active turn")
+                                candidates.append(dict(method=method, params=dict(threadId=params["threadId"], turnId=params["turnId"],
+                                                  run={key: run.get(key) for key in ("id", "eventName", "executionMode", "scope", "status")})))
                         if (method == "thread/tokenUsage/updated" and sid is not None and turn_id is not None
                                 and params.get("threadId") == sid and params.get("turnId") == turn_id):
                             collect_token_usage(item, "codex", event, metadata=metrics.metadata(turn_id))
@@ -2564,7 +3424,9 @@ def execute_updates(options, item, target, executable, source):
                             emit("Started: Codex command", params["item"].get("command"), "33", icon="🚀", issue=issue)
                         if method == "item/completed":
                             row = params["item"]
-                            if row.get("type") == "agentMessage":
+                            if closing and row.get("type") == "hookPrompt":
+                                raise Refused("Codex Hook continuation after turn completion")
+                            if row.get("type") in ("agentMessage", "hookPrompt"):
                                 candidates.append(row)
                             elif row.get("type") == "commandExecution":
                                 code = row.get("exitCode")
@@ -2692,6 +3554,8 @@ def execute_updates(options, item, target, executable, source):
                                 continue
                             collect_token_usage(item, "claude", event)
                             shut_reception()
+                            if not failed and type(event.get("num_turns")) is int and event["num_turns"] == 0:
+                                raise Refused("Claude Code returned no Agent turn; Hook or control output is not a final report")
                             if failed:
                                 note_usage_limit(item, "claude", event, failed=event.get("is_error") is True or
                                                  isinstance(event.get("subtype"), str) and event["subtype"].startswith("error"))
@@ -2764,7 +3628,8 @@ def read_posted_comment(target, number, url, body, *, fetch=None):
         raise Refused("Invalid receipt URL")
     identifier = int(url.rsplit("-", 1)[1])
     row, result = ((fetch(identifier), None) if fetch else gh_json(
-        "api", "--hostname", "github.com", "--method", "GET", f"repos/{target.repo}/issues/comments/{identifier}"))
+        "api", "--hostname", "github.com", "--method", "GET", f"repos/{target.repo}/issues/comments/{identifier}",
+        retry_readback=True))
     if (not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != identifier or row.get("html_url") != url
             or row.get("body") != body or not isinstance(row.get("issue_url"), str)
             or row["issue_url"].lower() != f"https://api.github.com/repos/{target.repo}/issues/{number}"):
@@ -2940,6 +3805,7 @@ def server_display_event(options, event, item=None, outcome=None, *, receipt=Non
                    posting=posting if posting in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN) else UNKNOWN,
                    launched=bool(item.get("launch_started")), valid=not bool(item.get("report_error")), exit=outcome)
         if event == "ended":
+            row.update(hooks_record(options, item))
             row.update(end_evidence(item))
             row["usage"] = usage_record(item, getattr(options, "cli", None))
             limits = rate_limits_record(item, getattr(options, "cli", None))
@@ -3176,7 +4042,7 @@ def server_request(text, repo, number):
     action = row.get("action")
     if action in ("start", "resume"):
         required = common | {"body_sha256", "cli", "mode"} | ({"session_id"} if action == "resume" else set())
-        allowed = required | {"model", "effort", "exclusive_with", "depends_on"}
+        allowed = required | {"model", "effort", "exclusive_with", "depends_on", "hooks", "hook_policy"}
         exclusive_issues(row)
         dependency_conditions(row)
         if row.get("cli") not in LABELS or row.get("mode") not in ("review", "implement"):
@@ -3190,7 +4056,7 @@ def server_request(text, repo, number):
         if action == "update":
             required |= {"exclusive_with"}
             exclusive_issues(row)
-        allowed = required | ({"model", "effort", "depends_on"} if action == "update" else set())
+        allowed = required | ({"model", "effort", "depends_on", "hooks", "hook_policy"} if action == "update" else set())
         if action == "update":
             dependency_conditions(row)
         row["target_request_id"] = session_id(row.get("target_request_id"))
@@ -3198,6 +4064,14 @@ def server_request(text, repo, number):
         raise ValueError()
     for key in ("model", "effort"):
         if key in row and not valid_cli_value(row[key]):
+            raise ValueError()
+    if "hooks" in row and type(row["hooks"]) is not bool:
+        raise ValueError()
+    if "hook_policy" in row:
+        if row.get("hooks") is False or (row["hook_policy"] is None and action != "update"):
+            raise ValueError()
+        if row["hook_policy"] is not None and (not valid_hook_policy(row["hook_policy"])
+                or action in ("start", "resume") and row.get("hooks") is not True):
             raise ValueError()
     if (not required <= row.keys() or row.keys() - allowed or row.get("issue") != f"{repo}#{number}"
             or action in ("start", "resume", "notify", "update") and (not isinstance(row.get("body_sha256"), str)
@@ -3230,12 +4104,35 @@ def matching_state(rows, expected, repo, author_id):
 def replacement_request(original, update):
     """実行の不変項目を継承し、可変項目は省略を含めて完全に置き換える。"""
     request = {k: v for k, v in original.items() if k not in ("model", "effort", "exclusive_with", "body_sha256", "request_id")}
-    request.update({k: update[k] for k in ("request_id", "body_sha256", "exclusive_with", "model", "effort") if k in update})
+    request.update({k: update[k] for k in ("request_id", "body_sha256", "exclusive_with", "model", "effort", "hooks") if k in update})
     if "depends_on" in update:
         request["depends_on"] = copy.deepcopy(update["depends_on"])
     elif original.get("depends_on"):
         raise ValueError("Dependencies require explicit complete replacement")
+    if "hook_policy" in update:
+        if update["hook_policy"] is None:
+            request.pop("hook_policy", None)
+        else:
+            request["hook_policy"] = copy.deepcopy(update["hook_policy"])
+    if request.get("hooks") is False:
+        request.pop("hook_policy", None)
+    if "hook_policy" in request and (request.get("hooks") is not True or not valid_hook_policy(request["hook_policy"])):
+        raise ValueError("Hook policy requires enabled Hooks")
     return request
+
+
+def updated_control_row(command, target, state):
+    """更新STATEには継承・解除後の実効設定を記録し、元の管理要求は改変しない。"""
+    row = {**command, "state": state}
+    if state == "updated":
+        if not isinstance(target, dict):
+            raise ValueError("Update target unavailable")
+        replacement = replacement_request(target, command)
+        if "hooks" in replacement:
+            row["hooks"] = replacement["hooks"]
+        if "hook_policy" in replacement or "hook_policy" in target or "hook_policy" in command:
+            row["hook_policy"] = replacement.get("hook_policy")
+    return row
 
 
 def comment_identity(row, repo):
@@ -3389,6 +4286,14 @@ class ServerAPI:
 
     def record(self, row, *, progress=None):
         """最小の状態コメントを一度投稿し、既存の完全読戻しで確認する。"""
+        if (not valid_hooks_record(row)
+                or "hooks" in row and not (
+                    row.get("state") == "prepared" and row.get("action") in ("start", "resume")
+                    or row.get("state") in ("updated", "rejected") and row.get("action") == "update"
+                    or row.get("state") == "finished" and "runner_exit" in row)
+                or row.keys() & {"hooks_override_applied", "hooks_effective", "hook_policy_applied", "hook_policy_stop_reason"} and (
+                    row.get("state") != "finished" or "runner_exit" not in row)):
+            raise Refused("Invalid Hooks metadata")
         if "usage" in row and not valid_usage(row["usage"]):
             raise Refused("Invalid usage metadata")
         evidence = {"report_comment_id", "report_sha256", "instruction_revision", "end_reason"}
@@ -3480,14 +4385,17 @@ class ServerIndex:
             self.control_state(row)
             return
         evidence = {"report_comment_id", "report_sha256", "instruction_revision", "end_reason"}
-        extra = ({"action", "body_sha256", "target_request_id", "exclusive_with", "depends_on"} if state == "prepared" else
-                 {"runner_exit", "notification", "stop", "usage", "rate_limits"} | evidence if state == "finished" else
+        hook_fields = {"hooks", "hooks_override_applied", "hooks_effective", "hook_policy", "hook_policy_applied", "hook_policy_stop_reason"}
+        extra = ({"action", "body_sha256", "target_request_id", "exclusive_with", "depends_on", "hooks", "hook_policy"} if state == "prepared" else
+                 {"runner_exit", "notification", "stop", "usage", "rate_limits"} | evidence | hook_fields if state == "finished" else
                  {"reason"} if state == "skipped" else
                  {"notification", "target_request_id", "body_sha256", "message_id"} if state == "receipt" else set())
         if (row.keys() - common - extra or not common <= row.keys() or repo != self.repo
                 or row["issue"] != f"{repo}#{number}" or type(row.get("schema_version")) is not int or row["schema_version"] != 1):
             raise ValueError()
         if state == "prepared":
+            if not valid_hooks_record(row):
+                raise ValueError()
             if rid in self.ended and rid not in self.prepared:
                 raise ValueError()
             if rid in self.request_rows:
@@ -3496,6 +4404,8 @@ class ServerIndex:
                         or known.get("body_sha256") != row.get("body_sha256")
                         or known.get("exclusive_with", []) != row.get("exclusive_with", [])
                         or known.get("depends_on", []) != row.get("depends_on", [])
+                        or ("hooks" in known) != ("hooks" in row) or known.get("hooks") != row.get("hooks")
+                        or known.get("hook_policy") != row.get("hook_policy")
                         or known.get("target_request_id") != row.get("target_request_id")):
                     raise ValueError()
             if row.get("action") not in ("start", "resume", "notify", "stop"):
@@ -3557,8 +4467,13 @@ class ServerIndex:
                         raise ValueError()
                     self.notification_states[rid] = row
                 elif (not common | {"runner_exit"} <= set(row)
-                      or set(row) - common - {"runner_exit", "usage", "rate_limits"} - evidence
+                      or set(row) - common - {"runner_exit", "usage", "rate_limits"} - evidence - hook_fields
                       or type(row["runner_exit"]) is not int):
+                    raise ValueError()
+                if self.prepared[rid]["action"] in ("start", "resume") and (
+                        not valid_hooks_record(row) or ("hooks" in row) != ("hooks" in self.prepared[rid])
+                        or row.get("hooks") != self.prepared[rid].get("hooks")
+                        or row.get("hook_policy") != self.prepared[rid].get("hook_policy")):
                     raise ValueError()
                 # 使用量・利用枠の形式が利用不能でも、照合済み終端を未実行へ戻さない。
                 if self.prepared[rid]["action"] in ("start", "resume"):
@@ -3575,7 +4490,8 @@ class ServerIndex:
         rid, target_id = session_id(row.get("request_id")), session_id(row.get("target_request_id"))
         _, number = issue_ref(row.get("issue", ""))
         command = {k: v for k, v in row.items() if k not in ("state", "reason")}
-        server_request(REQUEST_PREFIX + json.dumps(command), self.repo, number)
+        server_request(REQUEST_PREFIX + json.dumps(self.request_rows.get(rid, {k: v for k, v in command.items()
+                       if not (state == "updated" and k == "hook_policy" and v is None and command.get("hooks") is False)})), self.repo, number)
         if (action not in ("update", "cancel", "stop", "release") or state not in ("updated", "cancelled", "rejected", "released")
                 or state != "rejected" and state != {"update": "updated", "cancel": "cancelled", "release": "released"}.get(action)
                 or state == "rejected" and row.get("reason") not in ("target_not_pending", "target_issue_mismatch", "target_not_eligible", "target_not_running", "already_stopping", "target_not_held")):
@@ -3588,10 +4504,13 @@ class ServerIndex:
             return
         if rid in self.prepared:
             raise ValueError()
-        original = self.request_rows.get(rid)
-        if original is not None and original != command:
-            raise ValueError()
         target = self.request_rows.get(target_id)
+        original = self.request_rows.get(rid)
+        if original is not None:
+            expected = updated_control_row(original, target, state)
+            if {k: v for k, v in expected.items() if k != "state"} != command:
+                raise ValueError()
+            command = original
         if state == "released":
             if (target is None or target["issue"] != row["issue"] or self.finished.get(target_id, {}).get("end_reason") != "usage_limit"
                     or target_id in self.releases):
@@ -4131,7 +5050,7 @@ class IssueServer:
                 return
             del self.waiting[position]
             state = "rejected" if reason else "updated" if command["action"] == "update" else "cancelled"
-            row = {**command, "state": state}
+            row = updated_control_row(command, target, state)
             if reason:
                 row["reason"] = reason
             self.pending_control = dict(command=command, row=row, check_at=time.monotonic() + self.options.poll_interval)
@@ -4300,6 +5219,10 @@ class IssueServer:
                     fields["exclusive_with"] = request["exclusive_with"]
                 if request["action"] in ("start", "resume") and "depends_on" in request:
                     fields["depends_on"] = request["depends_on"]
+                if request["action"] in ("start", "resume") and "hooks" in request:
+                    fields["hooks"] = request["hooks"]
+                if "hook_policy" in request:
+                    fields["hook_policy"] = request["hook_policy"]
                 self.record(request, "prepared", **fields)
                 if self.stopping:
                     continue
@@ -4327,6 +5250,10 @@ class IssueServer:
                 for key in ("model", "effort"):
                     if key in request:
                         args.append("--" + key + "=" + request[key])
+                if "hooks" in request:
+                    args += ["--hooks", "on" if request["hooks"] else "off"]
+                if "hook_policy" in request:
+                    args += ["--hook-policy", json.dumps(request["hook_policy"], separators=(",", ":"))]
                 if request["action"] == "resume":
                     args += ["--resume", request["session_id"]]
                 event_read, event_write = os.pipe()
@@ -4342,7 +5269,10 @@ class IssueServer:
                                                 pass_fds=(event_write,),
                                                 preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
                     except OSError:
-                        self.record(request, "finished", runner_exit=2, usage=unavailable_usage(request["cli"]))
+                        metadata = dict(hooks=request["hooks"], hooks_override_applied=False, hooks_effective=None) if "hooks" in request else {}
+                        if "hook_policy" in request:
+                            metadata.update(hook_policy=request["hook_policy"], hook_policy_applied=False, hook_policy_stop_reason=None)
+                        self.record(request, "finished", runner_exit=2, usage=unavailable_usage(request["cli"]), **metadata)
                         raise Refused("Cannot start the Runner worker") from None
                     channel = os.fdopen(event_read, "rb", buffering=0)
                     self.running[rid] = dict(proc=proc, request=request, buffer=b"", channel=channel,
@@ -4429,11 +5359,16 @@ class IssueServer:
                     label = "STOPPED"
                 self.console.event(issue_ref(worker["request"]["issue"])[1], "Ended " + label, stamp, when)
             row = dict(schema_version=1, request_id=rid, issue=worker["request"]["issue"], state="finished", runner_exit=code)
+            if "hooks" in worker["request"]:
+                row.update(hooks=worker["request"]["hooks"], hooks_effective=None)
+            if "hook_policy" in worker["request"]:
+                row.update(hook_policy=worker["request"]["hook_policy"], hook_policy_applied=None, hook_policy_stop_reason=None)
             end = worker["end"]
             row["usage"] = (end["usage"] if end and not worker["event_invalid"] and end["exit"] == code and "usage" in end
                             else unavailable_usage(worker["request"]["cli"]))
             if end and not worker["event_invalid"] and end["exit"] == code:
                 row.update({key: end[key] for key in ("report_comment_id", "report_sha256", "instruction_revision", "end_reason") if key in end})
+                row.update({key: end[key] for key in ("hooks", "hooks_override_applied", "hooks_effective", "hook_policy", "hook_policy_applied", "hook_policy_stop_reason") if key in end})
             if worker.get("stop_requested") and row.get("end_reason") != "usage_limit":
                 row["end_reason"] = "stopped"
             if (getattr(self.options, "publish_rate_limits", True) and end and not worker["event_invalid"]
@@ -4514,6 +5449,8 @@ class IssueServer:
                 if " " in row["time"]:
                     datetime.strptime(row["time"], "%Y-%m-%d %H:%M")
                 if row.get("event") == "started" and set(row) == basic:
+                    if worker.get("end") and "hook_policy" in worker["end"] and not worker["end"]["launched"]:
+                        raise ValueError()
                     if not worker["started"] and self.console:
                         self.console.event(issue_ref(worker["request"]["issue"])[1], "Started", row["time"], row["at"])
                     worker["started"] = True
@@ -4531,10 +5468,16 @@ class IssueServer:
                 elif (row.get("event") == "ended"
                       and basic | {"work", "cli", "posting", "launched", "valid", "exit"} <= set(row)
                       and not set(row) - basic - {"work", "cli", "posting", "launched", "valid", "exit", "usage", "rate_limits",
-                                                  "report_comment_id", "report_sha256", "instruction_revision", "end_reason"}
+                                                  "report_comment_id", "report_sha256", "instruction_revision", "end_reason",
+                                                  "hooks", "hooks_override_applied", "hooks_effective", "hook_policy", "hook_policy_applied", "hook_policy_stop_reason"}
                       and (row["work"] is None or isinstance(row["work"], str) and row["work"] in RESULTS)
                       and row["cli"] in ("PASS", "FAIL", "USAGE_LIMIT") and row["posting"] in ("SUCCESS", "NOT_POSTED", "REJECTED", UNKNOWN)
                       and type(row["launched"]) is bool and type(row["valid"]) is bool and type(row["exit"]) is int):
+                    if (not valid_hooks_record(row) or ("hooks" in row) != ("hooks" in worker["request"])
+                            or row.get("hooks") != worker["request"].get("hooks")
+                            or row.get("hook_policy") != worker["request"].get("hook_policy")
+                            or "hook_policy" in row and worker["started"] and not row["launched"]):
+                        raise ValueError()
                     if "usage" in row and (not valid_usage(row["usage"]) or row["usage"]["cli"] != worker["request"]["cli"]):
                         row["usage"] = unavailable_usage(worker["request"]["cli"])
                     if "rate_limits" in row and (not valid_rate_limits(row["rate_limits"])
@@ -4666,6 +5609,9 @@ def main(argv=None):
                 response_valid=True, execution_result="FAIL", stage="Argument validation")
     try:
         options = parse_args(argv)
+        if options.init_hooks:
+            item["stage"] = "Hooks setup"
+            return run_hook_setup(options)
         if options.server:
             item["stage"] = "Server startup"
             return run_server(options)
@@ -4687,9 +5633,17 @@ def main(argv=None):
         if options.body_sha256 and hashlib.sha256(source).hexdigest() != options.body_sha256:
             raise Refused("Issue body SHA-256 mismatch; native CLI was not started")
         item["instruction_revision"] = hashlib.sha256(source).hexdigest()
-        temporary = tempfile.TemporaryDirectory(prefix="issue-runner-") if options.cli == "codex" else nullcontext()
+        temporary = tempfile.TemporaryDirectory(prefix="issue-runner-") if options.cli == "codex" or options.hook_policy is not None else nullcontext()
         with temporary as directory:
-            final_path = Path(directory) / "final.txt" if directory is not None else None
+            final_path = Path(directory) / "final.txt" if options.cli == "codex" else None
+            if options.hook_policy is not None:
+                state_path = Path(directory) / "hook-state.json"
+                state_path.write_text("null\n")
+                state_path.chmod(0o600)
+                options.hook_context = dict(schema_version=1, issue=issue, request_id=options.request_id or str(uuid.uuid4()),
+                                            workspace_root=str(Path(target.root).resolve(strict=True)),
+                                            body_sha256=hashlib.sha256(source).hexdigest(), cli=options.cli,
+                                            hook_policy=copy.deepcopy(options.hook_policy), state_path=str(state_path))
             if final_path is not None:
                 final_path.touch(mode=0o600)
             item["stage"] = "Native CLI execution"
@@ -4720,12 +5674,18 @@ def main(argv=None):
         outcome = 0 if (item["execution_result"] == "PASS" and item["posting"] == "SUCCESS"
                         and not item.get("report_error")) else 3
     except KeyboardInterrupt:
-        item["error"] = "Interrupted. Check the native CLI and GitHub outcomes"
+        item["error"] = ("Interrupted. Check Hooks setup files and preview again" if options and options.init_hooks
+                         else "Interrupted. Check the native CLI and GitHub outcomes")
         outcome = 130
     except (Refused, ReportError, OSError, ValueError, TypeError, KeyError, RecursionError,
             subprocess.SubprocessError) as exc:
         item["error"] = error_text(exc)
         outcome = 3 if item["launch_started"] else 2
+    if options and options.init_hooks or options is None and "--init-hooks" in (sys.argv[1:] if argv is None else argv):
+        outcome = 130 if outcome == 130 else 3 if getattr(options, "setup_changed", False) else 2
+        runner_line("Finished: Hooks setup | ❌ Stopped (exit " + str(outcome) + "): " + item.get("error", "unknown")
+                    + "; check current files and preview again; no automatic retry", "🏁", issue="runner")
+        return outcome
     if options and options.server:
         runner_line("Finished: server | ❌ Stopped with error (exit 3): " + item.get("error", "unknown")
                     + "; check prepared records and remaining processes before restarting", "🏁", issue="runner")

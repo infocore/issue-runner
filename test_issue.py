@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 import unicodedata
+import uuid
 from types import SimpleNamespace
 from unittest import mock
 import zlib
@@ -92,6 +93,10 @@ p=Path(os.environ["IR_FIXTURE"])
 control=json.loads((p/"control.json").read_text())
 args=sys.argv[1:]
 tool=Path(sys.argv[0]).name
+if tool in ('codex','claude') and 'ISSUE_RUNNER_HOOK_CONTEXT' in os.environ:
+    context=json.loads(os.environ['ISSUE_RUNNER_HOOK_CONTEXT'])
+    assert Path(context['state_path']).read_text()=='null\n'
+    with (p/'hook-contexts.jsonl').open('a') as out:print(json.dumps(context),file=out)
 with (p/"calls.jsonl").open("a") as out:
     print(json.dumps(dict(tool=tool,args=args,cwd=str(Path.cwd()))),file=out)
 def event(**row):
@@ -131,6 +136,11 @@ if tool=="gh":
     elif args[0]=="api":
         identifier=int(args[-1].rsplit("/",1)[1])
         if identifier==300:
+            calls=[json.loads(line) for line in (p/'calls.jsonl').read_text().splitlines()]
+            posted=max((n for n,row in enumerate(calls) if row['tool']=='gh' and row['args'][:2]==['issue','comment']),default=-1)
+            reads=sum(row['tool']=='gh' and row['args'][0]=='api' for row in calls[posted+1:])
+            if reads<=control.get('readback_failures',0):
+                print('gh: temporarily unavailable (HTTP 503)',file=sys.stderr);sys.exit(1)
             if control.get("post")=="readback_fail":sys.exit(1)
             body=(p/"posted.txt").read_bytes().decode()
             event(id=301 if control.get("post")=="wrong_id" else 300,
@@ -564,6 +574,33 @@ class Integration(Fixture):
                     self.assertIn("Body is too long (HTTP 422)", out)
                 else:
                     self.assertIn("check existing comments before resending", out)
+
+    def test_transient_report_readback_recovers_both_clis_without_restarting_or_reposting(self):
+        self.write('report.json',{**REPORT,'result':'PARTIAL'})
+        for cli,failures in (('codex',1),('claude',2)):
+            with self.subTest(cli=cli):
+                self.control(readback_failures=failures)
+                before=len(self.calls());out=self.invoke('1','--cli',cli)
+                calls=self.calls()[before:]
+                reads=[row for row in calls if row['tool']=='gh' and row['args'][0]=='api']
+                self.assertIn('Work result: PARTIAL',out)
+                self.assertIn('GitHub report: posted and verified',out)
+                self.assertEqual(sum(row['tool']==cli for row in calls),1)
+                self.assertEqual(sum(row['args'][:2]==['issue','comment'] for row in calls),1)
+                self.assertEqual(len(reads),failures+1)
+                self.assertTrue(all(row['args'][-1]==f'repos/{REPO}/issues/comments/300' for row in reads))
+                final='実施内容\nISSUE_REPORT: '+json.dumps({**REPORT,'result':'PARTIAL'},ensure_ascii=False)
+                self.assertTrue((self.base/'posted.txt').read_bytes().endswith(final.encode()))
+
+    def test_exhausted_readback_keeps_unknown_without_reposting_or_restarting(self):
+        self.control(readback_failures=3)
+        out=self.invoke('1',expected=3)
+        self.assertIn('GitHub report: outcome unknown',out)
+        self.assertIn('Reason: Readback:',out)
+        self.assertEqual(len(self.posts()),1);self.assertEqual(len(self.launches()),1)
+        reads=[row for row in self.calls() if row['tool']=='gh' and row['args'][0]=='api']
+        self.assertEqual(len(reads),3)
+        self.assertIn('Report body (full, safety checked; outcome unknown)',out)
 
     def test_gh_errors_identify_stage_and_never_echo_stdout_or_retry(self):
         for stage, label, posting in (("fetch", "Issue fetch", "not sent"),
@@ -2120,6 +2157,103 @@ class Contracts(unittest.TestCase):
             self.assertEqual(ISSUE.gh_stderr(raw), ISSUE.HIDDEN_LINE)
 
 
+class ReportReadback(unittest.TestCase):
+    def setUp(self):
+        self.options=SimpleNamespace(number=1)
+        self.target=ISSUE.Workspace(REPO,'/tmp',False)
+        self.url=reference(identifier=300)
+        self.body='合成報告\nISSUE_REPORT: {"schema_version":1,"result":"PARTIAL"}'
+        self.row=dict(id=300,html_url=self.url,issue_url=f'https://api.github.com/repos/{REPO}/issues/1',body=self.body)
+        self.sent=subprocess.CompletedProcess([],0,(self.url+'\n').encode(),b'')
+
+    def response(self,row=None):
+        return subprocess.CompletedProcess([],0,json.dumps(self.row if row is None else row).encode(),b'')
+
+    def test_transient_failures_retry_same_get_and_preserve_original(self):
+        failures=[subprocess.CompletedProcess([],1,b'',f'gh: unavailable (HTTP {code})'.encode()) for code in (408,500,502,503,504)]
+        failures.extend((subprocess.TimeoutExpired(['gh'],40),ConnectionResetError(104,'fixture'),
+                         subprocess.CompletedProcess([],1,b'',b'Get "https://api.github.com/": unexpected EOF')))
+        for failure in failures:
+            with self.subTest(failure=failure),mock.patch.object(ISSUE,'read_issue'), \
+                 mock.patch.object(ISSUE,'gh',side_effect=[self.sent,failure,self.response()]) as gh, \
+                 mock.patch.object(ISSUE.time,'sleep') as sleep:
+                item=dict(final=self.body,work_result='PARTIAL')
+                ISSUE.post_report(self.options,item,self.target,self.body)
+                self.assertEqual(item['posting'],'SUCCESS');self.assertEqual(item['work_result'],'PARTIAL')
+                self.assertEqual(item['report_sha256'],hashlib.sha256(self.body.encode()).hexdigest())
+                self.assertEqual(gh.call_count,3);self.assertEqual(gh.call_args_list[0].kwargs['data'],self.body.encode())
+                self.assertEqual(gh.call_args_list[1],gh.call_args_list[2])
+                self.assertEqual(gh.call_args_list[1].args[-1],f'repos/{REPO}/issues/comments/300')
+                self.assertEqual(sleep.call_args_list,[mock.call(1)])
+
+    def test_transient_failure_budget_is_bounded(self):
+        failures=[subprocess.CompletedProcess([],1,b'',f'gh: unavailable {n} (HTTP 503)'.encode()) for n in range(3)]
+        with mock.patch.object(ISSUE,'read_issue'),mock.patch.object(ISSUE,'gh',side_effect=[self.sent,*failures]) as gh, \
+             mock.patch.object(ISSUE.time,'sleep') as sleep:
+            item={};ISSUE.post_report(self.options,item,self.target,self.body)
+        self.assertEqual(item['posting'],ISSUE.UNKNOWN);self.assertEqual(item['stage'],'Readback')
+        self.assertIn('unavailable 2',item['error']);self.assertEqual(gh.call_count,4)
+        self.assertEqual(sleep.call_args_list,[mock.call(1),mock.call(2)])
+        self.assertNotIn('report_comment_id',item)
+
+    def test_permanent_errors_unclassified_failures_and_invalid_json_do_not_retry(self):
+        failures=[subprocess.CompletedProcess([],1,b'',f'gh: denied (HTTP {code})'.encode()) for code in (400,401,403,404,410,422,429,501)]
+        failures.extend((FileNotFoundError('fixture'),PermissionError('fixture'),subprocess.CompletedProcess([],1,b'',b''),
+                         subprocess.CompletedProcess([],0,b'{',b''),subprocess.CompletedProcess([],0,b'[]',b''),
+                         subprocess.CompletedProcess([],0,b'{"id":1,"id":2}',b''),
+                         subprocess.CompletedProcess([],-15,b'',b'HTTP 503'),
+                         subprocess.TimeoutExpired(['gh'],40,stderr=b'HTTP 403')))
+        for failure in failures:
+            with self.subTest(failure=failure),mock.patch.object(ISSUE,'read_issue'), \
+                 mock.patch.object(ISSUE,'gh',side_effect=[self.sent,failure]) as gh,mock.patch.object(ISSUE.time,'sleep') as sleep:
+                item={};ISSUE.post_report(self.options,item,self.target,self.body)
+                self.assertEqual(item['posting'],ISSUE.UNKNOWN);self.assertEqual(gh.call_count,2);sleep.assert_not_called()
+
+    def test_retry_still_rejects_destination_and_body_mismatches(self):
+        transient=subprocess.CompletedProcess([],1,b'',b'HTTP 502')
+        replies=[self.response({**self.row,**change}) for change in
+                 ({'id':301},{'html_url':reference(2,300)},{'issue_url':f'https://api.github.com/repos/{REPO}/issues/2'},
+                  {'body':self.body+' altered'})]
+        replies.append(subprocess.CompletedProcess([],1,b'',b'HTTP 403'))
+        for reply in replies:
+            with self.subTest(reply=reply),mock.patch.object(ISSUE,'read_issue'), \
+                 mock.patch.object(ISSUE,'gh',side_effect=[self.sent,transient,reply]) as gh,mock.patch.object(ISSUE.time,'sleep') as sleep:
+                item={};ISSUE.post_report(self.options,item,self.target,self.body)
+                self.assertEqual(item['posting'],ISSUE.UNKNOWN);self.assertEqual(gh.call_count,3)
+                self.assertEqual(sleep.call_args_list,[mock.call(1)])
+
+    def test_other_reads_and_posting_keep_single_attempt(self):
+        failure=subprocess.CompletedProcess([],1,b'',b'HTTP 503')
+        with mock.patch.object(ISSUE,'gh',return_value=failure) as gh,mock.patch.object(ISSUE.time,'sleep') as sleep:
+            with self.assertRaises(ISSUE.Refused):ISSUE.read_issue(self.target,1)
+            self.assertEqual(gh.call_count,1);sleep.assert_not_called()
+        with mock.patch.object(ISSUE,'read_issue'),mock.patch.object(ISSUE,'gh',return_value=failure) as gh, \
+             mock.patch.object(ISSUE.time,'sleep') as sleep:
+            item={};ISSUE.post_report(self.options,item,self.target,self.body)
+            self.assertEqual(item['posting'],ISSUE.UNKNOWN);self.assertEqual(gh.call_count,1);sleep.assert_not_called()
+
+    def test_server_fetch_callback_keeps_existing_async_reconciliation(self):
+        fetch=mock.Mock(side_effect=ISSUE.Refused('synthetic state read failure'))
+        with mock.patch.object(ISSUE,'gh') as gh,mock.patch.object(ISSUE.time,'sleep') as sleep:
+            with self.assertRaises(ISSUE.Refused):ISSUE.read_posted_comment(self.target,1,self.url,self.body,fetch=fetch)
+            fetch.assert_called_once_with(300);gh.assert_not_called();sleep.assert_not_called()
+
+    def test_interrupt_during_backoff_is_not_swallowed(self):
+        failure=subprocess.CompletedProcess([],1,b'',b'HTTP 503')
+        with mock.patch.object(ISSUE,'read_issue'),mock.patch.object(ISSUE,'gh',side_effect=[self.sent,failure]) as gh, \
+             mock.patch.object(ISSUE.time,'sleep',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):ISSUE.post_report(self.options,{},self.target,self.body)
+            self.assertEqual(gh.call_count,2)
+
+    def test_retry_exhaustion_keeps_secret_diagnostics_hidden(self):
+        failure=subprocess.CompletedProcess([],1,b'',b'HTTP 503 token=fixturePrivateValue')
+        with mock.patch.object(ISSUE,'read_issue'),mock.patch.object(ISSUE,'gh',side_effect=[self.sent,*[failure]*3]) as gh, \
+             mock.patch.object(ISSUE.time,'sleep'):
+            item={};ISSUE.post_report(self.options,item,self.target,self.body)
+        self.assertEqual(gh.call_count,4);self.assertEqual(item['posting'],ISSUE.UNKNOWN)
+        self.assertNotIn('fixturePrivateValue',item['error']);self.assertIn(ISSUE.HIDDEN_LINE,item['error'])
+
+
 class InstallationGuide(unittest.TestCase):
     """READMEの初回・更新共通の配置コマンドを一時HOMEで実行する。"""
 
@@ -2132,7 +2266,23 @@ class InstallationGuide(unittest.TestCase):
         shutil.copy2(SCRIPT, self.source)
         self.destination = self.home / ".local/bin/issue"
         doc = SCRIPT.with_name("README.md").read_text()
-        self.block = doc.split("## 4. インストール\n", 1)[1].split("```sh\n", 1)[1].split("\n```", 1)[0]
+        self.block = doc.split("### 3.2 配置\n", 1)[1].split("```sh\n", 1)[1].split("\n```", 1)[0]
+
+    def test_documented_acquisition_checks_hash_and_refuses_overwrite(self):
+        doc=SCRIPT.with_name('README.md').read_text()
+        block=doc.split('### 3.1 初回配布物の取得と照合',1)[1].split('```sh\n',1)[1].split('\n```',1)[0]
+        digest=hashlib.sha256(self.source.read_bytes()).hexdigest()
+        block=block.replace('登録済みcommitの完全SHAへ置換','a'*40).replace('配布案内のSHA-256へ置換',digest)
+        home=self.home/'download-home';home.mkdir();bin_path=self.home/'download-bin';bin_path.mkdir()
+        gh=bin_path/'gh';gh.write_text('#!/bin/sh\ncat "$ISSUE_SOURCE_FIXTURE"\n');gh.chmod(0o755)
+        env=dict(os.environ,HOME=str(home),PATH=str(bin_path)+':/usr/bin:/bin',ISSUE_SOURCE_FIXTURE=str(self.source))
+        def run(script):return subprocess.run(['bash','--noprofile','--norc','-c',script],env=env,capture_output=True,text=True,timeout=10)
+        self.assertEqual(run(block).returncode,0)
+        target=home/'.local/src/issue-runner/issue';self.assertEqual(target.read_bytes(),self.source.read_bytes())
+        self.assertNotEqual(run(block).returncode,0)
+        target.unlink();wrong=block.replace(digest,'b'*64)
+        self.assertNotEqual(run(wrong).returncode,0)
+        self.assertFalse((home/'.local/bin/issue').exists())
 
     def invoke(self, shell):
         args = ["--noprofile", "--norc"] if shell == "bash" else ["-f"]
@@ -2177,25 +2327,45 @@ import json,sys,os,select,time
 from pathlib import Path
 root=Path(os.environ["IR_FIXTURE"])
 control=json.loads((root/"control.json").read_text())
+if control.get('record_launches'):
+ with (root/'calls.jsonl').open('a') as out:
+  print(json.dumps(dict(tool=Path(sys.argv[0]).name,args=sys.argv[1:],cwd=str(Path.cwd()))),file=out)
 sid="11111111-1111-4111-8111-111111111111"
 codex="app-server" in sys.argv
+if 'ISSUE_RUNNER_HOOK_CONTEXT' in os.environ:
+ with (root/'hook-contexts.jsonl').open('a') as out:print(os.environ['ISSUE_RUNNER_HOOK_CONTEXT'],file=out)
 users=[]
 def emit(x):
  print(json.dumps(x),flush=True)
 def complete():
  if control.get("crash"):sys.exit(7)
  text=control.get("final","更新反映済み\nISSUE_REPORT: "+json.dumps({"schema_version":1,"result":"PASS"}))
+ for index in range(control.get("hook_stops",0)):
+  if codex:
+   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="draft-"+str(index),phase="final_answer",text="intermediate draft"))))
+   run=dict(id="stop:0:/fixture/hooks.json",eventName="stop",executionMode="sync",scope="turn",status="blocked")
+   if not control.get("missing_hook_evidence"):
+    emit(dict(method="hook/started",params=dict(threadId=control.get("hook_thread",sid),turnId=control.get("hook_turn","turn-one"),run={**run,"status":"running"})))
+    emit(dict(method="hook/completed",params=dict(threadId=control.get("hook_thread",sid),turnId=control.get("hook_turn","turn-one"),run=run)))
+   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="hookPrompt",id="prompt-"+str(index),
+             fragments=[dict(text="continue native work",hookRunId=run["id"])]))))
+  else:
+   emit(dict(type="assistant",session_id=sid,uuid="draft-"+str(index),parent_tool_use_id=None,message=dict(role="assistant",content=[dict(type="text",text="intermediate draft")])) )
+   emit(dict(type="system",subtype="hook_response",session_id=sid,uuid="hook-event-"+str(index),hook_id="stop-"+str(index),hook_name="Stop",hook_event="Stop",
+             stdout='{"decision":"block","reason":"continue native work"}',stderr="",output="native Hook diagnostic",exit_code=0,outcome="success"))
+ for notice in control.get("before_result_events",[]):emit(notice)
  if codex:
   for notice in control.get("token_notifications",[]):emit(notice)
   if control.get("async_notice"):
    emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="async-call",phase="final_answer",delivery="async",text="途中の確認"))))
   emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="answer",phase="final_answer",text=text))))
+  for notice in control.get("after_answer_events",[]):emit(notice)
   if control.get("ambiguous"):
    emit(dict(method="item/completed",params=dict(threadId=sid,turnId="turn-one",item=dict(type="agentMessage",id="other",phase="final_answer",text="候補"))))
   emit(dict(method="turn/completed",params=dict(threadId=sid,turn=None if control.get("bad_turn") else dict(id="turn-one",
             status="failed" if control.get("codex_failed_turn") else "completed",
             error=dict(message="fixture failed turn") if control.get("codex_failed_turn") else None,
-            items=[dict(type="agentMessage",id="answer",phase="final_answer",text=text)]))))
+            items=control.get("completion_items",[dict(type="agentMessage",id="answer",phase="final_answer",text=text)])))))
  else:
   if control.get("multiple_results") and len(users)>1:
    emit(dict(type="result",subtype="success",is_error=False,session_id=sid,result="途中",
@@ -2365,6 +2535,21 @@ class Updates(Fixture):
         self.assertNotIn("（追加通知受付）", text)
         self.assertEqual(len(self.posts()), 1)
         return text
+
+    def check_report_readback_retry(self,cli):
+        self.control(readback_failures=1,record_launches=True)
+        proc,output=self.start_updates(cli)
+        text=self.finish_updates(proc,output)
+        self.assertIn('Work result: PASS',text)
+        self.assertEqual(len(self.launches()),1)
+        reads=[row for row in self.calls() if row['tool']=='gh' and row['args'][0]=='api']
+        self.assertEqual(len(reads),2);self.assertEqual(reads[0]['args'],reads[1]['args'])
+
+    def test_codex_update_path_readback_recovers_without_another_cli_or_post(self):
+        self.check_report_readback_retry('codex')
+
+    def test_claude_update_path_readback_recovers_without_another_cli_or_post(self):
+        self.check_report_readback_retry('claude')
 
     def test_codex_late_conflicting_final_is_refused_at_eof(self):
         for identifier in ("answer","other-answer"):
@@ -5141,7 +5326,7 @@ class UsageState(unittest.TestCase):
         self.assertEqual(expected["usage"], worker["end"]["usage"])
 
     def test_documented_examples_match_native_records(self):
-        text = SCRIPT.with_name("README.md").read_text().split("### 7.6 ", 1)[1].split("\n## 8.", 1)[0]
+        text = SCRIPT.with_name("README.md").read_text().split("### 9.6 ", 1)[1].split("\n### 9.7 ", 1)[0]
         examples = re.findall(r"```json\n(.*?)\n```", text, re.S)
         self.assertGreaterEqual(len(examples), 3)
         for raw in examples: self.assertTrue(ISSUE.valid_usage(json.loads(raw)), raw)
@@ -5362,6 +5547,55 @@ class NotificationReceipts(unittest.TestCase):
 
 
 class Servers(Fixture):
+    def test_hooks_mixed_workers_keep_independent_flags_and_state(self):
+        self.control(hook_stops=2)
+        proc,stream=self.start_server("--max-running","2")
+        requests=[server_request_row(1,1,hooks=False,action="resume",session_id=SID),
+                  server_request_row(2,2,cli="claude",hooks=True),server_request_row(3,3)]
+        for request in requests:self.submit(request)
+        self.wait_for(lambda:len(self.states("finished"))==3)
+        self.stop_server(proc,stream)
+        for request in requests:
+            rid=request["request_id"]
+            prepared=next(row for row in self.states("prepared") if row["request_id"]==rid)
+            finished=next(row for row in self.states("finished") if row["request_id"]==rid)
+            self.assertEqual(finished["runner_exit"],0)
+            if "hooks" in request:
+                self.assertIs(prepared["hooks"],request["hooks"])
+                self.assertEqual((finished["hooks"],finished["hooks_effective"]),(request["hooks"],None))
+                self.assertNotIn("hooks_override_applied",finished)
+            else:self.assertNotIn("hooks",prepared);self.assertNotIn("hooks",finished)
+        self.assertEqual(len(self.launches()),3)
+        self.assertFalse((self.home/".codex/config.toml").exists())
+        self.assertFalse((self.home/".claude/settings.json").exists())
+
+    def test_policy_mixed_parallel_requests_keep_context_and_state_separate(self):
+        self.control()
+        server,out=self.start_server('--max-running','2')
+        policy=HookPolicyContracts().policy()
+        requests=[server_request_row(1,1,hooks=True,hook_policy=policy),
+                  server_request_row(2,2,cli='claude',hooks=True,hook_policy={**policy,'profile':'documentation-check','max_continuations':0}),
+                  server_request_row(3,1,hooks=False,action='resume',session_id=SID)]
+        for request in requests:self.submit(request)
+        self.wait_for(lambda:len(self.states('finished'))==3)
+        self.stop_server(server,out)
+        contexts=[json.loads(line) for line in (self.base/'hook-contexts.jsonl').read_text().splitlines()]
+        self.assertEqual(len(contexts),2);self.assertEqual(len({row['state_path'] for row in contexts}),2)
+        for request in requests:
+            rid=request['request_id'];prepared=next(row for row in self.states('prepared') if row['request_id']==rid)
+            end=next(row for row in self.states('finished') if row['request_id']==rid)
+            self.assertEqual(end['runner_exit'],0)
+            if 'hook_policy' in request:
+                context=next(row for row in contexts if row['request_id']==rid)
+                self.assertEqual(context['issue'],request['issue']);self.assertEqual(context['hook_policy'],request['hook_policy'])
+                self.assertEqual(prepared['hook_policy'],request['hook_policy']);self.assertEqual(end['hook_policy'],request['hook_policy'])
+                self.assertIsNone(end['hook_policy_applied']);self.assertIsNone(end['hook_policy_stop_reason'])
+                self.assertFalse(Path(context['state_path']).exists())
+            else:self.assertNotIn('hook_policy',end)
+        index=ISSUE.ServerIndex(REPO,7);self.assertEqual(index.bootstrap(self.data()['comments']),[])
+        self.assertEqual(len(index.finished),3)
+        self.assertFalse((self.home/'.codex').exists());self.assertFalse((self.home/'.claude').exists())
+
     def setUp(self):
         super().setUp()
         self.write("server-data.json", dict(comments=[]))
@@ -6396,7 +6630,7 @@ class RateLimitState(unittest.TestCase):
             with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
 
     def test_documented_single_line_states_match_both_cli_structures(self):
-        section=SCRIPT.with_name('README.md').read_text().split('### 7.5 ',1)[1].split('### 7.6 ',1)[0]
+        section=SCRIPT.with_name('README.md').read_text().split('### 9.5 ',1)[1].split('### 9.6 ',1)[0]
         examples=re.findall(r'^ISSUE_RUNNER_STATE: (\{[^\n]+\})$',section,re.M)
         self.assertEqual(len(examples),2)
         for raw in examples:
@@ -6968,6 +7202,1197 @@ class QueueAndStops(unittest.TestCase):
               server_comment(dict(schema_version=1,request_id=request['request_id'],issue=request['issue'],state='finished',runner_exit=0,end_reason='completed'),6,state=True)]
         restored=ISSUE.ServerIndex(REPO,7);self.assertEqual(restored.bootstrap(rows),[])
         self.assertTrue(restored.stopped(request['request_id']));self.assertIn(command['request_id'],restored.ended)
+
+
+class HooksContracts(unittest.TestCase):
+    def test_manual_arguments_and_fixed_native_settings(self):
+        target=ISSUE.Workspace(REPO,"/tmp",False)
+        for cli in ("codex","claude"):
+            for value in (None,"on","off"):
+                for operation in ([],["--resume",SID],["--last"]):
+                    with self.subTest(cli=cli,value=value,operation=operation):
+                        opts=ISSUE.parse_args(["1","--cli",cli,*operation,*(["--hooks",value] if value else [])])
+                        expected=[] if value is None else (["--enable" if value=="on" else "--disable","hooks"] if cli=="codex" else
+                                  ["--settings",'{"disableAllHooks":false}' if value=="on" else '{"disableAllHooks":true}'])
+                        self.assertEqual(ISSUE.hooks_arguments(cli,opts),expected)
+                        args=ISSUE.codex_command(cli,opts,target,"/tmp/final") if cli=="codex" else ISSUE.claude_command(cli,opts)
+                        if expected:
+                            pos=args.index(expected[0]);self.assertEqual(args[pos:pos+2],expected)
+                            if cli=="codex":self.assertLess(pos,args.index("exec"))
+                        else:
+                            self.assertNotIn("--settings",args);self.assertNotIn("--enable",args);self.assertNotIn("--disable",args)
+                        self.assertFalse(any("bypass" in part for part in args))
+
+    def test_invalid_duplicate_notify_and_server_arguments_refused(self):
+        cases=[["1","--hooks",value] for value in ("", "true","false","1","ON")]
+        cases += [["1","--hooks=on","--hooks=on"],["1","--hooks","on","--hooks","off"],
+                  ["1","--notify","--hooks","off"],["--server","--repo",REPO,"--hooks","on"],
+                  ["1","--","--enable","hooks"],["1","--cli","claude","--","--settings",'{}']]
+        for args in cases:
+            with self.subTest(args=args),self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
+
+    def test_json_booleans_and_action_restrictions(self):
+        original=server_request_row()
+        for action in ("start","resume","update"):
+            row=management_request(2,original) if action=="update" else {**original,"action":action}
+            if action=="resume":row["session_id"]=SID
+            for value in (True,False):
+                candidate={**row,"hooks":value}
+                self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(candidate),REPO,1),candidate)
+            for value in (None,0,1,"on","off",[],{}):
+                with self.subTest(action=action,value=value),self.assertRaises(ValueError):
+                    ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps({**row,"hooks":value}),REPO,1)
+        for action in ("notify","cancel","stop","release"):
+            row=dict(schema_version=1,request_id=OTHER,issue=original["issue"],action=action,target_request_id=SID,hooks=False)
+            if action=="notify":row["body_sha256"]="a"*64
+            with self.subTest(action=action),self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1)
+        text=ISSUE.REQUEST_PREFIX+json.dumps({**original,"hooks":True})[:-1]+',"hooks":false}'
+        with self.assertRaises(ValueError):ISSUE.server_request(text,REPO,1)
+
+    def test_update_preserves_missing_and_explicit_false(self):
+        for old in ({},{"hooks":True},{"hooks":False}):
+            original=server_request_row(**old)
+            for change in ({},{"hooks":True},{"hooks":False}):
+                update=management_request(2,original,**change)
+                expected=change or old
+                replacement=ISSUE.replacement_request(original,update)
+                self.assertEqual({k:replacement[k] for k in ("hooks",) if k in replacement},expected)
+                self.assertEqual(replacement["cli"],original["cli"])
+
+    def test_end_metadata_does_not_infer_application_from_start(self):
+        opts=SimpleNamespace(hooks="off")
+        self.assertEqual(ISSUE.hooks_record(opts,{}),dict(hooks=False,hooks_override_applied=False,hooks_effective=None))
+        self.assertEqual(ISSUE.hooks_record(opts,dict(launch_started=True)),dict(hooks=False,hooks_effective=None))
+        self.assertEqual(ISSUE.hooks_record(opts,dict(launch_started=True,session_id=SID)),
+                         dict(hooks=False,hooks_effective=None))
+        self.assertEqual(ISSUE.hooks_record(SimpleNamespace(),{}),{})
+
+    def test_state_history_and_hooks_identity(self):
+        for value in (None,True,False):
+            request=server_request_row(**({} if value is None else dict(hooks=value)))
+            prepared={k:request[k] for k in ("schema_version","request_id","issue","action","body_sha256","hooks") if k in request}
+            prepared["state"]="prepared"
+            finished=dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="finished",runner_exit=0)
+            if value is not None:finished.update(hooks=value,hooks_override_applied=True,hooks_effective=None)
+            history=[server_comment(request,1),server_comment(prepared,2,state=True),server_comment(finished,3,state=True)]
+            index=ISSUE.ServerIndex(REPO,7);self.assertEqual(index.bootstrap(history),[])
+            self.assertEqual(index.finished[request["request_id"]],finished)
+            if value is not None:
+                for edit in (dict(hooks=not value),dict(hooks=0),dict(hooks_effective="unknown"),dict(hooks_override_applied=1)):
+                    broken=ISSUE.ServerIndex(REPO,7);broken.request_rows[request["request_id"]]=request;broken.state(prepared)
+                    with self.subTest(value=value,edit=edit),self.assertRaises(ValueError):broken.state({**finished,**edit})
+
+    def test_pending_history_retains_hooks_and_unknown_exclusion(self):
+        request=server_request_row(hooks=False,exclusive_with=[2])
+        index=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(index.bootstrap([server_comment(request)]),[request])
+        prepared={k:request[k] for k in ("schema_version","request_id","issue","action","body_sha256","exclusive_with","hooks")}
+        prepared["state"]="prepared"
+        restored=ISSUE.ServerIndex(REPO,7)
+        self.assertEqual(restored.bootstrap([server_comment(request,1),server_comment(prepared,2,state=True)]),[])
+        self.assertTrue(restored.blocked(server_request_row(2,2)))
+
+    def test_publication_rejects_malformed_hooks_before_post(self):
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+        row=dict(schema_version=1,request_id=SID,issue=REPO+"#1",state="finished",runner_exit=0,hooks=False)
+        for change in (dict(hooks=None),dict(hooks_effective="off"),dict(hooks_override_applied="true"),dict(state="prepared",hooks_effective=None)):
+            with self.subTest(change=change),mock.patch.object(ISSUE,"post_report") as post,self.assertRaises(ISSUE.Refused):
+                api.record({**row,**change})
+            post.assert_not_called()
+
+    def stop(self, status="blocked", identifier="stop-1", method="hook/completed"):
+        return dict(method=method,params=dict(threadId=SID,turnId="turn-one",run=dict(
+            id=identifier,eventName="stop",executionMode="sync",scope="turn",status=status)))
+
+    def test_codex_continuations_require_matching_hook_evidence(self):
+        draft=dict(type="agentMessage",id="draft",phase="final_answer",text="draft")
+        prompt=dict(type="hookPrompt",id="prompt",fragments=[dict(text="continue",hookRunId="stop-1")])
+        final={**draft,"id":"final","text":"original final"}
+        evidence=[self.stop("running",method="hook/started"),self.stop()]
+        for stream,summary in (([draft,*evidence,prompt,final],[]),([draft,*evidence,prompt,final],[draft,prompt,final]),
+                               (evidence,[draft,prompt,final])):
+            self.assertEqual(ISSUE.codex_final(stream,summary),("final","original final"))
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final([draft,prompt,final])
+        prompt2={**prompt,"id":"prompt2"};second={**draft,"id":"draft2"}
+        self.assertEqual(ISSUE.codex_final([draft,*evidence,prompt,second,*evidence,prompt2,final]), ("final","original final"))
+        for stream,summary in (([draft,*evidence,prompt,final,{**final,"id":"other"}],[]),([draft,*evidence,prompt],[]),
+                               ([draft,*evidence,prompt,final],[final,prompt,draft]),([draft,*evidence,prompt,final],[draft]),
+                               ([draft,*evidence,prompt,final],[{**draft,"text":"conflicting"}]),
+                               ([draft,*evidence,prompt,second,prompt2,final],[])):
+            with self.subTest(stream=stream),self.assertRaises(ISSUE.Refused):ISSUE.codex_final(stream,summary)
+
+    def test_hook_completion_without_start_cannot_authorize_a_prompt(self):
+        draft=dict(type="agentMessage",id="draft",phase="final_answer",text="draft")
+        prompt=dict(type="hookPrompt",id="prompt",fragments=[dict(text="continue",hookRunId="stop-1")])
+        final={**draft,"id":"final","text":"final"}
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final([draft,self.stop(),prompt,final])
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final([self.stop()],[draft,prompt,final])
+
+    def test_hook_prompt_cannot_precede_its_start_and_completion(self):
+        draft=dict(type="agentMessage",id="draft",phase="final_answer",text="draft")
+        prompt=dict(type="hookPrompt",id="prompt",fragments=[dict(text="continue",hookRunId="stop-1")])
+        final={**draft,"id":"final","text":"final"}
+        started=self.stop("running",method="hook/started")
+        for rows in ([draft,prompt,started,self.stop(),final],[draft,started,prompt,self.stop(),final],
+                     [draft,prompt,started,self.stop(),prompt,final]):
+            with self.subTest(rows=rows),self.assertRaises(ISSUE.Refused):ISSUE.codex_final(rows)
+
+    def test_serial_hooks_share_the_item_boundary_for_continuation_and_stop(self):
+        draft=dict(type="agentMessage",id="draft",phase="final_answer",text="draft")
+        final={**draft,"id":"final","text":"final"}
+        prompt=dict(type="hookPrompt",id="prompt",fragments=[dict(text="continue",hookRunId="stop-1"),dict(text="continue",hookRunId="stop-2")])
+        events=[self.stop("running",method="hook/started"),self.stop(),
+                self.stop("running","stop-2","hook/started"),self.stop("blocked","stop-2")]
+        self.assertEqual(ISSUE.codex_final([draft,*events,prompt,final]),("final","final"))
+        events[-1]=self.stop("stopped","stop-2")
+        self.assertEqual(ISSUE.codex_final([draft,*events],[draft]),("draft","draft"))
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final([draft,*events,prompt,final])
+
+    def test_stopped_hook_does_not_supply_an_agent_final_response(self):
+        reason=dict(type="hookPrompt",id="control",fragments=[dict(text="ISSUE_REPORT: {}",hookRunId="stop-1")])
+        events=[self.stop("running",method="hook/started"),self.stop("stopped")]
+        for rows in (events,[dict(type="agentMessage",id="partial",text="incomplete",phase="partial_answer"),*events],events+[reason]):
+            with self.subTest(rows=rows),self.assertRaises(ISSUE.Refused):ISSUE.codex_final(rows)
+
+    def test_blocked_stop_without_prompt_or_followup_never_uses_draft(self):
+        draft=dict(type="agentMessage",id="draft",phase="final_answer",text="draft")
+        prompt=dict(type="hookPrompt",id="prompt",fragments=[dict(text="continue",hookRunId="stop-1")])
+        for rows,summary in (([draft,self.stop()],[]),([draft,self.stop()],[draft]),
+                             ([draft,self.stop(),prompt],[]),([draft,self.stop(),{**draft,"id":"unproven"}],[])):
+            with self.subTest(rows=rows),self.assertRaises(ISSUE.Refused):ISSUE.codex_final(rows,summary)
+
+    def test_stopped_hook_overrides_block_only_with_complete_same_round_evidence(self):
+        draft=dict(type="agentMessage",id="draft",phase="final_answer",text="native terminal answer")
+        starts=[self.stop("running",method="hook/started"),self.stop("running","stop-2","hook/started")]
+        for ends in ([self.stop(),self.stop("stopped","stop-2")],[self.stop("stopped","stop-2"),self.stop()]):
+            self.assertEqual(ISSUE.codex_final([draft,*starts,*ends],[draft]),("draft",draft["text"]))
+        for rows in ([draft,self.stop(),self.stop("stopped","stop-2")],
+                     [draft,*starts,self.stop()],
+                     [draft,self.stop("running",method="hook/started"),self.stop("stopped"),self.stop("running",method="hook/started"),self.stop()]):
+            with self.subTest(rows=rows),self.assertRaises(ISSUE.Refused):ISSUE.codex_final(rows,[draft])
+
+    def test_completed_failed_or_stopped_hooks_do_not_require_a_continuation(self):
+        final=dict(type="agentMessage",id="final",phase="final_answer",text="original final")
+        for status in ("completed","failed","stopped"):
+            rows=[final,self.stop("running",method="hook/started"),self.stop(status)]
+            self.assertEqual(ISSUE.codex_final(rows,[final]),("final",final["text"]))
+
+    def test_duplicate_hook_events_and_conflicting_completions(self):
+        final=dict(type="agentMessage",id="final",phase="final_answer",text="original final")
+        started=self.stop("running",method="hook/started");ended=self.stop("completed")
+        self.assertEqual(ISSUE.codex_final([final,started,started,ended,ended],[final]),("final",final["text"]))
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final([final,started,ended,self.stop()],[final])
+
+    def test_summary_only_continuation_never_reuses_preceding_pass(self):
+        draft=dict(type='agentMessage',id='draft',phase='final_answer',text='ISSUE_REPORT: '+json.dumps(REPORT))
+        prompt=dict(type='hookPrompt',id='prompt',fragments=[dict(text='continue',hookRunId='stop-1')])
+        events=[draft,self.stop('running',method='hook/started'),self.stop()]
+        for summary in ([prompt],[prompt,draft],[prompt,draft,prompt]):
+            with self.subTest(summary=summary),self.assertRaises(ISSUE.Refused):ISSUE.codex_final(events,summary)
+
+    def test_stream_and_summary_share_a_causal_item_order(self):
+        draft=dict(type='agentMessage',id='draft',phase='final_answer',text='draft')
+        final={**draft,'id':'final','text':'genuine final'}
+        prompt=dict(type='hookPrompt',id='prompt',fragments=[dict(text='continue',hookRunId='stop-1')])
+        evidence=[self.stop('running',method='hook/started'),self.stop()]
+        cases=[([draft,*evidence],[draft,prompt,final]),([draft,*evidence],[prompt,final]),
+               ([draft,*evidence,final],[prompt,final]),([draft,*evidence,prompt,final],[final]),
+               ([draft,*evidence,prompt,final],[])]
+        for live,summary in cases:
+            with self.subTest(live=live,summary=summary):self.assertEqual(ISSUE.codex_final(live,summary),('final','genuine final'))
+        for summary in ([prompt,draft,final],[final,prompt],[final,draft,prompt],[draft,final,prompt]):
+            with self.subTest(summary=summary),self.assertRaises(ISSUE.Refused):ISSUE.codex_final([draft,*evidence,prompt,final],summary)
+
+    def test_reused_hook_ids_and_duplicate_items_keep_each_continuation_boundary(self):
+        first=dict(type='agentMessage',id='first',phase='final_answer',text='old')
+        second={**first,'id':'second'};final={**first,'id':'last','text':'actual final'}
+        one=dict(type='hookPrompt',id='p1',fragments=[dict(text='continue',hookRunId='stop-1')])
+        two={**one,'id':'p2'};evidence=[self.stop('running',method='hook/started'),self.stop()]
+        live=[first,*evidence,one,one,second,*evidence]
+        self.assertEqual(ISSUE.codex_final(live,[first,one,second,two,final]),('last','actual final'))
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final(live,[first,one,second,two])
+        with self.assertRaises(ISSUE.Refused):ISSUE.codex_final(live,[first,one,two,second,final])
+        asynchronous={**final,'id':'async','delivery':'async'}
+        self.assertEqual(ISSUE.codex_final([asynchronous,first,*evidence,one,final],[first,one,final,asynchronous]),('last','actual final'))
+
+
+class HooksPending(unittest.TestCase):
+    server=PendingControls.server
+    control=PendingControls.control
+    def test_updated_state_inherits_and_restarts_with_effective_request_value(self):
+        for old in (True,False):
+            original=server_request_row(hooks=old);update=management_request(2,original)
+            server=self.server([original,update]);self.control(server)
+            self.assertIs(server.waiting[0]["hooks"],old)
+            record=server.api.record.call_args.args[0];self.assertIs(record["hooks"],old)
+            rows=[server_comment(original,1),server_comment(update,2),server_comment(record,3,state=True)]
+            restored=ISSUE.ServerIndex(REPO,7)
+            self.assertEqual(restored.bootstrap(rows),list(server.waiting))
+            self.assertIn(original["request_id"],restored.ended)
+
+    def test_updated_state_cannot_forge_inherited_value(self):
+        original=server_request_row(hooks=False);update=management_request(2,original)
+        server=self.server([original,update])
+        with self.assertRaises(ValueError):server.index.state({**update,"state":"updated","hooks":True})
+        self.assertNotIn(original["request_id"],server.index.ended)
+
+    def test_unknown_update_write_keeps_old_hooks_until_exact_readback(self):
+        original=server_request_row(hooks=False);update=management_request(2,original,hooks=True)
+        server=self.server([original,update])
+        server.api.record.side_effect=ISSUE.Refused("response lost")
+        self.control(server)
+        self.assertEqual(list(server.waiting),[original]);self.assertIs(server.waiting[0]["hooks"],False)
+        row=server.pending_control["row"]
+        with redirect_stdout(io.StringIO()):server.reconcile_control([server_comment(row,3,state=True)])
+        self.assertEqual(list(server.waiting),[ISSUE.replacement_request(original,update)])
+        self.assertIs(server.waiting[0]["hooks"],True);self.assertEqual(server.api.record.call_count,1)
+
+
+class HooksExecution(Fixture):
+    def test_inherited_or_explicit_hook_block_is_not_an_agent_report(self):
+        for value in (None,"on","off"):
+            self.control(terminal=dict(num_turns=0))
+            self.invoke("1","--cli","claude",*(["--hooks",value] if value else []),expected=3)
+            self.assertFalse(self.posts())
+
+    def test_unsupported_cli_rejects_override_without_fallback_or_publication(self):
+        for cli in ("codex","claude"):
+            with self.subTest(cli=cli):
+                (self.bin/cli).write_text(f"#!{sys.executable}\nimport sys\nprint('error: unsupported Hooks override', file=sys.stderr)\nsys.exit(2)\n")
+                text=self.invoke("1","--cli",cli,"--hooks","on",expected=3)
+                self.assertIn("Process exit 2",text);self.assertFalse(self.posts())
+
+    def test_native_routes_new_resume_and_last_forward_on_off_or_nothing(self):
+        self.capture_usage=True
+        for cli in ("codex","claude"):
+            for operation in ([],["--resume",SID],["--last"]):
+                for value in (None,"on","off"):
+                    with self.subTest(cli=cli,operation=operation,value=value):
+                        self.invoke("1","--cli",cli,*operation,*(["--hooks",value] if value else []))
+                        args=self.launches()[-1]["args"]
+                        expected=ISSUE.hooks_arguments(cli,SimpleNamespace(hooks=value))
+                        if expected:self.assertEqual(args[args.index(expected[0]):args.index(expected[0])+2],expected)
+                        else:self.assertNotIn("--settings",args);self.assertNotIn("--enable",args);self.assertNotIn("--disable",args)
+                        self.usage_channel.seek(0);end=json.loads(self.usage_channel.read().splitlines()[-1])
+                        if value:self.assertEqual({k:end[k] for k in ("hooks","hooks_effective")},dict(hooks=value=="on",hooks_effective=None))
+                        else:self.assertNotIn("hooks",end)
+
+
+class HooksUpdates(Fixture):
+    start_updates=Updates.start_updates
+    finish_updates=Updates.finish_updates
+
+    def test_zero_turn_hook_result_cannot_publish_even_with_a_valid_report_marker(self):
+        for value in (None,"on","off"):
+            self.control(usage_result=dict(num_turns=0))
+            proc,stream=self.start_updates("claude",*(["--hooks",value] if value else []))
+            self.assertEqual(proc.wait(timeout=8),3);self.assertFalse(self.posts())
+            stream.seek(0);self.assertIn("no Agent turn",stream.read().decode())
+
+    def test_app_server_and_stream_new_resume_forward_and_confirm(self):
+        self.capture_usage=True
+        for cli in ("codex","claude"):
+            for value,operation in (("on",[]),("off",["--resume",SID]),(None,[])):
+                with self.subTest(cli=cli,value=value,operation=operation):
+                    self.control(record_launches=True)
+                    count=len(self.posts())
+                    proc,stream=self.start_updates(cli,*operation,*(["--hooks",value] if value else []))
+                    self.assertEqual(proc.wait(timeout=8),0)
+                    self.assertEqual(len(self.posts()),count+1)
+                    args=self.launches()[-1]["args"]
+                    expected=ISSUE.hooks_arguments(cli,SimpleNamespace(hooks=value))
+                    if expected:self.assertEqual(args[args.index(expected[0]):args.index(expected[0])+2],expected)
+                    else:self.assertNotIn("--settings",args);self.assertNotIn("--enable",args)
+                    self.usage_channel.seek(0);end=json.loads(self.usage_channel.read().splitlines()[-1])
+                    if value:self.assertEqual((end["hooks"],end["hooks_effective"]),(value=="on",None))
+                    else:self.assertNotIn("hooks",end)
+
+    def test_stop_continuations_and_notify_post_final_once_for_both_clis(self):
+        final="確定した原文\nISSUE_REPORT: "+json.dumps(REPORT)
+        for cli in ("codex","claude"):
+            with self.subTest(cli=cli):
+                count=len(self.posts());self.control(hook_stops=3,final=final)
+                proc,stream=self.start_updates(cli,"--hooks","on")
+                self.control(body="Hooks継続中の追加指示")
+                self.invoke("1","--notify")
+                proc.wait(timeout=8);stream.seek(0);text=stream.read().decode()
+                self.assertEqual(proc.returncode,0,text);self.assertEqual(len(self.posts()),count+1)
+                self.assertTrue((self.base/"posted.txt").read_bytes().endswith(final.encode()))
+                self.assertNotIn("intermediate draft",(self.base/"posted.txt").read_text())
+                self.assertNotIn("native Hook diagnostic",(self.base/"posted.txt").read_text())
+                self.assertIn("CLI received the update",text)
+
+    def test_native_blocked_terminal_requires_continuation_or_same_round_stop(self):
+        make=HooksContracts().stop
+        incomplete=make();incomplete["params"]["run"].pop("executionMode")
+        cases=[([make("running",method="hook/started"),make()],3),
+               ([make("running",method="hook/started"),make("running","stop-2","hook/started"),make(),make("stopped","stop-2")],0),
+               ([make("running",method="hook/started"),make("failed")],0),
+               ([make("running",method="hook/started")],3),([incomplete],3)]
+        for events,expected in cases:
+            with self.subTest(events=events):
+                before=len(self.posts());self.control(after_answer_events=events)
+                proc,stream=self.start_updates("codex","--hooks","on")
+                self.assertEqual(proc.wait(timeout=8),expected)
+                self.assertEqual(len(self.posts())-before,int(expected==0))
+                if expected==0:self.assertTrue((self.base/"posted.txt").read_text().endswith('更新反映済み\nISSUE_REPORT: '+json.dumps(REPORT)))
+
+    def test_summary_only_hook_prompt_does_not_publish_the_preceding_pass(self):
+        make=HooksContracts().stop
+        prompt=dict(type='hookPrompt',id='prompt',fragments=[dict(text='continue',hookRunId='stop-1')])
+        draft=dict(type='agentMessage',id='answer',phase='final_answer',text='old draft\nISSUE_REPORT: '+json.dumps(REPORT))
+        for summary in ([prompt],[prompt,draft]):
+            before=len(self.posts());self.control(final=draft['text'],after_answer_events=[make('running',method='hook/started'),make()],completion_items=summary)
+            proc,out=self.start_updates('codex','--hooks','on')
+            self.assertEqual(proc.wait(timeout=8),3);self.assertEqual(len(self.posts()),before)
+
+    def test_disconnected_notify_probe_never_stops_either_cli_or_resets_policy(self):
+        for cli in ('codex','claude'):
+            with self.subTest(cli=cli):
+                self.control(record_launches=True);before=len(self.posts());launches=len(self.launches())
+                proc,out=self.start_updates(cli,'--hooks','on','--hook-policy',json.dumps(HookPolicyContracts().policy()))
+                target=ISSUE.Workspace(REPO,str(self.root),True)
+                context=json.loads((self.base/'hook-contexts.jsonl').read_text().splitlines()[-1])
+                with ISSUE.socket.socket(ISSUE.socket.AF_UNIX) as connection:
+                    connection.settimeout(2);connection.connect(ISSUE.update_address(target,1))
+                    # helloの未読データを残して切断し、受信側のresetを確実に発生させる。
+                    self.assertEqual(connection.recv(1,ISSUE.socket.MSG_PEEK),b'{')
+                self.control(body='接続確認の切断後も追加指示を受け付ける')
+                self.invoke('1','--notify')
+                self.assertEqual(proc.wait(timeout=8),0)
+                out.seek(0);text=out.read().decode();self.assertIn('CLI received the update',text)
+                self.assertEqual(len(self.posts()),before+1);self.assertEqual(len(self.launches()),launches+1)
+                self.assertEqual(json.loads((self.base/'hook-contexts.jsonl').read_text().splitlines()[-1]),context)
+                self.assertFalse(Path(context['state_path']).exists())
+                self.assertNotIn('ConnectionResetError',text)
+
+    def test_unverified_or_wrong_turn_stop_does_not_choose_latest_draft(self):
+        for controls in (dict(missing_hook_evidence=True),dict(hook_turn="other-turn"),dict(hook_thread=OTHER)):
+            with self.subTest(controls=controls):
+                self.control(hook_stops=2,**controls)
+                proc,stream=self.start_updates("codex","--hooks","on")
+                self.assertEqual(proc.wait(timeout=8),3);self.assertFalse(self.posts())
+
+    def test_hooks_do_not_mask_native_failure_quota_or_user_stop(self):
+        for cli in ("codex","claude"):
+            for failure in ("quota","stop"):
+                with self.subTest(cli=cli,failure=failure):
+                    controls=(dict(codex_events=[dict(method="error",params=dict(threadId=SID,turnId="turn-one",willRetry=False,
+                                   error=dict(codexErrorInfo="usageLimitExceeded",message="fixture quota")))]) if cli=="codex" else
+                              dict(before_result_events=[dict(type="assistant",session_id=SID,error="rate_limit",message=dict(content=[]))],
+                                   error_result=True,usage_result=dict(errors=["You've hit your 5-hour limit"])))
+                    self.control(hook_stops=2,**(controls if failure=="quota" else {}))
+                    proc,stream=self.start_updates(cli,"--hooks","off")
+                    if failure=="stop":proc.send_signal(signal.SIGTERM)
+                    self.assertNotEqual(proc.wait(timeout=8),0)
+                    if failure=="quota":
+                        stream.seek(0);self.assertIn("USAGE_LIMIT",stream.read().decode())
+                    self.assertFalse(self.posts())
+
+    def test_startup_or_execution_rejection_does_not_retry_without_override(self):
+        for cli in ("codex","claude"):
+            self.control(codex_reject=True,error_result=True)
+            proc,stream=self.start_updates(cli,"--hooks","on")
+            self.assertEqual(proc.wait(timeout=8),3);self.assertFalse(self.posts())
+
+
+class HooksEndRecords(unittest.TestCase):
+    server=ExecutionEndRecords.server
+    collect=ExecutionEndRecords.collect
+
+    def worker(self):
+        server=self.server();worker=next(iter(server.running.values()))
+        rid=worker['request']['request_id'];worker['request']['hooks']=False
+        server.index.prepared[rid]['hooks']=False
+        worker.update(event_buffer=b'',started=True)
+        return server,worker
+
+    def event(self, value=False):
+        return dict(event='ended',at=1,time='12:00',work='PASS',cli='PASS',posting='SUCCESS',launched=True,valid=True,exit=0,
+                    hooks=value,hooks_effective=None,usage=ISSUE.unavailable_usage('codex'))
+
+    def test_worker_end_preserves_hooks_and_existing_usage_through_full_state(self):
+        server,worker=self.worker();row=self.event()
+        server.display_events(worker,(json.dumps(row)+'\n').encode())
+        self.assertFalse(worker['event_invalid'])
+        with mock.patch.object(server.api,'record') as post:self.collect(server)
+        finished=post.call_args.args[0]
+        self.assertEqual((finished['hooks'],finished['hooks_effective']),(False,None))
+        self.assertEqual(finished['usage'],row['usage']);self.assertNotIn('hooks_override_applied',finished)
+        self.assertIn(worker['request']['request_id'],server.index.ended)
+
+    def test_wrong_worker_metadata_and_missing_frame_never_claim_application(self):
+        for wrong_frame in (False,True):
+            server,worker=self.worker()
+            if wrong_frame:
+                server.display_events(worker,(json.dumps(self.event(True))+'\n').encode())
+                self.assertTrue(worker['event_invalid'])
+            with mock.patch.object(server.api,'record') as post:self.collect(server)
+            finished=post.call_args.args[0]
+            self.assertEqual((finished['hooks'],finished['hooks_effective']),(False,None))
+            self.assertNotIn('hooks_override_applied',finished)
+
+
+class HooksOperationsDocs(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory(prefix="issue-hook-doc-");self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name);scripts=self.root/"scripts";scripts.mkdir()
+        doc=SCRIPT.with_name("README.md").read_text()
+        self.section=doc.split("#### 要求専用の有限継続を試す非AI Hook",1)[1].split("#### CLI別の配置",1)[0]
+        self.script=scripts/"stop_once.py";self.script.write_text(ISSUE.HOOK_PROGRAM)
+        self.candidate=self.root/"candidate.py"
+        self.context=self.new_context()
+
+    def new_context(self, **policy):
+        slot=self.root/(str(uuid.uuid4())+'.json');slot.write_text('null\n');slot.chmod(0o600)
+        return dict(schema_version=1,issue=REPO+'#1',request_id=str(uuid.uuid4()),body_sha256='a'*64,cli='codex',workspace_root=str(self.root),
+                    hook_policy=dict(profile='syntax-check',max_continuations=3,max_elapsed_seconds=1800,max_no_progress=1,**policy),
+                    state_path=str(slot),started_at=time.time(),started_monotonic_ns=time.monotonic_ns())
+
+    def run_hook(self, event=None, context=True):
+        event=dict(hook_event_name='Stop',stop_hook_active=False) if event is None else event
+        if isinstance(event,dict):event={"cwd":str(self.root),**event}
+        raw=json.dumps(event).encode() if isinstance(event,(dict,list)) else event
+        env=dict(os.environ);env.pop('ISSUE_RUNNER_HOOK_CONTEXT',None)
+        if context is not False:env['ISSUE_RUNNER_HOOK_CONTEXT']=json.dumps(self.context if context is True else context)
+        result=subprocess.run([sys.executable,'-B',str(self.script)],input=raw,capture_output=True,cwd=self.root,env=env,timeout=5)
+        self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stderr,b'')
+        self.assertEqual(len(result.stdout.splitlines()),1)
+        return json.loads(result.stdout)
+
+    def state(self):return json.loads(Path(self.context['state_path']).read_text())
+
+    def test_no_progress_stops_without_reset_on_new_stop_or_notification(self):
+        self.candidate.write_text('def broken(:\n')
+        self.assertEqual(self.run_hook()['decision'],'block')
+        self.assertIs(self.run_hook(dict(hook_event_name='Stop',stop_hook_active=True))['continue'],False)
+        self.assertEqual(self.state()['outcome'],'no_progress');self.assertEqual(self.state()['continuations'],1)
+        self.assertIs(self.run_hook()['continue'],False)
+        self.candidate.write_text("raise RuntimeError('must not execute')\n")
+        self.assertIs(self.run_hook()['continue'],False);self.assertEqual(self.state()['outcome'],'no_progress')
+        self.context=self.new_context();self.assertEqual(self.run_hook(),{})
+
+    def test_zero_and_finite_continuation_limits(self):
+        self.candidate.write_text('def broken(:\n')
+        for cap in (0,1,3):
+            self.context=self.new_context();self.context['hook_policy'].update(max_continuations=cap,max_no_progress=10)
+            for count in range(cap):self.assertEqual(self.run_hook()['decision'],'block')
+            self.assertIs(self.run_hook()['continue'],False)
+            self.assertEqual(self.state()['continuations'],cap);self.assertEqual(self.state()['outcome'],'continuation_limit')
+
+    def test_elapsed_limit_and_independent_request_contexts(self):
+        self.candidate.write_text('def broken(:\n')
+        first=self.context;other=self.new_context();other['cli']='claude'
+        self.assertEqual(self.run_hook()['decision'],'block')
+        self.assertEqual(self.run_hook(context=other)['decision'],'block')
+        self.assertEqual(json.loads(Path(other['state_path']).read_text())['continuations'],1)
+        self.assertEqual(self.state()['continuations'],1)
+        self.context=self.new_context();self.context['started_monotonic_ns']-=2_000_000_000
+        self.context['hook_policy']['max_elapsed_seconds']=1
+        self.assertIs(self.run_hook()['continue'],False);self.assertEqual(self.state()['outcome'],'elapsed_limit')
+        self.assertNotEqual(first['request_id'],other['request_id'])
+
+    def test_input_unknown_profile_missing_corrupt_or_wrong_state_fail_closed(self):
+        self.candidate.write_text('def broken(:\n')
+        for raw in (b'bad JSON',b'x'*65537,[],{},dict(hook_event_name='Stop',stop_hook_active='false')):
+            self.assertIs(self.run_hook(raw)['continue'],False)
+        self.assertEqual(self.run_hook(context=False),{})
+        for field,value in (('profile','unknown'),('max_continuations',True),('max_elapsed_seconds',0)):
+            context=self.new_context();context['hook_policy'][field]=value
+            self.assertIs(self.run_hook(context=context)['continue'],False)
+        for field,value in (('schema_version',True),('started_monotonic_ns',False),('started_at',float('nan')),
+                            ('request_id','not-a-uuid'),('body_sha256','not-a-sha')):
+            context=self.new_context();context[field]=value
+            self.assertIs(self.run_hook(context=context)['continue'],False)
+        slot=Path(self.context['state_path'])
+        for value in ('','bad JSON','{}','{"context":"wrong"}', '{"profile":1,"profile":2}'):
+            slot.write_text(value);self.assertIs(self.run_hook()['continue'],False)
+        slot.unlink();self.assertIs(self.run_hook()['continue'],False)
+        self.assertFalse(slot.exists())
+
+    def test_progress_and_all_fixed_profiles_without_other_cli_calls(self):
+        self.context['hook_policy']['profile']='documentation-check'
+        doc=self.root/'README.md';doc.write_text('# Candidate\n')
+        self.assertEqual(self.run_hook()['decision'],'block')
+        doc.write_text('# Candidate\n## Usage\n')
+        self.assertEqual(self.run_hook()['decision'],'block');self.assertEqual(self.state()['no_progress'],0)
+        doc.write_text('# Candidate\n## Usage\n## Checks\n')
+        self.assertEqual(self.run_hook(),{})
+        source=self.section.split('```python\n',1)[1].split('\n```',1)[0]
+        (self.root/'test_candidate.py').write_text(source)
+        self.context=self.new_context();self.context['hook_policy']['profile']='focused-tests'
+        self.candidate.write_text('value = 2\n');self.assertEqual(self.run_hook()['decision'],'block')
+        self.candidate.write_text('value = 1\n');self.assertEqual(self.run_hook(),{})
+        self.assertFalse(list(self.root.rglob('__pycache__')))
+
+    def test_warnings_secrets_permissions_and_interrupted_checks(self):
+        self.candidate.write_text('if 1 is 1: pass\n')
+        self.assertEqual(self.run_hook(dict(hook_event_name='Stop',stop_hook_active=False,private='never-echo')), {})
+        state=self.state();state['outcome']='checking';Path(self.context['state_path']).write_text(json.dumps(state))
+        self.assertIs(self.run_hook()['continue'],False)
+        self.context=self.new_context();Path(self.context['state_path']).chmod(0o644)
+        self.assertIs(self.run_hook()['continue'],False)
+        self.context=self.new_context();self.candidate.write_bytes(b'x'*131073)
+        self.assertIs(self.run_hook()['continue'],False)
+
+    def test_documented_copyable_isolation_setup_and_settings(self):
+        doc=SCRIPT.with_name('README.md').read_text()
+        section=doc.split('### 3.3 Hooks初期設定',1)[1].split('### 3.4 ',1)[0]
+        blocks=re.findall(r'```sh\n(.*?)\n```',section,re.S)
+        env=dict(os.environ,ISSUE_HOOK_ROOT=str(self.root))
+        for name in ('.codex','.claude'):(self.root/name).mkdir()
+        selected=[block for block in blocks if block.startswith('cat >')]
+        self.assertEqual(len(selected),1)
+        for block in selected:
+            result=subprocess.run(['bash','--noprofile','--norc','-c',block],cwd=self.root,env=env,capture_output=True,text=True,timeout=10)
+            self.assertEqual(result.returncode,0,result.stderr)
+            if 'check_hook.py' in block:self.assertIn('Temporary Hook outcome: continuation_limit',result.stdout)
+        self.assertIn('issue --init-hooks\n',section);self.assertIn('issue --init-hooks --apply\n',section)
+        for raw in re.findall(r'```json\n(.*?)\n```',doc,re.S):json.loads(raw,object_pairs_hook=ISSUE.unique_json)
+        anchors=set()
+        for heading in re.findall(r'^#{1,6} (.+)$',doc,re.M):
+            anchor=re.sub(r'[^\w\- ]','',heading.lower()).replace(' ','-');anchors.add(anchor)
+        for anchor in re.findall(r'\]\(#([^)]*)\)',doc):self.assertIn(anchor,anchors)
+
+    def test_terminal_no_progress_never_reopens_after_improvement_for_either_cli(self):
+        doc=self.root/'README.md'
+        for cli in ('codex','claude'):
+            self.context=self.new_context();self.context['cli']=cli
+            self.context['hook_policy'].update(profile='documentation-check',max_continuations=5)
+            doc.write_text('');self.assertEqual(self.run_hook()['decision'],'block')
+            self.assertIs(self.run_hook()['continue'],False);stopped=self.state()
+            self.assertEqual(stopped['outcome'],'no_progress')
+            for content in ('# Candidate\n','# Candidate\n## Usage\n## Checks\n'):
+                doc.write_text(content)
+                for active in (False,True):
+                    result=self.run_hook(dict(hook_event_name='Stop',stop_hook_active=active))
+                    self.assertIs(result['continue'],False);self.assertEqual(self.state(),stopped)
+            self.context=self.new_context();self.context['cli']=cli
+            self.context['hook_policy']['profile']='documentation-check';self.assertEqual(self.run_hook(),{})
+
+    def test_terminal_limits_and_unavailable_check_remain_terminal(self):
+        for reason in ('continuation_limit','elapsed_limit','unavailable'):
+            self.context=self.new_context();self.candidate.unlink(missing_ok=True)
+            if reason=='elapsed_limit':
+                self.context['hook_policy']['max_elapsed_seconds']=1;self.context['started_monotonic_ns']-=2_000_000_000
+            elif reason=='continuation_limit':
+                self.context['hook_policy']['max_continuations']=0;self.candidate.write_text('def bad(:\n')
+            self.assertIs(self.run_hook()['continue'],False);self.assertEqual(self.state()['outcome'],reason)
+            stopped=self.state();self.candidate.write_text('value = 1\n')
+            self.assertIs(self.run_hook()['continue'],False);self.assertEqual(self.state(),stopped)
+
+    def test_cwd_must_match_root_or_ordinary_subdirectory(self):
+        self.candidate.write_text('def bad(:\n');sub=self.root/'src';sub.mkdir()
+        for cwd in (self.root,sub):
+            self.context=self.new_context()
+            self.assertEqual(self.run_hook(dict(hook_event_name='Stop',stop_hook_active=False,cwd=str(cwd)))['decision'],'block')
+        other=tempfile.TemporaryDirectory(prefix='issue-other-workspace-');self.addCleanup(other.cleanup)
+        linked=self.root/'linked';linked.symlink_to(other.name,target_is_directory=True)
+        nested=self.root/'checkout';nested.mkdir();(nested/'.git').write_text('gitdir: /fixture/unrelated')
+        for cwd in (other.name,str(linked),str(nested),'relative',None,str(self.root/'missing')):
+            self.context=self.new_context()
+            result=self.run_hook(dict(hook_event_name='Stop',stop_hook_active=False,cwd=cwd))
+            self.assertIs(result['continue'],False)
+            self.assertIs(self.run_hook()['continue'],False)
+        self.context=self.new_context()
+        self.assertIs(self.run_hook(b'{"hook_event_name":"Stop","stop_hook_active":false}')['continue'],False)
+
+    def test_condition_met_is_not_a_limit_and_notifications_preserve_counters(self):
+        doc=self.root/'README.md';self.context['hook_policy'].update(profile='documentation-check',max_continuations=5)
+        doc.write_text('# Candidate\n');self.assertEqual(self.run_hook()['decision'],'block')
+        doc.write_text('# Candidate\n## Usage\n## Checks\n');self.assertEqual(self.run_hook(),{})
+        before=self.state();self.assertEqual(before['continuations'],1)
+        doc.write_text('# Candidate\n');self.assertEqual(self.run_hook()['decision'],'block')
+        self.assertEqual(self.state()['continuations'],2);self.assertEqual(self.state()['context'],before['context'])
+
+    def test_only_pure_checks_reuse_cache_and_focused_dependencies_are_rechecked(self):
+        marker=self.root/'check-count'
+        source=self.script.read_text().replace('def main():',
+            'original_check = check\ndef check(profile, contents):\n    with (ROOT / "check-count").open("a") as output: output.write("checked\\n")\n    return original_check(profile, contents)\n\ndef main():')
+        self.script.write_text(source);self.candidate.write_text('value = 1\n')
+        self.assertEqual(self.run_hook(),{});self.assertEqual(self.run_hook(),{})
+        self.assertEqual(len(marker.read_text().splitlines()),1)
+        dependency=self.root/'dependency.txt';dependency.write_text('PASS')
+        (self.root/'test_candidate.py').write_text('from pathlib import Path\nimport unittest\nclass CandidateTests(unittest.TestCase):\n def test_focused(self):\n  self.assertEqual(Path(__file__).with_name("dependency.txt").read_text(),"PASS")\n')
+        self.context=self.new_context();self.context['hook_policy']['profile']='focused-tests'
+        self.assertEqual(self.run_hook(),{});dependency.write_text('FAIL')
+        self.assertEqual(self.run_hook()['decision'],'block')
+        self.assertEqual(len(marker.read_text().splitlines()),3)
+
+    def test_custom_profiles_do_not_reuse_unproved_dependency_cache(self):
+        source=self.script.read_text().replace('"syntax-check": ("candidate.py",),',
+            '"syntax-check": ("candidate.py",),\n    "project-check": ("candidate.py",),')
+        source=source.replace('def check(profile, contents):',
+            'def check(profile, contents):\n    if profile == "project-check":\n        return int((ROOT / "dependency.txt").read_text() != "PASS")')
+        self.script.write_text(source);self.candidate.write_text('value = 1\n')
+        dependency=self.root/'dependency.txt';dependency.write_text('PASS')
+        self.context['hook_policy']['profile']='project-check';self.assertEqual(self.run_hook(),{})
+        dependency.write_text('FAIL');self.assertEqual(self.run_hook()['decision'],'block')
+
+    def test_request_workspace_is_bound_even_when_foreign_hook_and_cwd_match(self):
+        other=self.root/'other';(other/'scripts').mkdir(parents=True)
+        (other/'scripts/stop_once.py').write_text(ISSUE.HOOK_PROGRAM);(other/'candidate.py').write_text('def bad(:\n')
+        self.script=other/'scripts/stop_once.py'
+        for cli in ('codex','claude'):
+            self.context=self.new_context();self.context['cli']=cli
+            result=self.run_hook(dict(hook_event_name='Stop',cwd=str(other),stop_hook_active=False))
+            self.assertIs(result['continue'],False);self.assertEqual(self.state()['outcome'],'workspace_mismatch')
+            self.script=self.root/'scripts/stop_once.py'
+            self.candidate.write_text('def bad(:\n');self.assertIs(self.run_hook()['continue'],False)
+            self.script=other/'scripts/stop_once.py'
+        for value in (None,'relative',str(self.root/'missing'),str(self.root/'other/..')):
+            context=self.new_context();context['workspace_root']=value
+            self.assertIs(self.run_hook(context=context)['continue'],False)
+
+    def test_profile_input_paths_cannot_escape_workspace_or_open_special_files(self):
+        outside=tempfile.TemporaryDirectory(prefix='hook-outside-');self.addCleanup(outside.cleanup)
+        foreign=Path(outside.name);(foreign/'candidate.py').write_text('def bad(:\n')
+        for cli in ('codex','claude'):
+            self.context=self.new_context();self.context['cli']=cli
+            self.candidate.symlink_to(foreign/'candidate.py')
+            self.assertIs(self.run_hook()['continue'],False);self.assertEqual(self.state()['outcome'],'unavailable')
+            self.candidate.unlink();self.candidate.write_text('def bad(:\n')
+            self.assertIs(self.run_hook()['continue'],False);self.candidate.unlink()
+        inside=self.root/'src';inside.mkdir();(inside/'candidate.py').write_text('value = 1\n')
+        self.candidate.symlink_to(inside/'candidate.py');self.context=self.new_context();self.assertEqual(self.run_hook(),{})
+        self.candidate.unlink();self.candidate.symlink_to(foreign/'candidate.py')
+        self.assertIs(self.run_hook()['continue'],False);self.assertEqual(self.state()['outcome'],'unavailable')
+        self.candidate.unlink();os.mkfifo(self.candidate);self.context=self.new_context()
+        self.assertIs(self.run_hook()['continue'],False);self.candidate.unlink()
+        (self.root/'linked').symlink_to(foreign,target_is_directory=True)
+        self.script.write_text(ISSUE.HOOK_PROGRAM.replace('"syntax-check": ("candidate.py",),','"syntax-check": ("linked/candidate.py",),'))
+        self.context=self.new_context();self.assertIs(self.run_hook()['continue'],False)
+
+
+
+class HookPolicyContracts(unittest.TestCase):
+    def policy(self, **fields):
+        return dict(profile="syntax-check",max_continuations=3,max_elapsed_seconds=1800,max_no_progress=1,**fields)
+
+    def test_cli_and_request_policy_validation(self):
+        good=self.policy()
+        opts=ISSUE.parse_args(['1','--hooks','on','--hook-policy',json.dumps(good)])
+        self.assertEqual(opts.hook_policy,good)
+        for field,values in [('profile',['../x','a/b','$(x)','',None]),('max_continuations',[-1,11,True,1.5]),
+                             ('max_elapsed_seconds',[0,86401,False]),('max_no_progress',[0,11,True])]:
+            for value in values:
+                bad={**good,field:value}
+                with self.subTest(field=field,value=value):
+                    self.assertFalse(ISSUE.valid_hook_policy(bad))
+                    with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(['1','--hooks','on','--hook-policy',json.dumps(bad)])
+        for value in ({},None,{**good,'extra':1}):self.assertFalse(ISSUE.valid_hook_policy(value))
+        for args in (['1','--hook-policy',json.dumps(good)],['1','--hooks','off','--hook-policy',json.dumps(good)],
+                     ['1','--hooks','on','--notify','--hook-policy',json.dumps(good)],
+                     ['1','--hooks','on','--hook-policy',json.dumps(good),'--hook-policy',json.dumps(good)],
+                     ['--server','--repo',REPO,'--hooks','on','--hook-policy',json.dumps(good)]):
+            with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
+        for value in ('{"profile":"x","profile":"y"}','null','{"max_continuations":NaN}'):
+            with self.assertRaises(ISSUE.Refused):ISSUE.parse_args(['1','--hooks','on','--hook-policy',value])
+        for action in ('start','resume'):
+            row=server_request_row(action=action,hooks=True,hook_policy=good)
+            if action=='resume':row['session_id']=SID
+            self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1),row)
+            for fields in ({'hooks':False},{'hook_policy':None},{'hooks':None}):
+                with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps({**row,**fields}),REPO,1)
+        original=server_request_row(hooks=True,hook_policy=good)
+        for action in ('notify','cancel','stop','release'):
+            row=management_request(2,original,action=action,hook_policy=good)
+            with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1)
+
+    def test_update_policy_inherits_replaces_clears_and_disables(self):
+        original=server_request_row(hooks=True,hook_policy=self.policy())
+        cases=[({},self.policy()),({'hook_policy':{**self.policy(),'max_continuations':0}}, {**self.policy(),'max_continuations':0}),
+               ({'hook_policy':None},None),({'hooks':False},None)]
+        for fields,expected in cases:
+            command=management_request(2,original,**fields)
+            ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(command),REPO,1)
+            changed=ISSUE.replacement_request(original,command);self.assertEqual(changed.get('hook_policy'),expected)
+            row=ISSUE.updated_control_row(command,original,'updated')
+            self.assertEqual(row.get('hook_policy'),expected);self.assertIn('hook_policy',row)
+            index=ISSUE.ServerIndex(REPO,7)
+            history=[server_comment(original,1),server_comment(command,2),server_comment(row,3,state=True)]
+            self.assertEqual(index.bootstrap(history),[changed])
+            wrong={**row,'hook_policy':{**self.policy(),'max_continuations':9}}
+            bad=ISSUE.ServerIndex(REPO,7);bad.ingest(history[:2])
+            with self.assertRaises(ValueError):bad.state(wrong)
+        for fields in ({'hooks':False,'hook_policy':None},{'hooks':False,'hook_policy':self.policy()}):
+            command=management_request(2,original,**fields)
+            with self.assertRaises(ValueError):ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(command),REPO,1)
+        unset=server_request_row()
+        with self.assertRaises(ValueError):ISSUE.replacement_request(unset,management_request(2,unset,hook_policy=self.policy()))
+
+    def test_environment_is_fixed_isolated_and_never_inherited_implicitly(self):
+        p=self.policy();context=dict(hook_policy=p,request_id=SID,workspace_root=str(Path.cwd().resolve()))
+        opts=SimpleNamespace(hook_policy=p,hook_context=context)
+        with mock.patch.dict(os.environ,{'ISSUE_RUNNER_HOOK_CONTEXT':'stale'}):
+            first=ISSUE.hook_environment(opts)['ISSUE_RUNNER_HOOK_CONTEXT']
+            self.assertEqual(ISSUE.hook_environment(opts)['ISSUE_RUNNER_HOOK_CONTEXT'],first)
+            self.assertNotIn('ISSUE_RUNNER_HOOK_CONTEXT',ISSUE.hook_environment(SimpleNamespace()))
+        row=json.loads(first);self.assertEqual(row['request_id'],SID)
+        self.assertGreater(row['started_at'],0);self.assertGreater(row['started_monotonic_ns'],0)
+
+
+class HookPolicyControls(unittest.TestCase):
+    server=PendingControls.server
+    control=PendingControls.control
+    def test_effective_state_and_waiting_queue_remain_consistent(self):
+        original=server_request_row(hooks=True,hook_policy=HookPolicyContracts().policy())
+        for fields in ({},{'hooks':False},{'hook_policy':None}):
+            command=management_request(2,original,**fields)
+            server=self.server([original,command]);self.control(server)
+            self.assertEqual(server.waiting[0],ISSUE.replacement_request(original,command))
+            row=server.api.record.call_args.args[0]
+            self.assertEqual(row,ISSUE.updated_control_row(command,original,'updated'))
+
+
+class HookPolicyExecution(Fixture):
+    start_updates=Updates.start_updates
+
+    def contexts(self):
+        path=self.base/'hook-contexts.jsonl'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_both_native_routes_new_resume_last_keep_the_fixed_contract(self):
+        policy=HookPolicyContracts().policy();self.capture_usage=True
+        for cli in ('codex','claude'):
+            for operation in ([],['--resume',SID],['--last']):
+                with self.subTest(cli=cli,operation=operation):
+                    self.invoke('1','--cli',cli,*operation,'--hooks','on','--hook-policy',json.dumps(policy))
+                    context=self.contexts()[-1]
+                    self.assertEqual(context['request_id'],SID);self.assertEqual(context['issue'],REPO+'#1')
+                    self.assertEqual(context['hook_policy'],policy);self.assertEqual(context['cli'],cli)
+                    self.assertEqual(context['body_sha256'],hashlib.sha256('合成指示'.encode()).hexdigest())
+                    self.assertEqual(context['workspace_root'],str(self.root.resolve()))
+                    self.assertGreater(context['started_at'],0);self.assertFalse(Path(context['state_path']).exists())
+                    self.usage_channel.seek(0);end=json.loads(self.usage_channel.read().splitlines()[-1])
+                    self.assertEqual(end['hook_policy'],policy);self.assertIsNone(end['hook_policy_applied'])
+        count=len(self.contexts());self.env['ISSUE_RUNNER_HOOK_CONTEXT']='stale'
+        self.invoke('1','--cli','claude','--hooks','off');self.assertEqual(len(self.contexts()),count)
+
+    def test_both_update_routes_notify_preserves_context_and_initial_hash(self):
+        policy=HookPolicyContracts().policy()
+        for cli in ('codex','claude'):
+            self.control(record_launches=True,hook_stops=2)
+            before=len(self.contexts());proc,stream=self.start_updates(cli,'--hooks','on','--hook-policy',json.dumps(policy))
+            context=self.contexts()[-1];self.assertEqual(len(self.contexts()),before+1)
+            self.control(body='追加通知はポリシーをリセットしない')
+            self.invoke('1','--notify');self.assertEqual(proc.wait(timeout=8),0)
+            self.assertEqual(self.contexts()[-1],context);self.assertFalse(Path(context['state_path']).exists())
+            stream.seek(0);self.assertIn('CLI received the update',stream.read().decode())
+            self.assertNotEqual(context['body_sha256'],hashlib.sha256('追加通知はポリシーをリセットしない'.encode()).hexdigest())
+
+    def test_manual_runs_on_same_issue_use_new_identity_and_policy(self):
+        contexts=[]
+        for limit in (1,0):
+            policy={**HookPolicyContracts().policy(),'max_continuations':limit}
+            self.invoke('1','--cli','claude','--hooks','on','--hook-policy',json.dumps(policy))
+            contexts.append(self.contexts()[-1]);self.assertEqual(contexts[-1]['hook_policy'],policy)
+        self.assertNotEqual(contexts[0]['request_id'],contexts[1]['request_id'])
+        self.assertNotEqual(contexts[0]['state_path'],contexts[1]['state_path'])
+
+    def test_prelaunch_sha_rejection_has_no_policy_application(self):
+        self.capture_usage=True;self.control(body='changed')
+        policy=HookPolicyContracts().policy()
+        # 独立した要求IDに対する不一致SHAを指定し、取得前後の既存契約を通す。
+        self.capture_usage=False
+        self.invoke('1','--hooks','on','--hook-policy',json.dumps(policy),'--request-id',SID,'--body-sha256','a'*64,expected=2)
+        self.assertFalse(self.contexts());self.assertFalse(self.launches());self.assertFalse(self.posts())
+
+
+class HookPolicyHistory(unittest.TestCase):
+    def test_prepared_finished_and_unknown_bind_exact_policy(self):
+        policy=HookPolicyContracts().policy();request=server_request_row(hooks=True,hook_policy=policy,exclusive_with=[2])
+        prepared={k:request[k] for k in ('schema_version','request_id','issue','action','body_sha256','exclusive_with','hooks','hook_policy')}
+        prepared['state']='prepared'
+        finished=dict(schema_version=1,request_id=request['request_id'],issue=request['issue'],state='finished',runner_exit=0,
+                      **ISSUE.hooks_record(SimpleNamespace(hooks='on',hook_policy=policy),dict(launch_started=True)))
+        history=[server_comment(request,1),server_comment(prepared,2,state=True)]
+        index=ISSUE.ServerIndex(REPO,7);self.assertEqual(index.bootstrap(history),[])
+        self.assertTrue(index.blocked(server_request_row(2,2)))
+        index.ingest([server_comment(finished,3,state=True)])
+        self.assertEqual(index.finished[request['request_id']],finished)
+        for fields in (dict(hook_policy={**policy,'max_continuations':8}),dict(hook_policy=None),dict(hook_policy_applied='true'),
+                       dict(hook_policy_stop_reason='invented')):
+            broken=ISSUE.ServerIndex(REPO,7);broken.bootstrap(history)
+            with self.subTest(fields=fields),self.assertRaises(ValueError):broken.state({**finished,**fields})
+
+    def test_server_end_channel_rejects_other_policy_but_preserves_fallback(self):
+        base=HooksEndRecords();base.addCleanup=self.addCleanup
+        server,worker=base.worker();policy=HookPolicyContracts().policy()
+        worker['request'].update(hooks=True,hook_policy=policy)
+        server.index.prepared[worker['request']['request_id']].update(hooks=True,hook_policy=policy)
+        row={**base.event(True),'hook_policy':policy,'hook_policy_applied':None,'hook_policy_stop_reason':None}
+        server.display_events(worker,(json.dumps(row)+'\n').encode());self.assertFalse(worker['event_invalid'])
+        with mock.patch.object(server.api,'record') as post:base.collect(server)
+        end=post.call_args.args[0];self.assertEqual(end['hook_policy'],policy);self.assertIsNone(end['hook_policy_applied'])
+
+    def test_wrong_worker_policy_is_rejected_without_losing_requested_fallback(self):
+        base=HooksEndRecords();base.addCleanup=self.addCleanup
+        server,worker=base.worker();policy=HookPolicyContracts().policy()
+        worker['request'].update(hooks=True,hook_policy=policy)
+        server.index.prepared[worker['request']['request_id']].update(hooks=True,hook_policy=policy)
+        row={**base.event(True),'hook_policy':{**policy,'profile':'other'},'hook_policy_applied':True,'hook_policy_stop_reason':None}
+        server.display_events(worker,(json.dumps(row)+'\n').encode());self.assertTrue(worker['event_invalid'])
+        with mock.patch.object(server.api,'record') as post:base.collect(server)
+        end=post.call_args.args[0];self.assertEqual(end['hook_policy'],policy)
+        self.assertIsNone(end['hook_policy_applied']);self.assertNotIn('hooks_override_applied',end)
+
+    def test_pending_unknown_write_does_not_apply_policy_until_exact_readback(self):
+        base=PendingControls();base.addCleanup=self.addCleanup
+        policy=HookPolicyContracts().policy();request=server_request_row(hooks=True,hook_policy=policy)
+        update=management_request(2,request,hook_policy=None)
+        server=base.server([request,update]);server.api.record.side_effect=ISSUE.Refused('response lost')
+        with redirect_stdout(io.StringIO()):base.control(server)
+        self.assertEqual(list(server.waiting),[request]);row=server.pending_control['row']
+        with redirect_stdout(io.StringIO()):server.reconcile_control([server_comment(row,3,state=True)])
+        self.assertNotIn('hook_policy',server.waiting[0]);self.assertEqual(server.api.record.call_count,1)
+
+
+class HookAppliedEvidence(unittest.TestCase):
+    def metadata(self):
+        return dict(hooks=True,hook_policy=HookPolicyContracts().policy(),hook_policy_applied=None,hook_policy_stop_reason=None)
+
+    def test_applied_true_or_unproved_false_is_rejected_before_publication_and_restore(self):
+        request=server_request_row(hooks=True,hook_policy=HookPolicyContracts().policy())
+        prepared={k:request[k] for k in ('schema_version','request_id','issue','action','body_sha256','hooks','hook_policy')};prepared['state']='prepared'
+        end=dict(schema_version=1,request_id=request['request_id'],issue=request['issue'],state='finished',runner_exit=0,**self.metadata())
+        api=ISSUE.ServerAPI(ISSUE.Workspace(REPO,'/tmp',False))
+        for applied in (True,1,0,False,'true'):
+            row={**end,'hook_policy_applied':applied}
+            self.assertFalse(ISSUE.valid_hooks_record(row))
+            index=ISSUE.ServerIndex(REPO,7);index.state(prepared)
+            with self.assertRaises(ValueError):index.state(row)
+            self.assertNotIn(request['request_id'],index.ended)
+            with mock.patch.object(api,'request') as post,self.assertRaises(ISSUE.Refused):api.record(row)
+            post.assert_not_called()
+        for value in (dict(hooks_override_applied=False,end_reason='not_started'),dict(hooks_override_applied=False)):
+            row={**end,**value,'hook_policy_applied':False,'runner_exit':2}
+            self.assertTrue(ISSUE.valid_hooks_record(row));index=ISSUE.ServerIndex(REPO,7);index.state(prepared);index.state(row)
+        self.assertTrue(ISSUE.valid_hooks_record(end))
+        for row in ({**end,'hooks_override_applied':False},
+                    {**end,'hook_policy_applied':False,'end_reason':'completed','hooks_override_applied':False}):
+            self.assertFalse(ISSUE.valid_hooks_record(row))
+
+    def test_end_events_require_applied_value_to_match_actual_launch(self):
+        for launched,applied,started,expected in ((True,None,True,True),(False,False,False,True),
+                (True,True,True,False),(True,False,True,False),(False,None,False,False),(False,False,True,False)):
+            base=HooksEndRecords();base.addCleanup=self.addCleanup;server,worker=base.worker()
+            worker['request'].update(hooks=True,hook_policy=self.metadata()['hook_policy']);worker['started']=started
+            server.index.prepared[worker['request']['request_id']].update(hooks=True,hook_policy=self.metadata()['hook_policy'])
+            row={**base.event(True),**self.metadata(),'launched':launched,'hook_policy_applied':applied}
+            if not launched:row.update(hooks_override_applied=False,end_reason='not_started')
+            server.display_events(worker,(json.dumps(row)+'\n').encode())
+            with self.subTest(launched=launched,applied=applied,started=started):self.assertEqual(not worker['event_invalid'],expected)
+
+    def test_late_start_cannot_confirm_a_previously_unlaunched_end(self):
+        base=HooksEndRecords();base.addCleanup=self.addCleanup;server,worker=base.worker()
+        worker['request'].update(hooks=True,hook_policy=self.metadata()['hook_policy']);worker['started']=False
+        server.index.prepared[worker['request']['request_id']].update(hooks=True,hook_policy=self.metadata()['hook_policy'])
+        end={**base.event(True),**self.metadata(),'launched':False,'hook_policy_applied':False,
+             'hooks_override_applied':False,'end_reason':'not_started'}
+        server.display_events(worker,(json.dumps(end)+'\n').encode());self.assertFalse(worker['event_invalid'])
+        start=dict(event='started',at=2,time='12:01')
+        server.display_events(worker,(json.dumps(start)+'\n').encode());self.assertTrue(worker['event_invalid'])
+        with mock.patch.object(server.api,'record') as post:base.collect(server)
+        self.assertIsNone(post.call_args.args[0]['hook_policy_applied'])
+
+
+class HookSetup(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory(prefix='issue-standalone-setup-');self.addCleanup(temp.cleanup)
+        self.base=Path(temp.name);self.dist=self.base/'distribution';self.dist.mkdir()
+        self.program=self.dist/'issue';shutil.copy2(SCRIPT,self.program)
+        self.project=self.base/'project';self.project.mkdir()
+        self.home=self.base/'home';self.home.mkdir();self.tools=self.base/'tools';self.tools.mkdir()
+        self.log=self.base/'calls.jsonl'
+        self.env=dict(os.environ,HOME=str(self.home),PATH=str(self.tools)+':/usr/bin:/bin',HOOK_SETUP_TEST_LOG=str(self.log))
+        for cli,version in (('codex','codex-cli 0.178.0'),('claude','2.1.346 (Claude Code)'),('gh','forbidden')):
+            path=self.tools/cli
+            path.write_text('#!'+sys.executable+'\nimport json,os,sys\nfrom pathlib import Path\n'
+                'with Path(os.environ["HOOK_SETUP_TEST_LOG"]).open("a") as output:print(json.dumps([Path(sys.argv[0]).name,sys.argv[1:]]),file=output)\n'
+                'if sys.argv[1:] != ["--version"]:sys.exit(99)\nprint('+repr(version)+')\n')
+            path.chmod(0o755)
+
+    def call(self,*args,expected=0,project=None):
+        result=subprocess.run([sys.executable,'-B',str(self.program),'--init-hooks','--work-root',str(project or self.project),*args],
+                              env=self.env,capture_output=True,text=True,timeout=20,cwd=self.dist)
+        self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
+        self.assertEqual([p.name for p in self.dist.iterdir()],['issue'])
+        self.assertNotIn('CLI execution report',result.stdout)
+        return result.stdout
+
+    def digest(self,text):return re.search(r'Setup plan SHA-256: ([a-f0-9]{64})',text)[1]
+
+    def preview(self,*args,project=None):return self.digest(self.call(*args,project=project))
+
+    def apply(self,*args,project=None):
+        digest=self.preview(*args,project=project)
+        return self.call(*args,'--apply','--setup-plan',digest,project=project)
+
+    def snapshot(self,root=None):
+        result={}
+        for path in (root or self.project).rglob('*'):
+            info=path.lstat()
+            result[str(path.relative_to(root or self.project))]=(info.st_mode,info.st_ino,info.st_mtime_ns,
+                path.read_bytes() if path.is_file() and not path.is_symlink() else None)
+        return result
+
+    def settings(self,cli):return self.project/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
+
+    def test_distribution_issue_only_initializes_each_cli_and_both_idempotently(self):
+        for selected in ('codex','claude','both'):
+            root=self.base/selected;root.mkdir()
+            preview=self.call('--setup-cli',selected,project=root)
+            self.assertEqual(list(root.iterdir()),[])
+            self.call('--setup-cli',selected,'--apply','--setup-plan',self.digest(preview),project=root)
+            before=self.snapshot(root)
+            second=self.call('--setup-cli',selected,project=root)
+            self.assertIn('unchanged',second)
+            self.call('--setup-cli',selected,'--apply','--setup-plan',self.digest(second),project=root)
+            self.assertEqual(self.snapshot(root),before)
+            script=root/'scripts/stop_once.py';self.assertEqual(script.read_text(),ISSUE.HOOK_PROGRAM)
+            for cli in ('codex','claude'):
+                path=root/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
+                self.assertEqual(path.exists(),selected in (cli,'both'))
+                if path.exists():self.assertEqual(len(json.loads(path.read_text())['hooks']['Stop']),1)
+        calls=[json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertTrue(all(cli!='gh' and args==['--version'] for cli,args in calls))
+        self.assertEqual(list(self.home.iterdir()),[])
+
+    def test_current_directory_preview_and_apply_need_no_other_arguments(self):
+        def call(*args):
+            result=subprocess.run([str(self.program),'--init-hooks',*args],cwd=self.project,env=self.env,
+                                  capture_output=True,text=True,timeout=20)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+            return result.stdout
+        self.assertFalse(ISSUE.parse_args(['--init-hooks']).apply)
+        options=ISSUE.parse_args(['--init-hooks','--apply']);self.assertTrue(options.apply)
+        self.assertIsNone(options.setup_plan);self.assertIsNone(options.work_root)
+        preview=call();self.assertEqual(list(self.project.iterdir()),[])
+        self.assertIn('codex 0.178.0',preview);self.assertIn('claude 2.1.346',preview)
+        path=self.settings('codex');path.parent.mkdir();path.write_text('{"changed_after_preview":true}')
+        call('--apply');before=self.snapshot();call('--apply');self.assertEqual(self.snapshot(),before)
+        self.assertTrue(json.loads(path.read_text())['changed_after_preview'])
+        for cli in ('codex','claude'):self.assertTrue(self.settings(cli).exists())
+        self.assertEqual([p.name for p in self.dist.iterdir()],['issue']);self.assertEqual(list(self.home.iterdir()),[])
+
+    def test_documented_isolation_setup_runs_from_issue_only_distribution(self):
+        section=SCRIPT.with_name('README.md').read_text().split('#### 生成Hookの隔離確認',1)[1]
+        block=re.search(r'```sh\n(.*?)\n```',section,re.S)[1]
+        (self.tools/'issue').symlink_to(self.program)
+        env=dict(self.env,TMPDIR=str(self.base))
+        result=subprocess.run(['bash','--noprofile','--norc','-c',block],cwd=self.project,env=env,
+                              capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        root=Path(result.stdout.splitlines()[-1]);self.assertTrue(root.is_relative_to(self.base))
+        self.assertEqual((root/'scripts/stop_once.py').read_text(),ISSUE.HOOK_PROGRAM)
+        for cli in ('codex','claude'):
+            path=root/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
+            handler=json.loads(path.read_text())['hooks']['Stop'][0]['hooks'][0]
+            self.assertEqual(handler['timeout'],15);self.assertIn(str(root/'scripts/stop_once.py'),handler['command'])
+        self.assertEqual([p.name for p in self.dist.iterdir()],['issue'])
+
+    def test_apply_without_plan_still_rechecks_base_permissions_and_locks(self):
+        path=self.settings('codex');path.parent.mkdir();path.write_text('{}');path.chmod(0o400)
+        before=self.snapshot();self.call('--apply',expected=2);self.assertEqual(self.snapshot(),before)
+        path.chmod(0o600);options=ISSUE.parse_args(['--init-hooks','--work-root',str(self.project),'--apply'])
+        original=ISSUE.hook_setup_plan
+        def changed(*args):
+            plan=original(*args);path.write_text('{"external_change":true}');return plan
+        with mock.patch.dict(os.environ,self.env,clear=True),mock.patch.object(ISSUE,'hook_setup_plan',side_effect=changed),redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ISSUE.Refused,'changed after preview'):ISSUE.run_hook_setup(options)
+        self.assertEqual(path.read_text(),'{"external_change":true}');self.assertFalse((self.project/'scripts').exists())
+        fd=os.open(self.project,os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB);self.call('--apply',expected=2)
+        finally:os.close(fd)
+
+    def test_matching_references_validate_attributes_without_rewriting_them(self):
+        self.apply()
+        for cli in ('codex','claude'):
+            path=self.settings(cli);original=json.loads(path.read_text())
+            for key,value,message in [('timeout',value,'timeout') for value in (0,-1,None,True,1.5,'15',2**80)]+[
+                    ('async',True,'async'),('async',0,'async'),('statusMessage',12,'statusMessage'),
+                    ('args',[],'args'),('shell','powershell','shell'),('asyncRewake',False,'asyncRewake'),
+                    ('if','Read(*)','if'),('unknownAttribute',True,'unknown field')]:
+                current=json.loads(json.dumps(original));current['hooks']['Stop'][0]['hooks'][0][key]=value
+                path.write_text(json.dumps(current));before=self.snapshot()
+                out=self.call('--setup-cli',cli,'--apply',expected=2)
+                self.assertIn(message,out);self.assertEqual(self.snapshot(),before)
+            for fields in ({'timeout':1},{'timeout':60,'async':False,'statusMessage':'Checking'}):
+                current=json.loads(json.dumps(original));current['hooks']['Stop'][0]['hooks'][0].update(fields)
+                path.write_text(json.dumps(current));before=self.snapshot();self.call('--setup-cli',cli,'--apply')
+                self.assertEqual(self.snapshot(),before)
+            path.write_text(json.dumps(original))
+
+    def test_existing_permissions_mcp_other_hooks_and_secret_values_are_preserved(self):
+        secret='private-existing-config-never-print'
+        original=dict(permissions=dict(allow=['Read']),mcpServers=dict(local=dict(env=dict(API_KEY=secret))),
+                      model='existing-model',disableAllHooks=True,
+                      hooks=dict(SessionStart=[dict(hooks=[dict(type='command',command='true')])],
+                                 Stop=[dict(hooks=[dict(type='command',command='echo other')])]))
+        for cli in ('codex','claude'):
+            path=self.settings(cli);path.parent.mkdir();path.write_text(json.dumps(original));path.chmod(0o640)
+        result=self.apply();self.assertNotIn(secret,result)
+        for cli in ('codex','claude'):
+            path=self.settings(cli);value=json.loads(path.read_text());own=value['hooks']['Stop'].pop()
+            self.assertEqual(value,original);self.assertEqual(path.stat().st_mode & 0o777,0o640)
+            self.assertEqual(own['hooks'][0]['timeout'],15)
+        self.assertEqual({str(path.relative_to(self.project)) for path in self.project.rglob('*')},
+                         {'scripts','scripts/stop_once.py','.codex','.codex/hooks.json','.claude','.claude/settings.json'})
+
+    def test_custom_profiles_and_check_body_are_preserved_without_rewriting(self):
+        self.apply();script=self.project/'scripts/stop_once.py'
+        source=script.read_text().replace('"syntax-check": ("candidate.py",),','"syntax-check": ("candidate.py",),\n    "project-docs": ("README.md",),')
+        source=source.replace('def check(profile, contents):','def check(profile, contents):\n    if profile == "project-docs":\n        return int(not contents[0].startswith(b"#"))')
+        script.write_text(source);before=self.snapshot()
+        self.apply();self.assertEqual(self.snapshot(),before)
+        script.write_text(source.replace('CONTROLLER_VERSION = "0.2.17"','CONTROLLER_VERSION = "0.2.16"'))
+        before=self.snapshot();text=self.call(expected=2)
+        self.assertIn('no overwrite',text);self.assertIn('SHA-256',text)
+        self.assertEqual(self.snapshot(),before)
+
+    def test_stale_preview_rejects_all_writes_and_settings_are_not_disclosed(self):
+        digest=self.preview();path=self.settings('claude');path.parent.mkdir()
+        path.write_text('{"new_setting":"private-updated-config"}')
+        before=self.snapshot();text=self.call('--apply','--setup-plan',digest,expected=2)
+        self.assertNotIn('private-updated-config',text);self.assertEqual(self.snapshot(),before)
+        self.assertFalse((self.project/'scripts').exists())
+
+    def test_invalid_json_duplicate_keys_types_and_unsafe_paths_are_rejected(self):
+        path=self.settings('codex');path.parent.mkdir()
+        for content in ('{','{"hooks":{},"hooks":{}}','[]','{"hooks":[]}','{"hooks":{"Stop":{}}}',
+                        '{"hooks":{"Stop":[{"hooks":[{"command":1}]}]}}'):
+            path.write_text(content);before=self.snapshot()
+            self.call('--setup-cli','codex',expected=2);self.assertEqual(self.snapshot(),before)
+        path.unlink();outside=self.base/'outside';outside.mkdir();path.parent.rmdir();path.parent.symlink_to(outside,target_is_directory=True)
+        self.call('--setup-cli','codex',expected=2);self.assertEqual(list(outside.iterdir()),[])
+
+    def test_merged_settings_size_is_checked_before_any_file_is_written(self):
+        path=self.settings('codex');path.parent.mkdir()
+        path.write_text(json.dumps(dict(existing=['x']*150000),separators=(',',':')))
+        self.assertLess(path.stat().st_size,1_048_576)
+        before=self.snapshot()
+        self.call('--setup-cli','codex',expected=2)
+        self.assertEqual(self.snapshot(),before);self.assertFalse((self.project/'scripts').exists())
+
+    def test_read_only_sources_directories_and_duplicate_own_hooks_refuse_apply(self):
+        path=self.settings('codex');path.parent.mkdir();path.write_text('{}');path.chmod(0o400)
+        digest=self.preview('--setup-cli','codex');before=self.snapshot()
+        self.call('--setup-cli','codex','--apply','--setup-plan',digest,expected=2);self.assertEqual(self.snapshot(),before)
+
+        path.chmod(0o600);self.apply('--setup-cli','codex')
+        value=json.loads(path.read_text());value['hooks']['Stop']*=2;path.write_text(json.dumps(value))
+        self.call('--setup-cli','codex',expected=2)
+        path.write_text('{}');self.project.chmod(0o500)
+        self.addCleanup(self.project.chmod,0o700)
+        digest=self.preview('--setup-cli','codex');before=self.snapshot()
+        self.call('--setup-cli','codex','--apply','--setup-plan',digest,expected=2);self.assertEqual(self.snapshot(),before)
+
+    def test_existing_file_group_and_permissions_are_preserved(self):
+        path=self.settings('claude');path.parent.mkdir();path.write_text('{}');path.chmod(0o640)
+        alternate=next((group for group in os.getgroups() if group != path.stat().st_gid),None)
+        if alternate is not None:
+            try:os.chown(path,-1,alternate)
+            except OSError as exc:
+                if exc.errno not in (1,22,95):raise
+        before=path.stat();self.apply('--setup-cli','claude');after=path.stat()
+        self.assertEqual((after.st_uid,after.st_gid,after.st_mode & 0o7777),
+                         (before.st_uid,before.st_gid,before.st_mode & 0o7777))
+
+    def test_cli_support_and_setup_only_argument_validation(self):
+        valid=ISSUE.parse_args(['--init-hooks']);self.assertEqual(valid.setup_cli,'both')
+        for args in (['--init-hooks','1'],['--init-hooks','--server'],['--init-hooks','--hooks','on'],
+                     ['--init-hooks','--setup-plan','a'*64],['1','--apply'],
+                     ['--init-hooks','--setup-cli','bad'],['--init-hooks','--setup-cli','codex','--setup-cli','claude'],
+                     ['--init-hooks','--notify'],['--server','--repo',REPO,'--apply']):
+            with self.subTest(args=args),self.assertRaises(ISSUE.Refused):ISSUE.parse_args(args)
+        old=self.tools/'codex';old.write_text('#!'+sys.executable+'\nprint("codex-cli 0.177.0")\n')
+        self.call('--setup-cli','codex',expected=2);self.assertEqual(list(self.project.iterdir()),[])
+
+    def test_initializers_and_known_server_have_os_only_exclusion(self):
+        fd=os.open(self.project,os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.call(expected=2)
+        finally:os.close(fd)
+        root=make_repo(self.base/'git-project')
+        with ISSUE.socket.socket(ISSUE.socket.AF_UNIX) as guard:
+            identity=json.dumps([os.getuid(),REPO]).encode()
+            guard.bind(b'\0issue-runner-server-'+hashlib.sha256(identity).hexdigest().encode())
+            self.call(project=root,expected=2)
+        self.assertFalse((root/'scripts').exists())
+
+    def test_partial_interruption_recovers_by_new_preview_without_duplicate_definitions(self):
+        options=ISSUE.parse_args(['--init-hooks','--work-root',str(self.project)])
+        with mock.patch.dict(os.environ,self.env,clear=True):
+            plan=ISSUE.hook_setup_plan(options,self.project);options.apply=True;options.setup_plan=plan['digest']
+            original=ISSUE.write_hook_setup_entry;calls=[]
+            def interrupted(root,entry):
+                calls.append(entry['path'])
+                if len(calls)==2:raise KeyboardInterrupt()
+                return original(root,entry)
+            with redirect_stdout(io.StringIO()),mock.patch.object(ISSUE,'write_hook_setup_entry',side_effect=interrupted),self.assertRaises(KeyboardInterrupt):
+                ISSUE.run_hook_setup(options)
+        self.assertTrue((self.project/'scripts/stop_once.py').exists());self.assertFalse(self.settings('codex').exists())
+        self.apply();self.assertFalse(list(self.project.rglob('.issue-hooks-*')))
+        for cli in ('codex','claude'):self.assertEqual(len(json.loads(self.settings(cli).read_text())['hooks']['Stop']),1)
+
+    def test_write_rechecks_the_base_and_preserves_extended_attributes(self):
+        path=self.settings('claude');path.parent.mkdir();path.write_text('{"old":true}');path.chmod(0o600)
+        entry=ISSUE.hook_setup_entry(self.project,'.claude/settings.json');entry['after']=b'{"replacement":true}\n'
+        path.write_text('{"changed":true}')
+        with self.assertRaises(ISSUE.Refused):ISSUE.write_hook_setup_entry(self.project,entry)
+        self.assertEqual(path.read_text(),'{"changed":true}')
+        try:os.setxattr(path,'user.issue_runner_fixture',b'attribute-preserved')
+        except OSError as exc:
+            if exc.errno in (ISSUE.errno.ENOTSUP,ISSUE.errno.EPERM):self.skipTest('Extended attributes unavailable')
+            raise
+        self.apply('--setup-cli','claude')
+        self.assertEqual(os.getxattr(path,'user.issue_runner_fixture'),b'attribute-preserved')
+
+    def test_generated_hook_without_policy_never_checks_or_creates_state(self):
+        self.apply('--setup-cli','codex');before=self.snapshot()
+        env=dict(self.env);env.pop('ISSUE_RUNNER_HOOK_CONTEXT',None)
+        script=self.project/'scripts/stop_once.py'
+        for body in (b'not parsed',b'x'*200000,b'{"hook_event_name":"Stop","cwd":"/wrong"}'):
+            result=subprocess.run([sys.executable,'-B',str(script)],input=body,env=env,capture_output=True,timeout=5)
+            self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout,b'{}\n')
+        self.assertEqual(self.snapshot(),before)
+
+    def test_standalone_generated_program_retains_finite_terminal_state_for_both_clis(self):
+        self.apply();script=self.project/'scripts/stop_once.py';candidate=self.project/'candidate.py'
+        for cli in ('codex','claude'):
+            slot=self.base/(cli+'-state.json');slot.write_text('null');slot.chmod(0o600)
+            context=dict(schema_version=1,issue=REPO+'#1',request_id=str(uuid.uuid4()),body_sha256='a'*64,cli=cli,workspace_root=str(self.project),
+                         hook_policy=dict(profile='syntax-check',max_continuations=1,max_elapsed_seconds=1800,max_no_progress=1),
+                         state_path=str(slot),started_at=time.time(),started_monotonic_ns=time.monotonic_ns())
+            env=dict(self.env,ISSUE_RUNNER_HOOK_CONTEXT=json.dumps(context))
+            def call():
+                result=subprocess.run([sys.executable,'-B',str(script)],input=json.dumps(dict(hook_event_name='Stop',cwd=str(self.project),stop_hook_active=False)).encode(),
+                                      env=env,capture_output=True,timeout=5)
+                self.assertEqual(result.returncode,0,result.stderr);return json.loads(result.stdout)
+            candidate.write_text('def broken(:\n');self.assertEqual(call()['decision'],'block')
+            self.assertIs(call()['continue'],False);before=slot.read_bytes()
+            candidate.write_text('value = 1\n');self.assertIs(call()['continue'],False);self.assertEqual(slot.read_bytes(),before)
+        self.assertEqual([p.name for p in self.dist.iterdir()],['issue'])
+
+    def test_inline_local_conflicts_and_unrelated_toml_values_are_preserved(self):
+        directory=self.project/'.codex';directory.mkdir()
+        config=directory/'config.toml';config.write_text('custom_date = 2026-12-21\nmodel = "existing"\n')
+        before=config.read_bytes();self.apply('--setup-cli','codex');self.assertEqual(config.read_bytes(),before)
+        script=str(self.project/'scripts/stop_once.py')
+        config.write_text('[hooks]\nStop = [{hooks = [{type = "command", command = '+json.dumps('python3 '+script)+'}]}]\n')
+        self.call('--setup-cli','codex',expected=2)
+        directory=self.project/'.claude';directory.mkdir()
+        local=directory/'settings.local.json';local.write_text(json.dumps(dict(hooks=dict(Stop=[dict(hooks=[dict(type='command',command='python3 '+script)])]))))
+        before=local.read_bytes();self.call('--setup-cli','claude',expected=2);self.assertEqual(local.read_bytes(),before)
+
+    def test_program_is_embedded_generated_and_not_duplicated_in_documentation(self):
+        doc=SCRIPT.with_name('README.md').read_text();self.apply()
+        self.assertEqual((self.project/'scripts/stop_once.py').read_text(),ISSUE.HOOK_PROGRAM)
+        self.assertNotIn(ISSUE.HOOK_PROGRAM,doc);self.assertIn('cat "$ISSUE_HOOK_ROOT/scripts/stop_once.py"',doc)
+        self.assertNotIn('with_name("README.md")',self.program.read_text())
 
 
 if __name__ == "__main__":
