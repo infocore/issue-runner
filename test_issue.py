@@ -7772,11 +7772,13 @@ class HooksOperationsDocs(unittest.TestCase):
 
     def test_documented_copyable_isolation_setup_and_settings(self):
         doc=SCRIPT.with_name('README.md').read_text()
-        setup=doc.split('### 3.3 Hooks初期設定',1)[1].split('### 3.4 ',1)[0]
+        setup=doc.split('### 6.3 Hooks初期設定',1)[1].split('### 6.4 ',1)[0]
         section=doc.split('### 9.9 Hooks設定・プロファイル検証',1)[1].split('## 10. ',1)[0]
         blocks=re.findall(r'```sh\n(.*?)\n```',section,re.S)
         env=dict(os.environ,ISSUE_HOOK_ROOT=str(self.root))
-        for name in ('.codex','.claude'):(self.root/name).mkdir()
+        for name in ('.codex','.claude'):
+            folder=self.root/name/'hooks';folder.mkdir(parents=True)
+            (folder/'stop_once.py').write_text(ISSUE.HOOK_PROGRAM)
         selected=[block for block in blocks if block.startswith('cat >')]
         self.assertEqual(len(selected),1)
         for block in selected:
@@ -8527,6 +8529,8 @@ class HookSetup(unittest.TestCase):
 
     def settings(self,cli):return self.project/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
 
+    def script(self,cli='codex'):return self.project/('.codex/hooks/stop_once.py' if cli=='codex' else '.claude/hooks/stop_once.py')
+
     def test_distribution_issue_only_initializes_each_cli_and_both_idempotently(self):
         for selected in ('codex','claude','both'):
             root=self.base/selected;root.mkdir()
@@ -8538,7 +8542,7 @@ class HookSetup(unittest.TestCase):
             self.assertIn('unchanged',second)
             self.call('--setup-cli',selected,'--apply','--setup-plan',self.digest(second),project=root)
             self.assertEqual(self.snapshot(root),before)
-            script=root/'scripts/stop_once.py';self.assertEqual(script.read_text(),ISSUE.HOOK_PROGRAM)
+            script=root/('.claude/hooks/stop_once.py' if selected=='claude' else '.codex/hooks/stop_once.py');self.assertEqual(script.read_text(),ISSUE.HOOK_PROGRAM)
             for cli in ('codex','claude'):
                 path=root/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
                 self.assertEqual(path.exists(),selected in (cli,'both'))
@@ -8573,11 +8577,12 @@ class HookSetup(unittest.TestCase):
                               capture_output=True,text=True,timeout=20)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         root=Path(result.stdout.splitlines()[-1]);self.assertTrue(root.is_relative_to(self.base))
-        self.assertEqual((root/'scripts/stop_once.py').read_text(),ISSUE.HOOK_PROGRAM)
+        self.assertEqual((root/'.codex/hooks/stop_once.py').read_text(),ISSUE.HOOK_PROGRAM)
         for cli in ('codex','claude'):
             path=root/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
             handler=json.loads(path.read_text())['hooks']['Stop'][0]['hooks'][0]
-            self.assertEqual(handler['timeout'],15);self.assertIn(str(root/'scripts/stop_once.py'),handler['command'])
+            self.assertEqual(handler['timeout'],15);self.assertEqual(handler['command'],ISSUE.hook_setup_command(cli))
+            self.assertNotIn(str(root),handler['command']);self.assertNotIn(sys.executable,handler['command'])
         self.assertEqual([p.name for p in self.dist.iterdir()],['issue'])
 
     def test_apply_without_plan_still_rechecks_base_permissions_and_locks(self):
@@ -8589,7 +8594,7 @@ class HookSetup(unittest.TestCase):
             plan=original(*args);path.write_text('{"external_change":true}');return plan
         with mock.patch.dict(os.environ,self.env,clear=True),mock.patch.object(ISSUE,'hook_setup_plan',side_effect=changed),redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(ISSUE.Refused,'changed after preview'):ISSUE.run_hook_setup(options)
-        self.assertEqual(path.read_text(),'{"external_change":true}');self.assertFalse((self.project/'scripts').exists())
+        self.assertEqual(path.read_text(),'{"external_change":true}');self.assertFalse(self.script().parent.exists())
         fd=os.open(self.project,os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB);self.call('--apply',expected=2)
@@ -8627,15 +8632,15 @@ class HookSetup(unittest.TestCase):
             self.assertEqual(value,original);self.assertEqual(path.stat().st_mode & 0o777,0o640)
             self.assertEqual(own['hooks'][0]['timeout'],15)
         self.assertEqual({str(path.relative_to(self.project)) for path in self.project.rglob('*')},
-                         {'scripts','scripts/stop_once.py','.codex','.codex/hooks.json','.claude','.claude/settings.json'})
+                         {'.codex','.codex/hooks','.codex/hooks/stop_once.py','.codex/hooks.json','.claude','.claude/hooks','.claude/hooks/stop_once.py','.claude/settings.json'})
 
     def test_custom_profiles_and_check_body_are_preserved_without_rewriting(self):
-        self.apply();script=self.project/'scripts/stop_once.py'
+        self.apply();script=self.script()
         source=script.read_text().replace('"syntax-check": ("candidate.py",),','"syntax-check": ("candidate.py",),\n    "project-docs": ("README.md",),')
         source=source.replace('def check(profile, contents):','def check(profile, contents):\n    if profile == "project-docs":\n        return int(not contents[0].startswith(b"#"))')
         script.write_text(source);before=self.snapshot()
         self.apply();self.assertEqual(self.snapshot(),before)
-        script.write_text(source.replace('CONTROLLER_VERSION = "0.2.18"','CONTROLLER_VERSION = "0.2.17"'))
+        script.write_text(source.replace('CONTROLLER_VERSION = "'+ISSUE.VERSION+'"','CONTROLLER_VERSION = "0.2.17"'))
         before=self.snapshot();text=self.call(expected=2)
         self.assertIn('no overwrite',text);self.assertIn('SHA-256',text)
         self.assertEqual(self.snapshot(),before)
@@ -8645,7 +8650,7 @@ class HookSetup(unittest.TestCase):
         path.write_text('{"new_setting":"private-updated-config"}')
         before=self.snapshot();text=self.call('--apply','--setup-plan',digest,expected=2)
         self.assertNotIn('private-updated-config',text);self.assertEqual(self.snapshot(),before)
-        self.assertFalse((self.project/'scripts').exists())
+        self.assertFalse(self.script().parent.exists())
 
     def test_invalid_json_duplicate_keys_types_and_unsafe_paths_are_rejected(self):
         path=self.settings('codex');path.parent.mkdir()
@@ -8662,7 +8667,7 @@ class HookSetup(unittest.TestCase):
         self.assertLess(path.stat().st_size,1_048_576)
         before=self.snapshot()
         self.call('--setup-cli','codex',expected=2)
-        self.assertEqual(self.snapshot(),before);self.assertFalse((self.project/'scripts').exists())
+        self.assertEqual(self.snapshot(),before);self.assertFalse(self.script().parent.exists())
 
     def test_read_only_sources_directories_and_duplicate_own_hooks_refuse_apply(self):
         path=self.settings('codex');path.parent.mkdir();path.write_text('{}');path.chmod(0o400)
@@ -8709,7 +8714,7 @@ class HookSetup(unittest.TestCase):
             identity=json.dumps([os.getuid(),REPO]).encode()
             guard.bind(b'\0issue-runner-server-'+hashlib.sha256(identity).hexdigest().encode())
             self.call(project=root,expected=2)
-        self.assertFalse((root/'scripts').exists())
+        self.assertFalse((root/'.codex/hooks').exists())
 
     def test_partial_interruption_recovers_by_new_preview_without_duplicate_definitions(self):
         options=ISSUE.parse_args(['--init-hooks','--work-root',str(self.project)])
@@ -8722,7 +8727,7 @@ class HookSetup(unittest.TestCase):
                 return original(root,entry)
             with redirect_stdout(io.StringIO()),mock.patch.object(ISSUE,'write_hook_setup_entry',side_effect=interrupted),self.assertRaises(KeyboardInterrupt):
                 ISSUE.run_hook_setup(options)
-        self.assertTrue((self.project/'scripts/stop_once.py').exists());self.assertFalse(self.settings('codex').exists())
+        self.assertTrue((self.script()).exists());self.assertFalse(self.settings('codex').exists())
         self.apply();self.assertFalse(list(self.project.rglob('.issue-hooks-*')))
         for cli in ('codex','claude'):self.assertEqual(len(json.loads(self.settings(cli).read_text())['hooks']['Stop']),1)
 
@@ -8742,15 +8747,16 @@ class HookSetup(unittest.TestCase):
     def test_generated_hook_without_policy_never_checks_or_creates_state(self):
         self.apply('--setup-cli','codex');before=self.snapshot()
         env=dict(self.env);env.pop('ISSUE_RUNNER_HOOK_CONTEXT',None)
-        script=self.project/'scripts/stop_once.py'
+        script=self.script()
         for body in (b'not parsed',b'x'*200000,b'{"hook_event_name":"Stop","cwd":"/wrong"}'):
             result=subprocess.run([sys.executable,'-B',str(script)],input=body,env=env,capture_output=True,timeout=5)
             self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout,b'{}\n')
         self.assertEqual(self.snapshot(),before)
 
     def test_standalone_generated_program_retains_finite_terminal_state_for_both_clis(self):
-        self.apply();script=self.project/'scripts/stop_once.py';candidate=self.project/'candidate.py'
+        self.apply();candidate=self.project/'candidate.py'
         for cli in ('codex','claude'):
+            script=self.script(cli)
             slot=self.base/(cli+'-state.json')
             context=dict(schema_version=1,issue=REPO+'#1',request_id=str(uuid.uuid4()),body_sha256='a'*64,cli=cli,mode='implement',workspace_root=str(self.project),
                          hook_policy=dict(profile='syntax-check',max_continuations=1,max_elapsed_seconds=1800,max_no_progress=1),
@@ -8771,7 +8777,7 @@ class HookSetup(unittest.TestCase):
         directory=self.project/'.codex';directory.mkdir()
         config=directory/'config.toml';config.write_text('custom_date = 2026-12-21\nmodel = "existing"\n')
         before=config.read_bytes();self.apply('--setup-cli','codex');self.assertEqual(config.read_bytes(),before)
-        script=str(self.project/'scripts/stop_once.py')
+        script=str(self.script())
         config.write_text('[hooks]\nStop = [{hooks = [{type = "command", command = '+json.dumps('python3 '+script)+'}]}]\n')
         self.call('--setup-cli','codex',expected=2)
         directory=self.project/'.claude';directory.mkdir()
@@ -8780,9 +8786,213 @@ class HookSetup(unittest.TestCase):
 
     def test_program_is_embedded_generated_and_not_duplicated_in_documentation(self):
         doc=SCRIPT.with_name('README.md').read_text();self.apply()
-        self.assertEqual((self.project/'scripts/stop_once.py').read_text(),ISSUE.HOOK_PROGRAM)
-        self.assertNotIn(ISSUE.HOOK_PROGRAM,doc);self.assertIn('cat "$ISSUE_HOOK_ROOT/scripts/stop_once.py"',doc)
+        self.assertEqual((self.script()).read_text(),ISSUE.HOOK_PROGRAM)
+        self.assertNotIn(ISSUE.HOOK_PROGRAM,doc);self.assertIn('cat "$ISSUE_HOOK_ROOT/.codex/hooks/stop_once.py"',doc)
         self.assertNotIn('with_name("README.md")',self.program.read_text())
+
+
+class HookPortability(unittest.TestCase):
+    setUp=HookSetup.setUp
+    call=HookSetup.call
+    digest=HookSetup.digest
+    preview=HookSetup.preview
+    apply=HookSetup.apply
+    snapshot=HookSetup.snapshot
+    settings=HookSetup.settings
+    script=HookSetup.script
+
+    def context(self,root,cli,profile='report-repair'):
+        context=dict(schema_version=1,issue=REPO+'#1',request_id=str(uuid.uuid4()),body_sha256='a'*64,cli=cli,
+                     mode='implement',workspace_root=str(root.resolve()),hook_policy=dict(profile=profile,
+                     max_continuations=1,max_elapsed_seconds=1800,max_no_progress=1),
+                     state_path=str(self.base/(str(uuid.uuid4())+'.json')),started_at=time.time(),started_monotonic_ns=time.monotonic_ns())
+        Path(context['state_path']).write_text(json.dumps(ISSUE.initial_hook_state(context)))
+        Path(context['state_path']).chmod(0o600)
+        return context
+
+    def trigger(self,root,cli,cwd=None,context=True,anchor=None,changes=None,body=None,command=None):
+        cwd=cwd or root
+        if context is True:context=self.context(root,cli)
+        path=root/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')
+        command=command or json.loads(path.read_text())['hooks']['Stop'][0]['hooks'][0]['command']
+        env=dict(self.env,CLAUDE_PROJECT_DIR=str(anchor or cwd))
+        env.pop('ISSUE_RUNNER_HOOK_CONTEXT',None)
+        if context is not False:env['ISSUE_RUNNER_HOOK_CONTEXT']=json.dumps(context)
+        for key,value in (changes or {}).items():
+            if value is None:env.pop(key,None)
+            else:env[key]=value
+        event=dict(hook_event_name='Stop',cwd=str(cwd),stop_hook_active=False,
+                   last_assistant_message='ISSUE_REPORT: {"schema_version":1,"result":"PARTIAL","retryable":true}')
+        result=subprocess.run(['sh','-c',command],cwd=cwd,env=env,input=body or json.dumps(event).encode(),
+                              capture_output=True,timeout=8)
+        self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stderr,b'')
+        self.assertEqual(len(result.stdout.splitlines()),1)
+        return json.loads(result.stdout)
+
+    def test_generated_commands_have_no_host_paths_and_survive_relocation(self):
+        for selected in ('codex','claude','both'):
+            root=self.base/('initial '+selected+" ' 日本語");root.mkdir()
+            self.apply('--setup-cli',selected,project=root)
+            before={cli:(root/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json')).read_bytes()
+                    for cli in ('codex','claude') if selected in (cli,'both')}
+            relocated=self.base/('relocated '+selected+" $() '");root.rename(relocated)
+            sub=relocated/'src';sub.mkdir()
+            for cli,raw in before.items():
+                command=json.loads(raw)['hooks']['Stop'][0]['hooks'][0]['command']
+                self.assertNotIn(str(self.base),command);self.assertNotIn(sys.executable,command)
+                self.assertNotIn(str(self.home),command);self.assertEqual(command,ISSUE.hook_setup_command(cli))
+                for cwd in (relocated,sub):
+                    context=self.context(relocated,cli)
+                    self.assertEqual(self.trigger(relocated,cli,cwd,context)['decision'],'block')
+                    self.assertIs(self.trigger(relocated,cli,cwd,context)['continue'],False)
+            stable=self.snapshot(relocated);self.apply('--setup-cli',selected,project=relocated)
+            self.assertEqual(self.snapshot(relocated),stable)
+
+    def test_git_and_non_git_roots_and_subdirectories_validate_native_anchors(self):
+        for git_managed in (False,True):
+            root=make_repo(self.base/'git root') if git_managed else self.project
+            self.apply(project=root);sub=root/'sub';sub.mkdir()
+            for cli in ('codex','claude'):
+                for anchor in (root,sub):
+                    self.assertEqual(self.trigger(root,cli,sub,anchor=anchor)['decision'],'block')
+            # Codexの起点にはClaude固有変数を転用しない。
+            self.assertEqual(self.trigger(root,'codex',sub,anchor=self.home)['decision'],'block')
+            self.assertEqual(self.trigger(root,'claude',sub,context=False),{})
+
+    def test_confirmed_request_root_precedes_cwd_settings_and_is_never_inferred(self):
+        self.apply();sub=self.project/'nested';sub.mkdir();self.apply(project=sub)
+        marker=self.base/'wrong-root-executed'
+        for cli in ('codex','claude'):
+            (sub/('.codex/hooks/stop_once.py' if cli=='codex' else '.claude/hooks/stop_once.py')).write_text('from pathlib import Path\nPath('+repr(str(marker))+').write_text("wrong")\n')
+        for cli in ('codex','claude'):
+            context=self.context(self.project,cli)
+            self.assertEqual(self.trigger(self.project,cli,sub,context)['decision'],'block')
+            self.assertFalse(marker.exists())
+            for raw in ('null','{}','{"workspace_root":"/wrong","workspace_root":"/other"}'):
+                self.assertIs(self.trigger(self.project,cli,sub,changes={'ISSUE_RUNNER_HOOK_CONTEXT':raw})['continue'],False)
+                self.assertFalse(marker.exists())
+            self.assertEqual(self.trigger(self.project,cli,sub,context=False),{})
+            self.assertFalse(marker.exists())
+
+    def test_known_absolute_commands_migrate_without_changing_custom_controller_or_settings(self):
+        script=self.project/'scripts/stop_once.py';script.parent.mkdir()
+        custom=ISSUE.HOOK_PROGRAM.replace('CONTROLLER_VERSION = "'+ISSUE.VERSION+'"','CONTROLLER_VERSION = "0.2.18"')
+        custom=custom.replace('"syntax-check": ("candidate.py",),','"syntax-check": ("candidate.py",),\n    "project-docs": ("README.md",),')
+        custom=custom.replace('def check(profile, contents):','def check(profile, contents):\n    if profile == "project-docs":\n        return int(not contents[0].startswith(b"#"))')
+        custom=re.sub(r'^ROOT =.*$', 'ROOT = Path(__file__).resolve().parents[1]', custom, flags=re.M)
+        script.write_text(custom)
+        (self.project/'README.md').write_text('needs repair')
+        originals={}
+        for cli in ('codex','claude'):
+            row=dict(permissions=dict(allow=['Read']),model='keep',mcpServers=dict(local=dict(command='keep')),
+                     hooks=dict(SessionStart=[dict(hooks=[dict(type='command',command='true')])],
+                     Stop=[dict(matcher='*',hooks=[dict(type='command',command=ISSUE.shlex.join(['/previous/venv/bin/python3.11','-B',str(script)]),
+                                                      timeout=30,async_=False,statusMessage='Keep')])]))
+            handler=row['hooks']['Stop'][0]['hooks'][0];handler['async']=handler.pop('async_')
+            self.settings(cli).parent.mkdir();self.settings(cli).write_text(json.dumps(row));originals[cli]=row
+        before=self.snapshot();preview=self.call();self.assertIn('Hooks setup migrate:',preview)
+        self.assertEqual(self.snapshot(),before)
+        self.call('--apply','--setup-plan',self.digest(preview));self.assertEqual(script.read_text(),custom)
+        for cli,old in originals.items():
+            new=json.loads(self.settings(cli).read_text());old['hooks']['Stop'][0]['hooks'][0]['command']=ISSUE.hook_setup_command(cli)
+            self.assertEqual(new,old);self.assertEqual(self.trigger(self.project,cli)['decision'],'block')
+            self.assertIn('project-docs',self.script(cli).read_text())
+            (self.project/'README.md').write_text('needs repair')
+            context=self.context(self.project,cli,profile='project-docs')
+            self.assertEqual(self.trigger(self.project,cli,context=context)['decision'],'block')
+            (self.project/'README.md').write_text('# fixed')
+            self.assertEqual(self.trigger(self.project,cli,context=context),{})
+        stable=self.snapshot();self.apply();self.assertEqual(self.snapshot(),stable)
+
+    def test_common_location_dependencies_refuse_migration_without_any_writes(self):
+        script=self.project/'scripts/stop_once.py';script.parent.mkdir()
+        path=self.settings('codex');path.parent.mkdir()
+        path.write_text(json.dumps(dict(hooks=dict(Stop=[dict(hooks=[dict(type='command',
+            command=ISSUE.shlex.join([sys.executable,'-B',str(script)]))])]))))
+        for body in ('    return int(Path(__file__).is_file())\n','    import local_helper\n    return 1\n'):
+            script.write_text(ISSUE.HOOK_PROGRAM.replace('def check(profile, contents):','def check(profile, contents):\n'+body))
+            (script.parent/'local_helper.py').write_text('raise AssertionError("must not execute")\n')
+            before=self.snapshot();out=self.call('--setup-cli','codex','--apply',expected=2)
+            self.assertIn('review dependencies',out);self.assertEqual(self.snapshot(),before)
+            self.assertFalse(self.script().exists())
+
+    def test_selected_cli_migration_preserves_other_cli_and_refuses_native_conflicts(self):
+        common=self.project/'scripts/stop_once.py';common.parent.mkdir()
+        original=ISSUE.HOOK_PROGRAM.replace('CONTROLLER_VERSION = "'+ISSUE.VERSION+'"','CONTROLLER_VERSION = "0.2.18"')
+        original=re.sub(r'^ROOT =.*$', 'ROOT = Path(__file__).resolve().parents[1]', original, flags=re.M)
+        common.write_text(original)
+        for cli in ('codex','claude'):
+            path=self.settings(cli);path.parent.mkdir()
+            path.write_text(json.dumps(dict(hooks=dict(Stop=[dict(hooks=[dict(type='command',
+                command=ISSUE.shlex.join([sys.executable,'-B',str(common)]),timeout=15)])]))))
+        native=self.script();native.parent.mkdir()
+        native.write_text(ISSUE.HOOK_PROGRAM.replace('"report-repair": (),','"report-repair": (),\n    "custom": ("README.md",),'))
+        before=self.snapshot();out=self.call('--setup-cli','codex','--apply',expected=2)
+        self.assertIn('Conflicting native',out);self.assertEqual(self.snapshot(),before)
+        native.unlink()
+        claude=self.settings('claude').read_bytes()
+        self.apply('--setup-cli','codex')
+        self.assertEqual(self.settings('claude').read_bytes(),claude);self.assertFalse(self.script('claude').exists())
+        self.assertEqual(common.read_text(),original);self.assertEqual(self.trigger(self.project,'codex')['decision'],'block')
+        codex=self.settings('codex').read_bytes();self.apply('--setup-cli','claude')
+        self.assertEqual(self.settings('codex').read_bytes(),codex);self.assertEqual(common.read_text(),original)
+        self.assertEqual(self.trigger(self.project,'claude')['decision'],'block')
+
+    def test_foreign_absolute_or_custom_commands_are_not_rewritten(self):
+        self.apply()
+        for cli in ('codex','claude'):
+            script=self.script(cli)
+            path=self.settings(cli);original=path.read_bytes()
+            for command in (ISSUE.shlex.join([sys.executable,'-B',str(self.base/'other/scripts/stop_once.py')]),
+                            'python3 '+ISSUE.shlex.quote(str(script)),
+                            ISSUE.shlex.join([sys.executable,'-B',str(script),'custom-argument'])):
+                row=json.loads(original);row['hooks']['Stop'][0]['hooks'][0]['command']=command
+                path.write_text(json.dumps(row));before=self.snapshot()
+                self.call('--setup-cli',cli,'--apply',expected=2);self.assertEqual(self.snapshot(),before)
+            path.write_bytes(original)
+
+    def test_runtime_rejects_foreign_root_nested_repository_and_untrusted_sources(self):
+        self.apply();sub=self.project/'sub';sub.mkdir()
+        foreign=self.base/'foreign';foreign.mkdir();self.apply(project=foreign)
+        marker=self.base/'must-not-execute'
+        for cli in ('codex','claude'):
+            (foreign/('.codex/hooks/stop_once.py' if cli=='codex' else '.claude/hooks/stop_once.py')).write_text('from pathlib import Path\nPath('+repr(str(marker))+').write_text("wrong")\n')
+        for cli in ('codex','claude'):
+            context=self.context(self.project,cli)
+            self.assertIs(self.trigger(foreign,cli,context=context)['continue'],False)
+            self.assertFalse(marker.exists())
+            (sub/'.git').mkdir()
+            self.assertIs(self.trigger(self.project,cli,sub)['continue'],False);(sub/'.git').rmdir()
+            script=self.script(cli);raw=script.read_bytes()
+            script.unlink();script.symlink_to(foreign/('.codex/hooks/stop_once.py' if cli=='codex' else '.claude/hooks/stop_once.py'))
+            self.assertIs(self.trigger(self.project,cli)['continue'],False);self.assertFalse(marker.exists())
+            script.unlink();script.write_bytes(raw)
+            path=self.settings(cli);settings=path.read_bytes();path.unlink()
+            path.symlink_to(foreign/('.codex/hooks.json' if cli=='codex' else '.claude/settings.json'))
+            self.assertIs(self.trigger(self.project,cli)['continue'],False);self.assertFalse(marker.exists())
+            path.unlink();path.write_bytes(settings)
+            script.chmod(0o666);self.assertIs(self.trigger(self.project,cli)['continue'],False);script.chmod(0o600)
+        self.assertEqual(self.trigger(self.project,'claude',changes={'CLAUDE_PROJECT_DIR':None})['decision'],'block')
+        for anchor in ('relative',str(foreign)):
+            self.assertIs(self.trigger(self.project,'claude',changes={'CLAUDE_PROJECT_DIR':anchor})['continue'],False)
+
+    def test_duplicate_invalid_settings_and_ambient_python_modules_never_run(self):
+        self.apply()
+        marker=self.base/'imported-untrusted-module'
+        (self.project/'json.py').write_text('from pathlib import Path\nPath('+repr(str(marker))+').write_text("wrong")\n')
+        for cli in ('codex','claude'):
+            self.assertEqual(self.trigger(self.project,cli)['decision'],'block');self.assertFalse(marker.exists())
+            path=self.settings(cli);raw=path.read_bytes()
+            row=json.loads(raw);row['hooks']['Stop'].append(ISSUE.copy.deepcopy(row['hooks']['Stop'][0]))
+            path.write_text(json.dumps(row));before=self.snapshot()
+            self.assertIs(self.trigger(self.project,cli)['continue'],False)
+            self.call('--setup-cli',cli,'--apply',expected=2);self.assertEqual(self.snapshot(),before)
+            path.write_text('{"hooks":null}')
+            command=json.loads(raw)['hooks']['Stop'][0]['hooks'][0]['command']
+            self.assertIs(self.trigger(self.project,cli,command=command)['continue'],False)
+            path.write_bytes(raw)
+            self.assertEqual(self.trigger(self.project,cli,context=False,body=b'not JSON'),{})
+        self.assertFalse(any(self.project.rglob('__pycache__')))
 
 
 if __name__ == "__main__":

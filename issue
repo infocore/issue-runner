@@ -105,7 +105,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.18"
+VERSION = "0.2.19"
 HOOK_PROGRAM = r'''import contextlib
 import fcntl
 import hashlib
@@ -123,8 +123,8 @@ import uuid
 import warnings
 
 sys.dont_write_bytecode = True
-ROOT = Path(__file__).resolve().parents[1]
-CONTROLLER_VERSION = "0.2.18"
+ROOT = Path(__file__).resolve().parents[2] if Path(__file__).parent.name == "hooks" and Path(__file__).parent.parent.name in (".codex", ".claude") else Path(__file__).resolve().parents[1]
+CONTROLLER_VERSION = "0.2.19"
 PROFILES = {
     "report-repair": (),
     "syntax-check": ("candidate.py",),
@@ -400,6 +400,92 @@ if __name__ == "__main__":
     except (Exception, SystemExit):
         result = stop("Context, state or check unavailable; automatic continuation stopped")
     print(json.dumps(result, ensure_ascii=False))
+'''
+HOOK_LAUNCHER = r'''import io, json, os, shlex, stat, sys
+from pathlib import Path
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+def decode(raw):
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=lambda value: (_ for _ in ()).throw(ValueError()))
+
+def read(root, relative):
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in (*Path(relative).parts[:-1], None):
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("unsafe directory")
+            if part is not None:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+        descriptor = os.open(Path(relative).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(descriptor, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o022:
+            raise ValueError("unsafe source")
+        raw = source.read(1048577)
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_gid,
+                                  value.st_nlink, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        if len(raw) > 1048576 or identity(info) != identity(os.fstat(source.fileno())):
+            raise ValueError("source changed")
+        return raw
+
+configured = "ISSUE_RUNNER_HOOK_CONTEXT" in os.environ
+try:
+    if not configured:
+        while sys.stdin.buffer.read(65536):
+            pass
+        print("{}")
+        sys.exit(0)
+    if sys.version_info < (3, 11):
+        raise ValueError("unsupported Python")
+    cli = sys.argv[1]
+    relative = {"codex": ".codex/hooks.json", "claude": ".claude/settings.json"}[cli]
+    context = decode(os.environ["ISSUE_RUNNER_HOOK_CONTEXT"])
+    root = Path(context["workspace_root"])
+    if (context.get("cli") != cli or not root.is_absolute() or not root.is_dir()
+            or str(root.resolve(strict=True)) != context["workspace_root"]):
+        raise ValueError("request workspace mismatch")
+    base = Path.cwd() if cli == "codex" else Path(os.environ.get("CLAUDE_PROJECT_DIR", str(root)))
+    if not base.is_absolute():
+        raise ValueError("unknown session directory")
+    base = base.resolve(strict=True)
+    raw = sys.stdin.buffer.read(65537)
+    event = decode(raw)
+    cwd = Path(event["cwd"])
+    if len(raw) > 65536 or not cwd.is_absolute():
+        raise ValueError("invalid Hook input")
+    for location in (base, cwd.resolve(strict=True), Path.cwd()):
+        if not location.is_dir() or not location.is_relative_to(root):
+            raise ValueError("foreign workspace")
+        while location != root:
+            if (location / ".git").exists() or (location / ".git").is_symlink():
+                raise ValueError("nested repository")
+            location = location.parent
+    arguments = ["python3", "-I", "-B", "-c", sys.orig_argv[sys.orig_argv.index("-c") + 1], cli]
+    settings = decode(read(root, relative))
+    matches = [handler for rule in settings["hooks"]["Stop"] for handler in rule["hooks"]
+               if handler.get("type") == "command" and shlex.split(handler.get("command", "")) == arguments]
+    if len(matches) != 1:
+        raise ValueError("ambiguous Hook source")
+    relative_script = { "codex": ".codex/hooks/stop_once.py", "claude": ".claude/hooks/stop_once.py" }[cli]
+    script = root / relative_script
+    source = read(root, relative_script)
+    sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
+    sys.path.insert(0, str(script.parent))
+    exec(compile(source, str(script), "exec"), {"__name__": "__main__", "__file__": str(script)})
+except Exception:
+    print(json.dumps({"continue": False, "stopReason": "Issue Runner Hook workspace or source unconfirmed"} if configured else {}))
 '''
 UNKNOWN = "UNKNOWN"
 UUID = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
@@ -1908,7 +1994,9 @@ def parse_args(argv):
                            "Codex exec uses the native final-message file; intermediate event text alone is not a final-response assertion.\n"
                            "Stop Hook continuation stays inside the native CLI; Runner posts only its confirmed final response once.\n"
                            "--init-hooks previews setup in the current directory for both CLIs; --apply explicitly applies it.\n"
+                           "Selected CLI scripts are generated at .codex/hooks/stop_once.py and .claude/hooks/stop_once.py; no shared scripts directory is required.\n"
                            "Optional --setup-plan SHA256 requires --apply and matches a previous preview; base rechecks always run.\n"
+                           "Setup generates portable commands bound to ISSUE_RUNNER_HOOK_CONTEXT.workspace_root using trusted python3 on PATH; known local absolute references migrate on --apply.\n"
                            "Setup merges project Stop definitions only, preserves settings and custom profiles, and never grants trust.\n"
                            "Unresolved blocked Hooks require matching hookPrompt and subsequent final output; confirmed same-round stops take precedence.\n"
                            "Runner messages use 🔗 + a type icon + [OWNER/REPO#NUMBER] + English; native CLI text stays in its original language.\n"
@@ -2232,8 +2320,18 @@ def hook_setup_script_valid(raw):
         checks = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"]
         trusted = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "TRUSTED_TESTS"]
+        controllers = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                       and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "CONTROLLER_VERSION"]
+        roots = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                 and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "ROOT"]
+        canonical = ast.parse(HOOK_PROGRAM)
+        root = next(node for node in canonical.body if isinstance(node, ast.Assign)
+                    and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "ROOT")
+        allowed_roots = {ast.dump(root.value), ast.dump(ast.parse("ROOT = Path(__file__).resolve().parents[1]").body[0].value)}
         canonical_check = next(node for node in ast.parse(HOOK_PROGRAM).body if isinstance(node, ast.FunctionDef) and node.name == "check")
-        if (len(profiles) != 1 or len(checks) != 1 or len(trusted) != 1 or checks[0].decorator_list
+        if (len(profiles) != 1 or len(checks) != 1 or len(trusted) != 1 or len(controllers) != 1
+                or ast.literal_eval(controllers[0].value) not in ("0.2.18", VERSION) or checks[0].decorator_list
+                or len(roots) != 1 or ast.dump(roots[0].value) not in allowed_roots
                 or ast.dump(checks[0].args) != ast.dump(canonical_check.args)):
             return False
         values = ast.literal_eval(profiles[0].value)
@@ -2250,16 +2348,61 @@ def hook_setup_script_valid(raw):
                    or ".." in Path(value).parts for value in paths):
                 return False
         def core(module):
-            return ast.dump(ast.Module(body=[node for node in module.body if not (
-                isinstance(node, ast.FunctionDef) and node.name == "check" or
-                isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in ("PROFILES", "TRUSTED_TESTS")
-                                                    for target in node.targets))], type_ignores=[]))
-        return core(tree) == core(ast.parse(HOOK_PROGRAM))
+            values = {node.targets[0].id: node.value for node in canonical.body if isinstance(node, ast.Assign)
+                      and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("ROOT", "CONTROLLER_VERSION")}
+            body = []
+            for node in module.body:
+                if (isinstance(node, ast.FunctionDef) and node.name == "check" or isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id in ("PROFILES", "TRUSTED_TESTS") for target in node.targets)):
+                    continue
+                if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in values:
+                    node = copy.copy(node)
+                    node.value = values[node.targets[0].id]
+                body.append(node)
+            return ast.dump(ast.Module(body=body, type_ignores=[]))
+        return core(tree) == core(canonical)
     except (ValueError, TypeError, SyntaxError, UnicodeError, RecursionError):
         return False
 
 
-def hook_setup_settings(raw, command, script):
+def hook_setup_command(cli):
+    """確認済みの要求rootへ拘束する固定launcherを、配置先に依存せず渡す。"""
+    return shlex.join(["python3", "-I", "-B", "-c", HOOK_LAUNCHER, cli])
+
+
+def hook_setup_program(raw, *, origin=None):
+    """既知の制御本体だけを移し、profile・検査関数・コメントを保持する。"""
+    if not hook_setup_script_valid(raw):
+        raise Refused("Existing Stop script is incompatible; existing SHA-256 " + hashlib.sha256(raw).hexdigest()
+                      + "; distributed SHA-256 " + hashlib.sha256(HOOK_PROGRAM.encode()).hexdigest()
+                      + "; review/backup before setup; no overwrite")
+    text = raw.decode("utf-8")
+    original = ast.parse(text)
+    if origin is not None:
+        check = next(node for node in original.body if isinstance(node, ast.FunctionDef) and node.name == "check")
+        for node in ast.walk(check):
+            modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                       else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+            if (isinstance(node, ast.Name) and node.id == "__file__"
+                    or any((origin / (module.split(".")[0] + ".py")).exists()
+                           or (origin / module.split(".")[0] / "__init__.py").exists() for module in modules)):
+                raise Refused("Custom Stop check depends on its common script location; review dependencies before migration; no overwrite")
+    canonical = ast.parse(HOOK_PROGRAM)
+    replacements = {}
+    for node in canonical.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("ROOT", "CONTROLLER_VERSION"):
+            replacements[node.targets[0].id] = node
+    lines = text.splitlines(keepends=True)
+    for node in reversed(original.body):
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in replacements:
+            replacement = replacements[node.targets[0].id]
+            if ast.dump(node) != ast.dump(replacement):
+                tail = lines[node.end_lineno - 1][node.end_col_offset:]
+                lines[node.lineno - 1:node.end_lineno] = [ast.get_source_segment(HOOK_PROGRAM, replacement) + tail]
+    return "".join(lines).encode("utf-8")
+
+
+def hook_setup_settings(raw, command, script, *, migrations=None, legacy_script=None):
     """Stop定義だけを統合し、他の設定値や一致済みの定義を変更しない。"""
     original = {} if raw is None else json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json,
                                                 parse_constant=invalid_json_constant)
@@ -2286,11 +2429,11 @@ def hook_setup_settings(raw, command, script):
                 args = shlex.split(value)
             except ValueError:
                 raise Refused("Invalid Stop Hook command quoting") from None
-            if str(script) in value or "/scripts/stop_once.py" in value:
-                normalized = (len(args) in (2, 3) and args[-1] == str(script)
-                              and (args[0] == "python3" or Path(args[0]).resolve() == Path(sys.executable).resolve())
-                              and args[1:-1] in ([], ["-B"]))
-                if not normalized or handler.get("type") != "command":
+            if value == command or any(path in value for path in ("scripts/stop_once.py", ".codex/hooks/stop_once.py", ".claude/hooks/stop_once.py")):
+                legacy = (len(args) == 3 and args[1] == "-B" and args[2] in (str(script), str(legacy_script))
+                          and (args[0] == "python3" or Path(args[0]).is_absolute()
+                               and re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?", Path(args[0]).name) is not None))
+                if not (value == command or legacy) or handler.get("type") != "command":
                     raise Refused("Conflicting existing Stop Hook reference; review it before setup")
                 if set(rule) - {"hooks", "matcher"} or rule.get("matcher", "") not in ("", "*"):
                     raise Refused("Unsupported Stop Hook rule attributes or matcher; no settings changed")
@@ -2306,6 +2449,10 @@ def hook_setup_settings(raw, command, script):
                     raise Refused("Invalid Stop Hook async; only synchronous execution is supported; no settings changed")
                 if "statusMessage" in handler and not isinstance(handler["statusMessage"], str):
                     raise Refused("Invalid Stop Hook statusMessage; require a string; no settings changed")
+                if legacy:
+                    handler["command"] = command
+                    if migrations is not None:
+                        migrations.append(args[2])
                 matches += 1
     if matches > 1:
         raise Refused("Duplicate existing Stop Hook references; no automatic deletion")
@@ -2335,20 +2482,43 @@ def hook_setup_plan(options, root):
         if result.returncode or not match or tuple(map(int, match.groups())) < minimum:
             raise Refused("Cannot confirm a supported Hooks CLI version: " + cli)
         versions[cli] = dict(path=str(Path(executable).resolve()), version=".".join(value.decode() for value in match.groups()))
-    script = root / "scripts/stop_once.py"
-    command = shlex.join([sys.executable, "-B", str(script)])
-    entries = [hook_setup_entry(root, "scripts/stop_once.py")]
-    if entries[0]["raw"] is not None and not hook_setup_script_valid(entries[0]["raw"]):
-        raise Refused("Existing Stop script differs from controller " + VERSION + "; existing SHA-256 "
-                      + hashlib.sha256(entries[0]["raw"]).hexdigest() + "; distributed SHA-256 "
-                      + hashlib.sha256(HOOK_PROGRAM.encode()).hexdigest() + "; review/backup and regenerate explicitly; no overwrite")
-    entries[0]["after"] = entries[0]["raw"] if entries[0]["raw"] is not None else HOOK_PROGRAM.encode("utf-8")
+    legacy_script = root / "scripts/stop_once.py"
+    python = shutil.which("python3")
+    if python is None:
+        raise Refused("Portable Hooks require python3 on the native CLI PATH")
+    checked = run([python, "-I", "-B", "-c", "import sys; print('.'.join(map(str, sys.version_info[:3])))"],
+                  cwd=root, env=cli_env(), timeout=10)
+    match = re.fullmatch(rb"([0-9]+)\.([0-9]+)\.([0-9]+)", checked.stdout.strip())
+    if checked.returncode or not match or tuple(map(int, match.groups())) < (3, 11, 0):
+        raise Refused("Portable Hooks require Python 3.11 or later on the native CLI PATH")
+    runtime = dict(path=str(Path(python).resolve()), version=checked.stdout.decode().strip())
+    commands = {cli: hook_setup_command(cli) for cli in selected}
+    entries = []
     watched = []
+    shared = None
     for cli in selected:
+        relative_script = ".codex/hooks/stop_once.py" if cli == "codex" else ".claude/hooks/stop_once.py"
+        program = hook_setup_entry(root, relative_script)
         relative = ".codex/hooks.json" if cli == "codex" else ".claude/settings.json"
         entry = hook_setup_entry(root, relative)
-        entry["after"] = hook_setup_settings(entry["raw"], command, script)
-        entries.append(entry)
+        migrations = []
+        entry["after"] = hook_setup_settings(entry["raw"], commands[cli], root / relative_script,
+                                            migrations=migrations, legacy_script=legacy_script)
+        entry["migration"] = bool(migrations)
+        existing = hook_setup_program(program["raw"]) if program["raw"] is not None else None
+        if str(legacy_script) in migrations:
+            if shared is None:
+                shared = hook_setup_entry(root, "scripts/stop_once.py")
+                watched.append(shared)
+            if shared["raw"] is None:
+                raise Refused("Referenced common Stop Hook is missing; restore/review it before migration")
+            inherited = hook_setup_program(shared["raw"], origin=legacy_script.parent)
+            if existing is not None and existing != inherited:
+                raise Refused("Conflicting native and referenced common Stop Hooks; no overwrite")
+            existing = inherited
+        program["after"] = existing if existing is not None else HOOK_PROGRAM.encode("utf-8")
+        program["migration"] = program["raw"] is not None and program["raw"] != program["after"]
+        entries.extend((program, entry))
         extra = hook_setup_entry(root, ".codex/config.toml" if cli == "codex" else ".claude/settings.local.json")
         watched.append(extra)
         if extra["raw"] is not None:
@@ -2361,16 +2531,16 @@ def hook_setup_plan(options, root):
                 raise Refused("Invalid higher-priority or inline project settings")
             def references(value):
                 if isinstance(value, str):
-                    return str(script) in value or "/scripts/stop_once.py" in value
+                    return any(path in value for path in ("scripts/stop_once.py", ".codex/hooks/stop_once.py", ".claude/hooks/stop_once.py"))
                 if isinstance(value, dict):
                     return any(references(item) for item in value.values())
                 return isinstance(value, list) and any(references(item) for item in value)
             if references(data.get("hooks", {})):
                 raise Refused("Existing inline/local Stop Hook reference requires manual reconciliation")
-    facts = dict(root=str(root), cli=versions, entries=[dict(path=e["path"], base=e["base"], parents=e["parents"],
+    facts = dict(root=str(root), cli=versions, python=runtime, entries=[dict(path=e["path"], base=e["base"], parents=e["parents"],
                    after=hashlib.sha256(e["after"]).hexdigest() if "after" in e else None) for e in (*entries, *watched)])
     digest = hashlib.sha256(json.dumps(facts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return dict(root=root, entries=entries, watched=watched, versions=versions, command=command, digest=digest)
+    return dict(root=root, entries=entries, watched=watched, versions=versions, python=runtime, commands=commands, digest=digest)
 
 
 def write_hook_setup_entry(root, entry):
@@ -2453,13 +2623,20 @@ def run_hook_setup(options):
         runner_line("Hooks setup: project " + str(root), issue="runner")
         for cli, version in plan["versions"].items():
             runner_line("Hooks setup CLI: " + cli + " " + version["version"], issue="runner")
+        runner_line("Hooks setup Python: " + plan["python"]["version"] + " / runtime command python3", issue="runner")
         runner_line("Project settings only; stop all Runners/native sessions before apply. Trust and managed settings remain native.", "⚠️", issue="runner")
+        for entry in plan["watched"]:
+            if entry["path"] == "scripts/stop_once.py":
+                runner_line("Hooks setup source preserved: " + entry["path"] + " / SHA-256 " + entry["base"]["sha256"], issue="runner")
         for entry in plan["entries"]:
-            status = "unchanged" if entry["raw"] == entry["after"] else "create" if entry["raw"] is None else "merge"
+            status = ("unchanged" if entry["raw"] == entry["after"] else "create" if entry["raw"] is None
+                      else "migrate" if entry.get("migration") else "merge")
             runner_line("Hooks setup " + status + ": " + entry["path"] + " / before " + (entry["base"]["sha256"] if entry["base"] else "absent")
                         + " / after " + hashlib.sha256(entry["after"]).hexdigest(), issue="runner")
         runner_line("Distributed Hook controller: " + VERSION + " / SHA-256 " + hashlib.sha256(HOOK_PROGRAM.encode()).hexdigest(), issue="runner")
-        runner_line("Stop Hook: " + json.dumps(dict(type="command", command=plan["command"], timeout=15), ensure_ascii=False), issue="runner")
+        for cli, command in plan["commands"].items():
+            runner_line("Stop Hook (" + cli + "): " + json.dumps(dict(type="command", command=command, timeout=15),
+                                                               ensure_ascii=False), issue="runner")
         runner_line("Setup plan SHA-256: " + plan["digest"], issue="runner")
         if not options.apply:
             args = [str(Path(__file__).resolve()), "--init-hooks", "--apply"]

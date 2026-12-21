@@ -4,10 +4,10 @@
 
 | やりたいこと | 読む章 |
 | --- | --- |
-| 初めて導入する／更新する | [2. 前提条件](#2-動作環境前提条件) → [3. 取得・配置・初期設定](#3-インストール初期設定更新) |
+| 初めて導入する／更新する | [2. 前提条件](#2-動作環境前提条件) → [3. 取得・配置・更新](#3-インストール更新) |
 | すぐ実行する／再開・通知する | [4. クイックスタート](#4-クイックスタート)、[5. 基本操作](#5-基本操作日常運用) |
 | 並列・依存・結果分岐を組む | [6. サーバ運用](#6-サーバモード並列実行hooks)、[9.2. 実行要求](#92-実行要求) |
-| Hooksを準備する／要求ごとに切り替える | [3.3. Hooks初期設定](#33-hooks初期設定) → [6.3. Hooks操作](#63-要求別hooks操作)。詳細・隔離試験は[9.9](#99-hooks設定プロファイル検証) |
+| Hooksを準備する／要求ごとに切り替える | [6.3. Hooks初期設定](#63-hooks初期設定) → [6.4. Hooks操作](#64-要求別hooks操作)。詳細・隔離試験は[9.9](#99-hooks設定プロファイル検証) |
 | モデルと費用を比較する | [7. 費用最適化](#7-モデル選択トークン費用の最適化)、[9.6. 使用量JSON](#96-使用量json) |
 | 結果・停止・UNKNOWNを確認する | [8. トラブル対応](#8-結果確認停止トラブル対応)、[9.3. 状態記録](#93-状態記録通知受領再起動) |
 | 必要な仕様だけAIへ渡す | [9. リファレンス](#9-コマンドjson状態イベントリファレンス)。操作名から該当節だけ取得する |
@@ -70,9 +70,9 @@ claude auth status >/dev/null 2>&1 && echo 'Claude ログイン済み'
 
 ChatGPTから並列・順次・結果分岐の要求を作成する場合は、[使用パターンと共通テンプレート](#924-並列結果分岐テンプレート)から選びます。JSON項目の定義は[実行要求](#92-実行要求)、コンソールの例は[終了画面の読み方](#94-コンソールイベント状態分類)を参照してください。
 
-## 3. インストール・初期設定・更新
+## 3. インストール・更新
 
-配布対象は`issue`単体です。設定・認証・信頼は各標準CLIとOSが管理します。Hooksが不要なら[クイックスタート](#4-クイックスタート)へ進み、省略時のCLI設定継承を使います。
+配布対象は`issue`単体です。設定・認証・信頼は各標準CLIとOSが管理します。配置後は[クイックスタート](#4-クイックスタート)で通常実行を確認できます。任意のHooksは[6.3 初期設定](#63-hooks初期設定)から準備し、省略時は標準CLIの設定を継承します。
 
 ### 3.1 初回配布物の取得と照合
 
@@ -89,7 +89,7 @@ mkdir -p -- "$HOME/.local/src/issue-runner" &&
   printf '%s  %s\n' "$ISSUE_RUNNER_SHA256" "$HOME/.local/src/issue-runner/issue" | sha256sum --check -
 ```
 
-不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.18の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
+不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.19の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
 
 ### 3.2 配置
 
@@ -107,73 +107,13 @@ mkdir -p -- "$HOME/.local/bin" &&
 
 同じ版番号の正本を再配置するときは、`sha256sum "$HOME/.local/src/issue-runner/issue" "$HOME/.local/bin/issue"` の両行が一致すれば、配置した内容も確認できます。
 
-### 3.3 Hooks初期設定
-
-Hooksは任意です。共通Hookを使う場合は、配布・配置済みの**issue単体**から設定を生成します。README・試験・別配布のスクリプト・追加パッケージは実行時に不要です。初期化にはGitHub Issue・gh認証・モデル呼出しも必要ありません。通常のIssue実行やサーバ起動では設定を自動生成・更新しません。
-
-#### プレビューと明示適用
-
-対象プロジェクトのルートをカレントディレクトリにし、まず変更候補を確認します。既定は両CLI、プレビューだけでは書き込みません。
-
-```sh
-issue --init-hooks
-```
-
-対象root、CLI版、変更場所、既存／候補SHA-256、Stop定義を確認します。すべてのRunner・標準CLI・設定編集が終端している状態で適用します。
-
-```sh
-issue --init-hooks --apply
-```
-
-| 生成・統合する場所 | 内容 |
-| --- | --- |
-| scripts/stop_once.py | 両CLI共通の非AI Stop制御本体とprofile |
-| .codex/hooks.json | CodexのStop参照 |
-| .claude/settings.json | Claude CodeのStop参照 |
-
-既存JSONの権限・MCP・他のHooks・モデル等を保持し、必要なStop参照だけを統合します。不正・重複・曖昧な参照、symlink、所有者・権限不一致は拒否し、無断で修正しません。`--work-root`、片方だけの`--setup-cli`、任意の厳密照合`--setup-plan`は[詳細オプション](#初期設定の詳細オプション)を参照してください。
-
-#### 設定後の確認と使い始め方
-
-| 順序 | 操作 | 確認先 |
-| --- | --- | --- |
-| 1 | 生成した共通Hook・設定・所有者・権限を確認する | [CLI別の配置・設定・信頼](#cli別の配置設定信頼) |
-| 2 | Codexは起動時のTrust確認、Claude Codeはworkspaceの信頼確認を行い、それぞれの対話CLIの`/hooks`で定義・設定の出所を確認する | 同節のCLI別手順。初期化は信頼を付与しない |
-| 3 | 通常の補修には専用検査ファイル不要のreport-repairを選ぶ。機械検査が必要な場合だけ固定profileを準備する | [要求別Hooks](#63-要求別hooks操作)、[profileの準備](#プロファイルの準備) |
-| 4 | 隔離先で有限継続を確認してから、承認された対象要求にだけ指定する | [生成Hookの隔離確認](#生成hookの隔離確認)、[実モデル受入](#101-試験と実機受入) |
-
-設定・信頼・有効化・発火・作業完了は別です。管理者ポリシーが優先し、offは利用者が制御できる他のHooksにも影響します。必要な安全Hookを止める目的では使いません。
-
-既存Hookが設定済みなら、通常実行・再開・サーバ起動のたびに初期化する必要はありません。配布本体と配置済みHookの内容が異なる場合は[更新・切戻し](#34-更新切戻し)で確認し、無断上書きしません。初期設定候補をAgentへ委任する場合は[指示例](#初期設定候補を委任する指示例)を使います。
-
-### 3.4 更新・切戻し
+### 3.3 更新・切戻し
 
 サーバの更新は、Ctrl+Cで受付を止め、全子Runnerと報告処理の終端・UNKNOWNを確認してから配置し、新しいサーバを起動します。要求と状態記録はschema_version 1で読み込みます。通知の受付とCLI受領は[状態記録](#93-状態記録通知受領再起動)で区別します。未着手の待機要求は全履歴の照合後に同じUUIDで復元します。開始準備済みの実行は再起動しません。稼働中の実体を上書きせず、実行中の子を新サーバへ引き継ぎません。
 
-Hooks項目のない要求・STATEはそのまま読み取り、設定継承で動きます。Hooks項目を解釈できない版への切戻しは、新しい記録を含む履歴を読み取れない可能性があるため、読取互換性を確認するまで行わないでください。履歴を削除・編集・再生成して回避しません。
+Hooks項目のない要求・STATEはそのまま読み取り、設定継承で動きます。切戻し先が対象の要求・状態記録・設定形式を解釈できることを確認してから復帰します。記録を削除・編集・再生成して互換性の不一致を回避しません。
 
 更新後の確認範囲は[試験と実機受入](#101-試験と実機受入)を参照してください。合成試験を実モデル受入の代用にせず、既存設定・信頼の変更と有料推論は利用者の承認範囲で行います。
-
-#### Hooks本体の更新・切戻し
-
-Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体が異なる場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.18でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
-
-```sh
-HOOK_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/issue-hook-originals.XXXXXX")"
-cd /ABS/PROJECT
-for file in scripts/stop_once.py .codex/hooks.json .claude/settings.json; do
-  if test -f "$file" && test ! -L "$file"; then
-    mkdir -p -- "$HOOK_BACKUP/$(dirname "$file")"
-    cp -p -- "$file" "$HOOK_BACKUP/$file"
-    sha256sum -- "$file"
-  fi
-done
-printf '%s\n' "$HOOK_BACKUP"
-```
-
-制御本体が衝突した場合は、控えを確認して旧scripts/stop_once.pyを退避したうえで、上の初期化を再プレビュー・明示適用すると配布本体から再生成できます。必要なPROFILES／TRUSTED_TESTS／checkの変更は控えからレビューして移し、他の変更を機械的に復元しません。初期化は独自バックアップ台帳を作らないため、原本控えは利用者が管理します。
-
-完全切戻しは全実行終端後、控えのSHAと対象を照合してから元の各ファイル・権限を復元します。新規作成されたファイルを消す場合は、未変更で他の参照がないことを確認します。控えがなければ、標準/hooksでこのStopだけを止め、追加した定義だけを確認して除去し、他の設定を消しません。必要な安全Hookをまとめて無効化する方法や、GitHub履歴の編集は使いません。
 
 ## 4. クイックスタート
 
@@ -187,7 +127,7 @@ issue 123
 2. 既定では通知受付を有効にしてCodexが新しい会話でレビューします。作業中のコマンド・結果は端末に表示されます。
 3. 終了後、見出しのRunner終了コードと `Work result`（作業結果）、`GitHub report`（GitHub報告）を確認します。`posted and verified` のURLを開くと、読み戻し済みの全文があります。
 
-実装を行う場合は[基本操作](#51-新規実行再開)で`--mode implement`を指定します。補修可能なPARTIALを最大1回継続させる場合は、初期設定・信頼確認後に[要求別Hooks](#63-要求別hooks操作)のreport-repairを使います。
+実装を行う場合は[基本操作](#51-新規実行再開)で`--mode implement`を指定します。補修可能なPARTIALを最大1回継続させる場合は、初期設定・信頼確認後に[要求別Hooks](#64-要求別hooks操作)のreport-repairを使います。
 
 Git管理外では `issue 'owner/repo#123'` または `issue 'https://github.com/owner/repo/issues/123'` を使います。`owner/repo` は対象の所有者名とリポジトリ名です。`#` 付き指定は一重引用符で囲んでください。Git管理下で明示したリポジトリがoriginの取得先と異なる場合は停止します。対象はgithub.comです。
 
@@ -269,7 +209,7 @@ Codexの `--color` を指定する場合は `--no-accept-updates` を併用し�
 
 ### 6.1 起動・監視・Idle終了
 
-Issue Runner 0.2.18のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.19のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -316,7 +256,49 @@ ChatGPTは作業内容・並列可否・結果の扱いを判断し、Runnerは�
 
 具体的な要求は[共通テンプレート](#共通テンプレート)から組み立てます。SHAとUUIDを確認し、要求・投稿先・未編集条件を照合して登録します。start／resume、待機update／cancel、実行中notify／stop、利用枠releaseのJSONと成立条件は[実行要求リファレンス](#92-実行要求)に集約しています。
 
-### 6.3 要求別Hooks操作
+### 6.3 Hooks初期設定
+
+Hooksは任意です。同一の非AI制御プログラムを各CLIの設定ディレクトリへ生成します。以下の「共通Hook」は制御仕様が共通という意味で、プロジェクト直下に共用ファイルを置く指定ではありません。配布・配置済みの**issue単体**から設定を生成します。README・試験・別配布のスクリプト・追加パッケージは実行時に不要です。初期化にはGitHub Issue・gh認証・モデル呼出しも必要ありません。通常のIssue実行やサーバ起動では設定を自動生成・更新しません。
+
+#### プレビューと明示適用
+
+対象プロジェクトのルートをカレントディレクトリにし、まず変更候補を確認します。既定は両CLI、プレビューだけでは書き込みません。
+
+```sh
+issue --init-hooks
+```
+
+対象root、CLI版、変更場所、既存／候補SHA-256、Stop定義を確認します。すべてのRunner・標準CLI・設定編集が終端している状態で適用します。
+
+```sh
+issue --init-hooks --apply
+```
+
+| 生成・統合する場所 | 内容 |
+| --- | --- |
+| .codex/hooks/stop_once.py | Codex用の非AI Stop制御本体とprofile |
+| .claude/hooks/stop_once.py | Claude Code用。同じ制御プログラムを各CLIの設定ディレクトリへ生成 |
+| .codex/hooks.json | CodexのStop参照 |
+| .claude/settings.json | Claude CodeのStop参照 |
+
+生成するcommandは配置先・ホーム・Python実体の絶対パスを含みません。実行時に信頼済みPATHの`python3`（3.11以上）を使用し、Runnerが確認した要求コンテキストのproject rootへ呼出先を拘束します。移行条件と移設手順は[可搬コマンドと移行](#可搬コマンドと移行)を参照してください。
+
+既存JSONの権限・MCP・他のHooks・モデル等を保持し、必要なStop参照だけを統合します。不正・重複・曖昧な参照、symlink、所有者・権限不一致は拒否し、無断で修正しません。`--work-root`、片方だけの`--setup-cli`、任意の厳密照合`--setup-plan`は[詳細オプション](#初期設定の詳細オプション)を参照してください。
+
+#### 設定後の確認と使い始め方
+
+| 順序 | 操作 | 確認先 |
+| --- | --- | --- |
+| 1 | 生成した共通Hook・設定・所有者・権限を確認する | [CLI別の配置・設定・信頼](#cli別の配置設定信頼) |
+| 2 | Codexは起動時のTrust確認、Claude Codeはworkspaceの信頼確認を行い、それぞれの対話CLIの`/hooks`で定義・設定の出所を確認する | 同節のCLI別手順。初期化は信頼を付与しない |
+| 3 | 通常の補修には専用検査ファイル不要のreport-repairを選ぶ。機械検査が必要な場合だけ固定profileを準備する | [要求別Hooks](#64-要求別hooks操作)、[profileの準備](#プロファイルの準備) |
+| 4 | 隔離先で有限継続を確認してから、承認された対象要求にだけ指定する | [生成Hookの隔離確認](#生成hookの隔離確認)、[実モデル受入](#101-試験と実機受入) |
+
+設定・信頼・有効化・発火・作業完了は別です。管理者ポリシーが優先し、offは利用者が制御できる他のHooksにも影響します。必要な安全Hookを止める目的では使いません。
+
+既存Hookが設定済みなら、通常実行・再開・サーバ起動のたびに初期化する必要はありません。配布本体と配置済みHookの内容が異なる場合は[更新・切戻し](#33-更新切戻し)で確認し、無断上書きしません。初期設定候補をAgentへ委任する場合は[指示例](#初期設定候補を委任する指示例)を使います。
+
+### 6.4 要求別Hooks操作
 
 `--hooks on`／`--hooks off`は、Codex・Claude Codeの利用者が制御できるHooksを**当回のプロセスだけ**で切り替えます。省略時は追加引数を渡さず、標準CLIの設定を継承します。新規実行、`--resume UUID`、`--last`に対応し、通知受付の有無には依存しません。重複指定、不正値、`--notify`との併用、サーバ起動引数への指定は拒否します。
 
@@ -430,7 +412,7 @@ stop・releaseは[管理要求](#923-個別停止利用枠解除)、UNKNOWNの�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.18
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.19
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
@@ -567,7 +549,7 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
 | `--resume SESSION_ID` | 任意、`--last` と排他 | 指定した標準CLIのUUIDを再開。開始イベントのIDも照合 |
 | `--model MODEL` | 任意、標準CLI設定 | モデルIDまたは別名。有効な値や利用資格は選択したCLIが判断 |
 | `--effort LEVEL` | 任意、標準CLI設定 | 選択したCLIとモデルがサポートする推論レベル |
-| `--hooks {on,off}` | 任意、標準CLI設定を継承 | 当回のHooks指定。詳細・JSON・STATEは[Hooks切替](#63-要求別hooks操作)。サーバ共通指定とnotifyでは不可 |
+| `--hooks {on,off}` | 任意、標準CLI設定を継承 | 当回のHooks指定。詳細・JSON・STATEは[Hooks切替](#64-要求別hooks操作)。サーバ共通指定とnotifyでは不可 |
 | `--hook-policy JSON` | 任意、指定なし | --hooks onと併用する当回のprofileと有限上限。report-repairは最大1回。新規・明示resume・--lastで共通 |
 | `--` と表示引数 | 任意、追加なし | Runner引数の末尾に置く。Codexは `--color auto\|always\|never`、Claudeは `--name NAME`。区切りは省略可 |
 | `-h`, `--help`, `--version` | 任意、単独使用可 | 使用方法または版を表示して終了 |
@@ -730,7 +712,7 @@ flowchart TD
 ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","issue":"owner/repo#123","action":"update","target_request_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","body_sha256":"<更新後本文のUTF-8バイト列のSHA-256>","exclusive_with":[],"model":"利用可能なモデルID","effort":"high"}
 ```
 
-`body_sha256`と`exclusive_with`は必須です。`exclusive_with:[]`は追加排他なしを意味し、同じIssueの排他は維持します。`model`・`effort`は任意ですが、**省略した項目は元の指定を引き継がず、標準CLIの既定設定へ戻します**。明示する値はstart／resumeと同じ検査を通し、`null`・空文字は使えません。`hooks`は省略時に元指定を保持し、Booleanを明示すると変更します（[Hooks切替](#63-要求別hooks操作)）。`depends_on`も指定した配列で完全置換します。元要求に依存がある場合は省略できず、解除には`"depends_on":[]`を明示します。依存のない要求のupdateでは省略できます。新UUIDについて依存グラフを再検査し、FIFO位置は維持します。repo・Issue・start／resume区分・CLI・mode・sessionは元要求から継承し、変更する項目として指定できません。
+`body_sha256`と`exclusive_with`は必須です。`exclusive_with:[]`は追加排他なしを意味し、同じIssueの排他は維持します。`model`・`effort`は任意ですが、**省略した項目は元の指定を引き継がず、標準CLIの既定設定へ戻します**。明示する値はstart／resumeと同じ検査を通し、`null`・空文字は使えません。`hooks`は省略時に元指定を保持し、Booleanを明示すると変更します（[Hooks切替](#64-要求別hooks操作)）。`depends_on`も指定した配列で完全置換します。元要求に依存がある場合は省略できず、解除には`"depends_on":[]`を明示します。依存のない要求のupdateでは省略できます。新UUIDについて依存グラフを再検査し、FIFO位置は維持します。repo・Issue・start／resume区分・CLI・mode・sessionは元要求から継承し、変更する項目として指定できません。
 
 成立すると元IDは置換済みになり、updateの新IDが実行要求IDになります。FIFO位置は元のままで、枠・相互排他・UNKNOWNを再評価します。起動直前の本文SHA照合も行います。後続のupdate／cancel、実行後のnotify、報告ヘッダには新IDを使います。旧IDを新IDへ自動転送しません。
 
@@ -1172,7 +1154,7 @@ tmuxとbyobu（tmuxバックエンド）では固定表示・リサイズに対�
 正常終了、Ctrl+C、捕捉可能な異常ではスクロール領域・カーソル・装飾を通常状態へ戻します。端末制御の失敗時は固定表示を止め、Runnerの結果には反映しません。SIGKILLや接続消失後の復元は保証しません。必要なら端末の標準リセット機能を使ってください。固定行は実行・承認・評価の正本ではなく、ベル・再通知・評価管理・永続通知履歴はありません。tmux・screen・byobuのステータスバーや設定は変更せず、pane／window内の最下段を使います。これらを製品の必須依存として追加することもありません。
 
 
-Issue Runner 0.2.18の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.19の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━
@@ -1525,7 +1507,7 @@ Codexの通知対応経路では、親IDを起動・再開のRPC応答で確定�
 
 Claudeでは、`parent_tool_use_id`が付いたassistant・userメッセージとtool_progressを子の途中経過として扱います。子の入力・replay・回答・進捗通知は親の受領や完了には使いません。子のツール要求・結果・エラーは共通の安全検査を通して表示します。子の本文を転送する設定はRunnerから追加せず、届いた子の通常テキストは報告候補や進捗本文に採用しません。親のセッション・resultの入力参照は別に照合します。子の回答しか得られなかった場合も、親の報告を推測で補いません。
 
-notifyの受領と指示版、停止、利用枠到達、異常終了、UNKNOWN、一回投稿と完全読戻しの契約は維持します。実CLIで確認する範囲は[実機受入](#101-試験と実機受入)、更新・切戻しは[更新手順](#34-更新切戻し)を参照してください。
+notifyの受領と指示版、停止、利用枠到達、異常終了、UNKNOWN、一回投稿と完全読戻しの契約は維持します。実CLIで確認する範囲は[実機受入](#101-試験と実機受入)、更新・切戻しは[更新手順](#33-更新切戻し)を参照してください。
 
 ### 9.8 実行経路と公開検査の契約
 
@@ -1559,7 +1541,58 @@ flowchart LR
 
 ### 9.9 Hooks設定・プロファイル検証
 
-初回の操作順は[Hooks初期設定](#33-hooks初期設定)、要求ごとの切替は[要求別Hooks](#63-要求別hooks操作)、JSON定義は[Hooks要求](#922-hooks要求)を使います。この節は、固定profileの準備、生成物の検査、非課金の隔離試験、CLI別の信頼確認をまとめた詳細です。配布するHook本体はissueに内包し、ここへ重複転載しません。
+初回の操作順は[Hooks初期設定](#63-hooks初期設定)、要求ごとの切替は[要求別Hooks](#64-要求別hooks操作)、JSON定義は[Hooks要求](#922-hooks要求)を使います。この節は、固定profileの準備、生成物の検査、非課金の隔離試験、CLI別の信頼確認をまとめた詳細です。配布するHook本体はissueに内包し、ここへ重複転載しません。
+
+#### Hooks本体の更新・切戻し
+
+Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体の互換性を確認できない場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.19でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
+
+```sh
+HOOK_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/issue-hook-originals.XXXXXX")"
+cd /ABS/PROJECT
+for file in .codex/hooks/stop_once.py .codex/hooks.json .claude/hooks/stop_once.py .claude/settings.json; do
+  if test -f "$file" && test ! -L "$file"; then
+    mkdir -p -- "$HOOK_BACKUP/$(dirname "$file")"
+    cp -p -- "$file" "$HOOK_BACKUP/$file"
+    sha256sum -- "$file"
+  fi
+done
+printf '%s\n' "$HOOK_BACKUP"
+```
+
+制御本体が衝突した場合は、控えを確認して配置済みの該当CLIのhooks/stop_once.pyを退避したうえで、上の初期化を再プレビュー・明示適用すると配布本体から再生成できます。必要なPROFILES／TRUSTED_TESTS／checkの変更は控えからレビューして移し、他の変更を機械的に復元しません。初期化は独自バックアップ台帳を作らないため、原本控えは利用者が管理します。
+
+完全切戻しは全実行終端後、控えのSHAと対象を照合してから元の各ファイル・権限を復元します。新規作成されたファイルを消す場合は、未変更で他の参照がないことを確認します。控えがなければ、標準/hooksでこのStopだけを止め、追加した定義だけを確認して除去し、他の設定を消しません。必要な安全Hookをまとめて無効化する方法や、GitHub履歴の編集は使いません。
+
+#### 可搬コマンドと移行
+
+初期設定は両CLIとも`python3 -I -B -c`による固定launcherをcommandへ登録します。呼出先のrootは、Runnerが当回に確定した`ISSUE_RUNNER_HOOK_CONTEXT.workspace_root`だけを基準にし、カレントディレクトリから親の設定や別のrootを探索しません。末尾のCLI識別子と正規の実行情報で次を照合します。launcherと生成・統合・検査処理はissue単体に内包します。設定へプロジェクトの絶対パス、HOME、Python実体の場所を埋め込みません。実行時のPATHで信頼済みPython 3.11以上を利用できることが前提です。初期設定時にもその実体と版を確認します。
+
+| CLI | 呼出先 | CLI固有の照合 |
+| --- | --- | --- |
+| [Codex](https://learn.chatgpt.com/docs/hooks#config-shape) | 要求コンテキストのroot配下の.codex/hooks/stop_once.py | CLI識別子codex、Hookコマンドの実行cwdと正規入力のcwd、rootの.codex/hooks.jsonにある一意なlauncher参照 |
+| [Claude Code](https://code.claude.com/docs/en/hooks#reference-scripts-by-path) | 要求コンテキストのroot配下の.claude/hooks/stop_once.py | CLI識別子claude、実行cwdと正規入力のcwd、rootの.claude/settings.jsonにある一意なlauncher参照。CLAUDE_PROJECT_DIRが提供される場合もroot配下と照合し、Gitルートとは決めつけない |
+
+初期設定したproject rootを作業ルートとしてRunnerを起動します。両CLIとも、コマンド実行cwd・正規Hook入力のcwdが当回の確定root配下にあることを照合し、通常のサブディレクトリは許可します。別checkout・worktree・入れ子のGit境界へ移動していれば呼出先を切り替えません。CLIと正規化済みworkspace_root、当該rootの設定出所を、スクリプトの実行前に確認します。Git管理下かどうかをrootの代用にしないため、Git管理外も同じ契約です。自動で別プロジェクトの設定を信頼したり、要求元rootを変更したりしません。
+
+設定・各CLIのhooksディレクトリ・Hook本体は、実ディレクトリ、通常ファイル、所有者、書込権限、symlink、重複参照を検査します。読み取ったHook本体のバイト列を実行し、検査後にパスから開き直しません。Pythonのisolated modeは起動時のカレントディレクトリやPYTHONPATHからのモジュール誤読込を防ぎます。検査後は承認済みHookと同じCLIのhooksディレクトリをモジュール探索先に加えるため、利用側は呼出先・依存コードもレビューします。これらの検査は標準CLIの信頼付与や管理者ポリシーを代替しません。
+
+要求コンテキストがあるのにroot・設定出所・本体の安全性を確認できない場合は、スクリプトを実行せず固定の診断で継続を停止します。コンテキストのない通常実行は{}で終了し、project探索・スクリプト実行・補修継続を行いません。Hooks定義の有効化だけでprofileを推測することはありません。有限継続、要求UUID、状態スロット、原文報告、適用未確認のnullは既存の契約に従います。
+
+| 現在の設定 | 初期設定の処理 |
+| --- | --- |
+| 未作成 | 選択したCLIの可搬commandを生成する |
+| 当該CLIの可搬commandと一致 | 内容・属性を検査し、重複追加せず既存バイト列を保持する |
+| 現在のproject rootのscripts/stop_once.pyを指す正規の`Python -B 絶対パス`形式 | 移行元の保持・SHAと`migrate`の変更候補を表示し、--applyで可搬commandとCLI別の本体へ移行する。共通配置の原本は変更・削除せず、timeout等の有効な属性・他の設定も保持する |
+| 別rootへの絶対参照、独自wrapper・追加引数・由来不明・重複・不正属性 | 無断修正せず拒否する。別プロジェクトを読み込んで移行元を推定しない |
+
+移行は全Runner・標準CLIを終端してから、`issue --init-hooks`の対象・before／after SHA・migrate表示を確認し、`issue --init-hooks --apply`で行います。--setup-cliによる片方だけの移行も可能です。--setup-planは任意で、指定の有無にかかわらず基点・排他・権限・読戻しを検査します。command変更後は標準CLIで定義と信頼を再確認します。
+
+可搬化後はプロジェクト一式を移設しても、これら二つの共有設定のcommand書換えは不要です。移設先のPython・CLI・プロジェクト信頼は確認してください。移設前に可搬化する方法を推奨します。既に移設済みで絶対参照が異なるrootを指す場合は、正規生成か他プロジェクト参照かを独立して判別できないため拒否します。利用者が原本・参照先を確認して当該定義だけを整合させ、再プレビューします。未知の設定を自動削除しません。
+
+初期設定に使うRunnerは、この可搬command形式の識別に対応していることを確認します。形式を識別できない初期化処理で定義を追加しません。切戻しは全実行終端後、[更新・切戻し](#33-更新切戻し)に従って退避原本の設定・本体・SHAを照合し、対応する組合せへ戻します。
+
+初期化の互換性検査を通過した既存本体から、カスタムprofile・承認SHA・検査関数を保持して各CLIの配置先へ引き継ぎます。生成元の原本は残し、新しい配置先に既存の異なる本体があれば無断で置換せず拒否します。生成済みのroot解決とcontroller識別子だけは現行の既知形式へ整え、有限継続の契約は変更しません。移行先で同じ検査を行えるよう、独自checkが__file__や共通配置内のローカルモジュールへ依存する場合は自動移行を拒否します。その他の依存・相対パスも利用側でレビューし、初期化が任意の補助ファイルを移動することはありません。互換性を確認できない本体差異は[更新・切戻し](#33-更新切戻し)でレビューします。
 
 #### プロファイルの準備
 
@@ -1574,7 +1607,7 @@ flowchart LR
 
 三つの機械検査は小さな例です。実プロジェクトでは受入条件に対応する固定検査へ変更し、隔離試験を行います。検査関数は非負整数の失敗数を返し、AI・別CLI・子Agent・有料APIを呼びません。追加profileは検査結果をキャッシュしません。構文・文書検査を変更する場合は、列挙した入力だけで結果が決まる純粋性を維持します。
 
-ポリシーなしの通常実行では、この共通Hookは{}を返すだけで、検査・状態作成・継続・停止を追加しません。ポリシーを渡した場合は下の有限制御を使います。正常・失敗・無進展・上限等の検証方法は[生成Hookの隔離確認](#生成hookの隔離確認)、操作は[要求別Hooks](#63-要求別hooks操作)、JSONは[Hooks要求](#922-hooks要求)へ集約します。
+ポリシーなしの通常実行では、この共通Hookは{}を返すだけで、検査・状態作成・継続・停止を追加しません。ポリシーを渡した場合は下の有限制御を使います。正常・失敗・無進展・上限等の検証方法は[生成Hookの隔離確認](#生成hookの隔離確認)、操作は[要求別Hooks](#64-要求別hooks操作)、JSONは[Hooks要求](#922-hooks要求)へ集約します。
 
 #### 生成Hookの隔離確認
 
@@ -1591,7 +1624,7 @@ ISSUE_HOOK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/issue-hooks-check.XXXXXX")"
 printf '%s\n' "$ISSUE_HOOK_ROOT"
 ```
 
-確認対象はCodex CLI 0.178.0、Claude Code 2.1.346です。別版は次のhelp・機能表示と各[公式Hooks仕様](https://learn.chatgpt.com/docs/hooks)／[Claude仕様](https://code.claude.com/docs/en/hooks)を照合します。これらはHook発火やモデル利用資格の証明ではありません。
+初期設定の対応下限はCodex CLI 0.178.0、Claude Code 2.1.346です。利用する実体の版・機能を次のhelp・機能表示と各[公式Hooks仕様](https://learn.chatgpt.com/docs/hooks)／[Claude仕様](https://code.claude.com/docs/en/hooks)を照合します。これらはHook発火やモデル利用資格の証明ではありません。
 
 ```sh
 codex --version
@@ -1611,10 +1644,11 @@ claude --help
 
 Runnerが当回だけ渡すコンテキストと私有一時ファイルを使い、通知やstop_hook_activeの変化で回数をリセットしません。機械検査型では前回の失敗数より減った場合だけ改善とし、構文・文書の純粋な検査は同じ入力の結果を再利用します。focused-testsの外部依存の不変性は証明できないため結果をキャッシュしません。権限・承認・外部条件待ち・UNKNOWNを継続可とする検査は登録せず、区別できない検査を機械検査型profileに使用しません。report-repairは検査点数による成果評価ではなく、[構造化報告の申告条件](#report-repair)に従います。
 
-生成した制御本体とprofileを確認します。利用者が変更する場所はPROFILES・TRUSTED_TESTS・checkだけです。
+生成した制御本体とprofileを確認します。利用者が変更する場所はPROFILES・TRUSTED_TESTS・checkだけです。両CLIで同じprofileを使う場合は、両方の本体へ同じ変更を反映して検証します。
 
 ```sh
-cat "$ISSUE_HOOK_ROOT/scripts/stop_once.py"
+cat "$ISSUE_HOOK_ROOT/.codex/hooks/stop_once.py"
+cmp -- "$ISSUE_HOOK_ROOT/.codex/hooks/stop_once.py" "$ISSUE_HOOK_ROOT/.claude/hooks/stop_once.py"
 ```
 
 以下はRunnerもCLIも起動しない隔離試験です。環境は試験用に生成するだけで、実行資格や作業完了の証明にはなりません。本番ではRunnerが起動時に要求へ拘束した初回objectを一度だけ作成します。以下はその状態を隔離先で明示的に模擬します。初期化後のnull・欠落・破損を再初期化として扱いません。
@@ -1634,13 +1668,14 @@ import uuid
 root = Path(__file__).resolve().parent
 policy = dict(profile="report-repair", max_continuations=1, max_elapsed_seconds=1800, max_no_progress=1)
 case = os.environ.get("HOOK_CASE", "limit")
+cli = os.environ.get("HOOK_CLI", "codex")
 retry = 'ISSUE_REPORT: {"schema_version":1,"result":"PARTIAL","retryable":true}'
 messages = {"limit": [retry, retry], "repair": [retry, 'ISSUE_REPORT: {"schema_version":1,"result":"PASS"}'],
             "not-retryable": ['ISSUE_REPORT: {"schema_version":1,"result":"PARTIAL"}']}[case]
 with tempfile.TemporaryDirectory(prefix="hook-example-") as directory:
     slot = Path(directory) / "state.json"
     context = dict(schema_version=1, issue="owner/repo#123", request_id=str(uuid.uuid4()),
-                   body_sha256="a" * 64, cli="codex", mode="implement", workspace_root=str(root), hook_policy=policy,
+                   body_sha256="a" * 64, cli=cli, mode="implement", workspace_root=str(root), hook_policy=policy,
                    state_path=str(slot), started_at=time.time(), started_monotonic_ns=time.monotonic_ns())
     fingerprint = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     slot.write_text(json.dumps(dict(context=fingerprint, continuations=0, no_progress=0,
@@ -1649,7 +1684,7 @@ with tempfile.TemporaryDirectory(prefix="hook-example-") as directory:
     env = dict(os.environ, ISSUE_RUNNER_HOOK_CONTEXT=json.dumps(context))
     for message in messages:
         event = dict(hook_event_name="Stop", stop_hook_active=False, cwd=str(root), last_assistant_message=message)
-        result = subprocess.run([sys.executable, "-B", str(root / "scripts/stop_once.py")], input=json.dumps(event).encode(),
+        result = subprocess.run([sys.executable, "-B", str(root / (".codex/hooks/stop_once.py" if cli == "codex" else ".claude/hooks/stop_once.py"))], input=json.dumps(event).encode(),
                                 env=env, capture_output=True, check=True, timeout=5)
         print(result.stdout.decode().strip())
     print("Temporary Hook outcome:", json.loads(slot.read_text())["outcome"])
@@ -1657,7 +1692,7 @@ PY
 python3 -B "$ISSUE_HOOK_ROOT/check_hook.py"
 ```
 
-既定はdecision:block → continue:false、最後にcontinuation_limitです。HOOK_CASE=repairで実行するとblock → {}でreport_final、HOOK_CASE=not-retryableでは{}で追加推論を求めません。CLIをclaudeに替えても同じ契約です。回数0なら継続せず、報告不正・未知profile・状態喪失・破損・検査不能でも継続しません。停止済みの要求は入力やnotifyで解除せず、新UUIDのstart／resumeでのみ初回状態を作ります。一時outcomeは隔離試験用で、恒久監査やGitHubの受入証拠ではありません。
+既定はdecision:block → continue:false、最後にcontinuation_limitです。HOOK_CASE=repairで実行するとblock → {}でreport_final、HOOK_CASE=not-retryableでは{}で追加推論を求めません。HOOK_CLI=claudeで同じdriverを実行するとClaude側の本体を検査します。回数0なら継続せず、報告不正・未知profile・状態喪失・破損・検査不能でも継続しません。停止済みの要求は入力やnotifyで解除せず、新UUIDのstart／resumeでのみ初回状態を作ります。一時outcomeは隔離試験用で、恒久監査やGitHubの受入証拠ではありません。
 
 focused-tests用の下記全文を`$ISSUE_HOOK_ROOT/test_candidate.py`へ保存します。正常時のcandidate.pyをvalue = 1、失敗時をvalue = 2としてpolicyのprofileを変更します。documentation-checkではREADME.mdへ# Candidate、## Usage、## Checksを各行に置くと成立し、欠落数の減少だけを改善とみなします。
 
@@ -1704,17 +1739,19 @@ focused-testsは承認hashと一致する読取り済み試験バイト列を実
 | Codex | `.codex/hooks.json` | `$CODEX_HOME/hooks.json`（既定`~/.codex/hooks.json`）、システム・管理者設定。config.tomlのinline Hooksも利用可能 | 信頼済みproject層であることと、`/hooks`で当該Hook定義を個別に確認・信頼することが必要 |
 | Claude Code | `.claude/settings.json` | `.claude/settings.local.json`、`~/.claude/settings.json`、managed設定 | 設定と呼出先を人が確認。`/hooks`は設定内容の確認用で、Codexの個別信頼付与とは異なる |
 
-配置候補は対象projectの初期化で生成する`/ABS/PROJECT/scripts/stop_once.py`です。`/ABS/PROJECT`は実際の絶対パスへ置き換えます。所有者・親ディレクトリ・内容・読取権限を確認し、他者が書き換えられる場所のスクリプトを実行しません。Python経由なので実行ビットは必須ではありません。実行権限の追加等が必要なら利用者が承認後に行います。
+配置先はCodexが`/ABS/PROJECT/.codex/hooks/stop_once.py`、Claude Codeが`/ABS/PROJECT/.claude/hooks/stop_once.py`です。必要なディレクトリは初期設定が作成し、プロジェクト直下のscriptsフォルダは要求しません。`/ABS/PROJECT`は実際の絶対パスへ置き換えます。所有者・親ディレクトリ・内容・読取権限を確認し、他者が書き換えられる場所のスクリプトを実行しません。Python経由なので実行ビットは必須ではありません。実行権限の追加等が必要なら利用者が承認後に行います。
 
 ```sh
-ls -ld /ABS/PROJECT/scripts /ABS/PROJECT/scripts/stop_once.py
-cat /ABS/PROJECT/scripts/stop_once.py
+ls -ld /ABS/PROJECT/.codex/hooks /ABS/PROJECT/.codex/hooks/stop_once.py
+ls -ld /ABS/PROJECT/.claude/hooks /ABS/PROJECT/.claude/hooks/stop_once.py
+cat /ABS/PROJECT/.codex/hooks/stop_once.py
+cat /ABS/PROJECT/.claude/hooks/stop_once.py
 ```
 
-両CLIに生成するStopの参照形式は共通です。実際のJSONは初期化が既存設定へ統合します。手作業で同じ定義を重複登録しません。
+両CLIのStop設定は同じJSON構造ですが、commandはCLI別の可搬launcherです。下記は構造説明用で、commandは実際のプレビューに表示された値を使います。初期化が既存設定へ統合するため、手作業で同じ定義を重複登録しません。
 
 ```json
-{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"python3 \"/ABS/PROJECT/scripts/stop_once.py\"","timeout":15}]}]}}
+{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"<プレビューのCLI別command>","timeout":15}]}]}}
 ```
 
 **Codex**：設定・内容の確認後、対象プロジェクトで対話CLIを開きます。次のパスは実在する対象へ置き換え、モデルへの作業指示はまだ送信しません。
@@ -1728,7 +1765,7 @@ codex --enable hooks
 
 起動後のCodexの入力欄で`/hooks`を実行し、対象の出所・command・信頼状態を確認します。新規・変更された個別Hook定義が未信頼なら、その定義も確認して信頼します。定義・commandを変更したら現在のhashに対して再確認します。呼出先ファイルだけを変更した場合も内容を再レビューし、自動的な信頼失効を前提にしません。プロジェクト信頼と個別Hook信頼は別です。管理者必須Hooksをユーザー操作で無効化せず、信頼確認を迂回する起動引数は使いません。[Codexの設定場所・信頼・Stop仕様](https://learn.chatgpt.com/docs/hooks)を参照してください。
 
-**Claude Code**：同じStop形式を、既存の`.claude/settings.json`へ統合します。信頼済みproject rootを絶対パスで指定し、root配下のサブディレクトリから起動する場合も同じスクリプトへ解決します。
+**Claude Code**：同じStop形式を、既存の`.claude/settings.json`へ統合します。Runnerの要求コンテキストにあるrootと共有設定の出所を照合し、root配下の通常サブディレクトリでも同じスクリプトへ解決します。
 
 
 `CLAUDE_PROJECT_DIR`はセッション開始ディレクトリを示すため、Git rootとの一致を仮定しません。別worktreeやroot外への移動は共通Hookのcwd照合で拒否し、必要なら対象側で設定候補を別途確認します。
