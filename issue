@@ -105,7 +105,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.17"
+VERSION = "0.2.18"
 HOOK_PROGRAM = r'''import contextlib
 import fcntl
 import hashlib
@@ -115,7 +115,6 @@ import math
 import os
 from pathlib import Path
 import re
-import runpy
 import stat
 import sys
 import time
@@ -125,13 +124,16 @@ import warnings
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-CONTROLLER_VERSION = "0.2.17"
+CONTROLLER_VERSION = "0.2.18"
 PROFILES = {
+    "report-repair": (),
     "syntax-check": ("candidate.py",),
     "focused-tests": ("candidate.py", "test_candidate.py"),
     "documentation-check": ("README.md",),
 }
+TRUSTED_TESTS = {}
 TERMINAL = {"continuation_limit", "elapsed_limit", "no_progress", "unavailable", "workspace_mismatch"}
+FINAL = {"report_final", "not_retryable", "read_only"}
 
 
 def unique(pairs):
@@ -152,6 +154,64 @@ def stop(reason):
     return {"continue": False, "stopReason": reason + "; Hook diagnostic, not an Agent report"}
 
 
+def report_data(text):
+    if not isinstance(text, str):
+        raise ValueError("report unavailable")
+    lines = text.rstrip(" \t\r\n").split("\n")
+    markers, fence = [], ""
+    for index, row in enumerate(lines):
+        match = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", row.removesuffix("\r"))
+        if match:
+            marker, tail = match.groups()
+            if not fence and (marker[0] == "~" or "`" not in tail):
+                fence = marker
+                continue
+            if fence and marker.startswith(fence) and not tail.strip():
+                fence = ""
+                continue
+        if not fence and re.match(r" {0,3}(?:>[ \t]*)*ISSUE_REPORT[ \t]*:", row, re.I):
+            markers.append(index)
+    if len(markers) != 1 or markers[0] != len(lines) - 1 or not lines[-1].startswith("ISSUE_REPORT: "):
+        raise ValueError("report unavailable")
+    value = decode(lines[-1][len("ISSUE_REPORT: "):])
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+            or value.get("result") not in ("PASS", "PARTIAL", "FAIL", "UNKNOWN", "未受入")
+            or "retryable" in value and type(value["retryable"]) is not bool):
+        raise ValueError("invalid report")
+    return value
+
+
+def read_inputs(profile):
+    contents, identities = [], []
+    for name in PROFILES[profile]:
+        relative = Path(name)
+        if relative.is_absolute() or not relative.parts or any(part in (".", "..") for part in relative.parts):
+            raise ValueError("invalid check input")
+        directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for component in relative.parts[:-1]:
+                child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(descriptor, "rb") as source:
+            before = os.fstat(source.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_mode & 0o022 or before.st_nlink != 1):
+                raise ValueError("untrusted check input")
+            content = source.read(131073)
+            after = os.fstat(source.fileno())
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mode,
+                                  value.st_uid, value.st_nlink, value.st_mtime_ns, value.st_ctime_ns)
+        if len(content) > 131072 or identity(before) != identity(after):
+            raise ValueError("check input unavailable or changed")
+        contents.append(content)
+        identities.append(identity(before))
+    return contents, identities
+
+
 def check(profile, contents):
     if profile == "syntax-check":
         try:
@@ -164,9 +224,12 @@ def check(profile, contents):
     if profile == "documentation-check":
         text = contents[0].decode("utf-8")
         return sum(heading not in text.splitlines() for heading in ("# Candidate", "## Usage", "## Checks"))
-    # 信頼済みの固定試験だけを実行し、要求値をパス・コマンドとして使わない。
+    # 承認済みの試験バイト列だけを実行し、検査後にパスを開き直さない。
+    if hashlib.sha256(contents[1]).hexdigest() != TRUSTED_TESTS.get("test_candidate.py"):
+        raise ValueError("test code not approved")
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        namespace = runpy.run_path(str(ROOT / "test_candidate.py"))
+        namespace = dict(__name__="__hook_checks__", __file__=str(ROOT / "test_candidate.py"), CANDIDATE_SOURCE=contents[0])
+        exec(compile(contents[1], namespace["__file__"], "exec"), namespace)
         case = namespace["CandidateTests"]
         suite = unittest.TestSuite([case("test_focused")])
         result = unittest.TextTestRunner(stream=io.StringIO()).run(suite)
@@ -197,6 +260,8 @@ def main():
             or policy["profile"] not in PROFILES
             or any(type(policy[key]) is not int or not low <= policy[key] <= high for key, low, high in (
                 ("max_continuations", 0, 10), ("max_elapsed_seconds", 1, 86400), ("max_no_progress", 1, 10)))
+            or policy["profile"] == "report-repair" and policy["max_continuations"] > 1
+            or context.get("mode") not in ("review", "implement")
             or type(context["started_at"]) not in (int, float) or not math.isfinite(context["started_at"])
             or context["started_at"] <= 0 or type(context["started_monotonic_ns"]) is not int
             or not 0 < context["started_monotonic_ns"] <= time.monotonic_ns()):
@@ -215,8 +280,6 @@ def main():
         if len(previous) > 65536:
             raise ValueError("state too large")
         state = decode(previous)
-        if state is None:
-            state = dict(context=fingerprint, continuations=0, no_progress=0, score=None, digest=None, outcome="initial")
         if (not isinstance(state, dict) or set(state) != {"context", "continuations", "no_progress", "score", "digest", "outcome"}
                 or state.get("context") != fingerprint
                 or type(state.get("continuations")) is not int or not 0 <= state["continuations"] <= policy["max_continuations"]
@@ -224,7 +287,7 @@ def main():
                 or state.get("score") is not None and (type(state["score"]) is not int or state["score"] < 0)
                 or state.get("digest") is not None and not re.fullmatch(r"[0-9a-f]{64}", state["digest"])
                 or (state["score"] is None) != (state["digest"] is None)
-                or state.get("outcome") not in {"initial", "condition_met", "continue", "checking"} | TERMINAL
+                or state.get("outcome") not in {"initial", "condition_met", "continue", "checking"} | TERMINAL | FINAL
                 or state["outcome"] == "initial" and (state["continuations"] or state["no_progress"] or state["score"] is not None)
                 or state["outcome"] == "condition_met" and state["score"] != 0
                 or state["outcome"] == "continue" and (not state["continuations"] or state["score"] is None or state["score"] == 0)
@@ -245,6 +308,13 @@ def main():
             save()
             return stop(reason)
 
+        def finish(reason):
+            state["outcome"] = reason
+            save()
+            return {}
+
+        if state["outcome"] in FINAL:
+            return {}
         if state["outcome"] in TERMINAL:
             return stop(state["outcome"])
         if state["outcome"] == "checking":
@@ -272,34 +342,32 @@ def main():
                 if (nested / ".git").exists():
                     return halt("workspace_mismatch")
                 nested = nested.parent
-            contents = []
-            for name in PROFILES[policy["profile"]]:
-                relative = (ROOT / name).resolve(strict=True).relative_to(ROOT)
-                directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    for component in relative.parts[:-1]:
-                        child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-                        os.close(directory)
-                        directory = child
-                    descriptor = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-                finally:
-                    os.close(directory)
-                with os.fdopen(descriptor, "rb") as source:
-                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                        raise ValueError("check input is not a regular file")
-                    content = source.read(131073)
-                if len(content) > 131072:
-                    raise ValueError("check input too large")
-                contents.append(content)
+            if context["mode"] != "implement":
+                return finish("read_only")
+            report = report_data(event.get("last_assistant_message"))
+            retryable = report["result"] == "PARTIAL" and report.get("retryable") is True
+            if policy["profile"] == "report-repair":
+                if not retryable:
+                    return finish("report_final")
+                contents, identities, score = [event["last_assistant_message"].encode("utf-8")], [], 1
+            else:
+                if not retryable and report["result"] != "PASS":
+                    return finish("not_retryable")
+                contents, identities = read_inputs(policy["profile"])
+                score = None
             digest = hashlib.sha256(b"".join(hashlib.sha256(value).digest() for value in contents)).hexdigest()
             old_score = state["score"]
             # unittestは外部依存の不変性を証明できないので、純粋な二つの検査だけを再利用する。
-            if policy["profile"] in ("syntax-check", "documentation-check") and state["digest"] == digest and old_score is not None:
+            if score is not None:
+                pass
+            elif policy["profile"] in ("syntax-check", "documentation-check") and state["digest"] == digest and old_score is not None:
                 score = old_score
             else:
                 state["outcome"] = "checking"
                 save()
                 score = check(policy["profile"], contents)
+            if policy["profile"] != "report-repair" and read_inputs(policy["profile"]) != (contents, identities):
+                raise ValueError("check inputs changed")
             if type(score) is not int or score < 0:
                 raise ValueError("invalid check result")
             state["digest"], state["score"] = digest, score
@@ -309,6 +377,8 @@ def main():
                 state["outcome"] = "condition_met"
                 save()
                 return {}
+            if not retryable:
+                return finish("not_retryable")
             state["no_progress"] = state["no_progress"] + 1 if old_score is not None and old_score > 0 and score >= old_score else 0
             if state["continuations"] >= policy["max_continuations"]:
                 return halt("continuation_limit")
@@ -317,8 +387,8 @@ def main():
             state["continuations"] += 1
             state["outcome"] = "continue"
             save()  # 継続要求を返す前に計数する。通知やstop_hook_activeでリセットしない。
-            return {"decision": "block", "reason": "The approved " + policy["profile"] +
-                    " check failed. Fix only within the authorized scope, verify progress, and report honestly. "
+            return {"decision": "block", "reason": "The report declares a repairable PARTIAL under the approved " + policy["profile"] +
+                    " policy. Complete the concrete remaining work within the current scope and permissions, verify it, and report honestly. "
                     "Do not continue for permission, approval or external waits, UNKNOWN, or unchanged failures."}
         except (Exception, SystemExit):
             return halt("unavailable")
@@ -386,6 +456,7 @@ REPORT_ERRORS = {
     "structure": "ISSUE_REPORT must be a JSON object",
     "version": "schema_version must be integer 1",
     "result": "Missing or invalid work result",
+    "retryable": "retryable must be a JSON Boolean",
     "secret": "Secret detected",
 }
 LABELS = {"codex": "Codex", "claude": "Claude Code"}
@@ -406,6 +477,13 @@ ISSUE_REPORT: {"schema_version":1,"result":"PASS"}
 schema_versionは整数1、resultは文字列で""" + "・".join(RESULTS) + """のいずれか。追加項目は任意。
 確定前に本文、文字、形式、作業判定の整合を確認する。検査を通すために作業判定を変えない。
 """).encode("utf-8")
+HOOK_REPORT_CONTRACT = """
+【有限補修の申告】
+補修可能なPARTIALだけにretryable:trueを任意指定できる。retryableはJSON Booleanとする。
+retryable:trueは、現行責務・権限・情報・承認の範囲で完遂でき、具体的な補修対象と次の実施内容が明確で、
+追加の利用者判断・承認・外部条件を必要とせず、同じ失敗の無意味な反復でもない場合に限る。
+条件を満たさなければretryableを省略するかfalseにする。継続やPASSを得るために結果・条件を偽らない。
+""".encode("utf-8")
 JSON_STRING = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*"')
 CONTROL_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 JSON_MEMBER = re.compile(r'(' + JSON_STRING.pattern + r')([ \t\r\n]*:[ \t\r\n]*(null\b|'
@@ -475,6 +553,8 @@ def parse_report(text):
     result = report.get("result")
     if not isinstance(result, str) or result not in RESULTS:
         raise ReportError("result")
+    if "retryable" in report and type(report["retryable"]) is not bool:
+        raise ReportError("retryable")
     return result
 
 
@@ -1817,10 +1897,15 @@ def parse_args(argv):
                            "Finished STATE records requested hooks and hooks_effective:null when native effective state is unavailable.\n"
                            "hooks_override_applied is omitted when application cannot be confirmed; false means no native CLI was launched.\n"
                            "--hook-policy JSON requires --hooks on: profile, max_continuations (0..10), max_elapsed_seconds (1..86400), max_no_progress (1..10).\n"
-                           "Project Hooks enforce the limits; Runner passes fixed ISSUE_RUNNER_HOOK_CONTEXT and a private temporary state slot only.\n"
+                           "report-repair permits at most one continuation for a valid PARTIAL with Boolean retryable:true; no per-Issue test script is needed.\n"
+                           "Common repair Hooks require implement mode; machine profiles also require a repairable report and a failed trusted check.\n"
+                           "Runner seeds request-bound state once; null, missing or corrupt state never resets the continuation count.\n"
+                           "Project Hooks enforce limits using fixed ISSUE_RUNNER_HOOK_CONTEXT and private temporary state; they launch no AI.\n"
                            "start/resume require hooks:true for hook_policy; update omission inherits, null clears, hooks:false clears it.\n"
                            "Notify never changes or resets Hook policy. hook_policy_applied is null after launch, false only for confirmed non-launch; true is rejected.\n"
                            "Hook policy stop reasons remain null; project Hooks retain terminal limits for the entire request.\n"
+                           "Claude Stop blocks require a new current Agent response or same-round stop priority; result origin alone cannot resolve them.\n"
+                           "Codex exec uses the native final-message file; intermediate event text alone is not a final-response assertion.\n"
                            "Stop Hook continuation stays inside the native CLI; Runner posts only its confirmed final response once.\n"
                            "--init-hooks previews setup in the current directory for both CLIs; --apply explicitly applies it.\n"
                            "Optional --setup-plan SHA256 requires --apply and matches a previous preview; base rechecks always run.\n"
@@ -2005,8 +2090,21 @@ def valid_hook_policy(value):
     return (isinstance(value, dict) and set(value) == {"profile", "max_continuations", "max_elapsed_seconds", "max_no_progress"}
             and isinstance(value["profile"], str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", value["profile"]) is not None
             and public_metadata(value["profile"])
+            and (value["profile"] != "report-repair" or type(value.get("max_continuations")) is int and value["max_continuations"] <= 1)
             and all(type(value[key]) is int and low <= value[key] <= high for key, low, high in (
                 ("max_continuations", 0, 10), ("max_elapsed_seconds", 1, 86400), ("max_no_progress", 1, 10))))
+
+
+def report_contract(options):
+    """有限補修の指示は実装用policyを明示した実行だけへ付ける。"""
+    return REPORT_CONTRACT + (HOOK_REPORT_CONTRACT if getattr(options, "hook_policy", None) is not None
+                             and options.mode == "implement" else b"")
+
+
+def initial_hook_state(context):
+    """起動時に固定した要求へ、再初期化しない初回状態を結び付ける。"""
+    fingerprint = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    return dict(context=fingerprint, continuations=0, no_progress=0, score=None, digest=None, outcome="initial")
 
 
 def hook_environment(options):
@@ -2021,6 +2119,11 @@ def hook_environment(options):
             raise Refused("Hook policy context unavailable")
         if "started_at" not in context:
             context.update(started_at=time.time(), started_monotonic_ns=time.monotonic_ns())
+            descriptor = os.open(context["state_path"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as state:
+                json.dump(initial_hook_state(context), state, separators=(",", ":"), allow_nan=False)
+                state.flush()
+                os.fsync(state.fileno())
         env["ISSUE_RUNNER_HOOK_CONTEXT"] = json.dumps(context, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
     return env
 
@@ -2127,16 +2230,21 @@ def hook_setup_script_valid(raw):
         profiles = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
                     and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "PROFILES"]
         checks = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"]
+        trusted = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "TRUSTED_TESTS"]
         canonical_check = next(node for node in ast.parse(HOOK_PROGRAM).body if isinstance(node, ast.FunctionDef) and node.name == "check")
-        if (len(profiles) != 1 or len(checks) != 1 or checks[0].decorator_list
+        if (len(profiles) != 1 or len(checks) != 1 or len(trusted) != 1 or checks[0].decorator_list
                 or ast.dump(checks[0].args) != ast.dump(canonical_check.args)):
             return False
         values = ast.literal_eval(profiles[0].value)
-        if not isinstance(values, dict) or not values:
+        approved = ast.literal_eval(trusted[0].value)
+        if (not isinstance(values, dict) or values.get("report-repair") != () or not isinstance(approved, dict)
+                or any(not isinstance(key, str) or Path(key).is_absolute() or not key or ".." in Path(key).parts
+                       or not valid_sha256(value) for key, value in approved.items())):
             return False
         for key, paths in values.items():
             if (not isinstance(key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", key)
-                    or not public_metadata(key) or not isinstance(paths, (list, tuple)) or not paths):
+                    or not public_metadata(key) or not isinstance(paths, (list, tuple)) or not paths and key != "report-repair"):
                 return False
             if any(not isinstance(value, str) or not value or has_control(value) or Path(value).is_absolute()
                    or ".." in Path(value).parts for value in paths):
@@ -2144,7 +2252,7 @@ def hook_setup_script_valid(raw):
         def core(module):
             return ast.dump(ast.Module(body=[node for node in module.body if not (
                 isinstance(node, ast.FunctionDef) and node.name == "check" or
-                isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "PROFILES"
+                isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in ("PROFILES", "TRUSTED_TESTS")
                                                     for target in node.targets))], type_ignores=[]))
         return core(tree) == core(ast.parse(HOOK_PROGRAM))
     except (ValueError, TypeError, SyntaxError, UnicodeError, RecursionError):
@@ -2431,6 +2539,21 @@ def handle_event(item, event, options):
     issue = item.get("issue_ref", "unresolved")
     if options.cli == "claude" and claude_subagent_event(item, event, issue=issue):
         return
+    if options.cli == "claude":
+        candidate = claude_hook_candidate(item, event, item.get("pending_message"))
+        if candidate is None:
+            item.pop("pending_message", None)
+        else:
+            item["pending_message"] = candidate
+    if (options.cli == "claude" and event.get("type") == "result"
+            and claude_internal_result(event, item.get("pending_message"), item.get("session_id"),
+                                       hook_pending=claude_stop_pending(item), hook_seen="claude_stop_stopped" in item)):
+        return
+    origin = event.get("origin")
+    if (options.cli == "claude" and event.get("type") == "result" and isinstance(origin, dict)
+            and origin.get("kind") == "auto-continuation"
+            and (not item.get("claude_input_ids") or set(claude_message_inputs(event) or ()) != item["claude_input_ids"])):
+        return
     sid = event_id(options.cli, event)
     if sid:
         if (item.get("session_id") is not None or (options.resume is not None and options.resume != sid)
@@ -2516,6 +2639,12 @@ def handle_event(item, event, options):
         if item["terminal_count"]:
             item["response_valid"] = False
         if not (options.cli == "claude" and event.get("error")):
+            if (options.cli == "claude" and not item.get("claude_input_ids") and event.get("parent_tool_use_id") is None
+                    and (origin is None or isinstance(origin, dict) and origin.get("kind") == "human")
+                    and event.get("session_id") == item.get("session_id")):
+                references = claude_message_inputs(event)
+                if references:
+                    item["claude_input_ids"] = set(references)
             item["pending_message"] = event
             return
     if tool_activity and not item["terminal_count"]:
@@ -2679,6 +2808,8 @@ def execute_cli(options, item, target, args, prompt, final_path):
                 reader.join(timeout=2)
                 failed = bool(item.get("exit_code") or item.get("event_failure") or not item["response_valid"])
                 item["cli_error"] = cli_diagnostic(stderr[0], failed=failed) if stderr else HIDDEN_LINE
+        if options.cli == "claude" and claude_stop_pending(item):
+            raise Refused("Claude Code final response after Hook continuation unconfirmed")
         item["response_valid"] &= item["terminal_count"] == 1
         item["execution_result"] = ("PASS" if item["exit_code"] == 0 and item["terminal_count"] == 1
                                     and item["response_valid"] and not item.get("event_failure")
@@ -2863,6 +2994,9 @@ def codex_final(rows, completed_rows=()):
         raise Refused("Cannot uniquely identify the Codex final response")
     if not prompts.keys() <= ancestors((finals[0][0],)):
         raise Refused("Codex final response after Hook continuation unconfirmed")
+    if any(identifier != finals[0][0] and phase != "commentary" and identifier not in ancestors((finals[0][0],))
+           for identifier, _, phase in regular):
+        raise Refused("Codex final response precedes an unconfirmed later response")
     completed = [row for row in completed_rows if row.get("type") == "agentMessage"]
     if completed and not any(row["id"] == finals[0][0] for row in completed):
         raise Refused("Codex final response and completion summary mismatch")
@@ -3011,13 +3145,124 @@ def claude_replay_receipt(event, pending, expected_session):
     raise Refused("Unknown Claude Code receipt UUID (" + claude_protocol_detail(event, pending, expected_session) + ")")
 
 
-def claude_result_inputs(event, pending, initial, expected_session):
+def claude_hook_candidate(item, event, candidate):
+    """Stopの継続候補をまたいで古い助手本文を流用せず、同じ判定の停止優先を保つ。"""
+    if event.get("session_id") != item.get("session_id") or item.get("session_id") is None:
+        return candidate
+    if event.get("type") == "assistant":
+        message, origin = event.get("message"), event.get("origin")
+        blocks = message.get("content") if isinstance(message, dict) else None
+        before = item.get("claude_stop_before")
+        previous = before.get("message") if isinstance(before, dict) else None
+        repeated = isinstance(before, dict) and (event == before
+            or isinstance(event.get("uuid"), str) and event["uuid"] == before.get("uuid")
+            or isinstance(message, dict) and isinstance(previous, dict)
+            and isinstance(message.get("id"), str) and message["id"] == previous.get("id"))
+        if (not event.get("error") and event.get("parent_tool_use_id") is None and not repeated
+                and (origin is None or isinstance(origin, dict) and origin.get("kind") in ("human", "auto-continuation"))
+                and isinstance(blocks, list) and all(isinstance(block, dict)
+                    and block.get("type") in ("text", "thinking", "redacted_thinking") for block in blocks)
+                and any(block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"].strip()
+                        for block in blocks)):
+            item.pop("claude_stop_before", None)
+            if "claude_stop_stopped" in item:
+                item["claude_stop_stopped"] = False
+        return None if event.get("error") else candidate
+    if (event.get("type"), event.get("subtype"), event.get("hook_event")) != ("system", "hook_response", "Stop"):
+        return candidate
+    decision = None
+    if type(event.get("exit_code")) is int and event["exit_code"] == 2:
+        decision = "block"
+    elif type(event.get("exit_code")) is int and event["exit_code"] == 0 and isinstance(event.get("stdout"), str):
+        try:
+            output = json.loads(event["stdout"], object_pairs_hook=unique_json, parse_constant=invalid_json_constant)
+        except (ValueError, RecursionError):
+            return candidate
+        if isinstance(output, dict):
+            decision = "stop" if output.get("continue") is False else "block" if output.get("decision") == "block" else None
+    if decision is None:
+        return candidate
+    item.setdefault("claude_stop_before", candidate)
+    item.setdefault("claude_stop_stopped", False)
+    if decision == "stop":
+        item["claude_stop_stopped"] = True
+    return item["claude_stop_before"] if item.get("claude_stop_stopped") else None
+
+
+def claude_stop_pending(item):
+    """継続後の当回応答または同じStop判定の停止優先が未確認かを返す。"""
+    return "claude_stop_before" in item and not item.get("claude_stop_stopped")
+
+
+def claude_message_inputs(row):
+    """正規メッセージの入力UUID群だけを読み、不完全な参照を補わない。"""
+    ids = row.get("user_message_uuids", [row["user_message_uuid"]] if "user_message_uuid" in row else None)
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(value, str) or not UUID.fullmatch(value) for value in ids)
+            or len(set(ids)) != len(ids)
+            or "user_message_uuid" in row and (not isinstance(row["user_message_uuid"], str) or row["user_message_uuid"] not in ids)):
+        return None
+    return ids
+
+
+def claude_result_matches_assistant(event, assistant, expected_session):
+    """Hook判定後の結果本文を、当回に観測した正規助手応答へ結び付ける。"""
+    if (not isinstance(assistant, dict) or assistant.get("type") != "assistant" or assistant.get("error")
+            or expected_session is None or event.get("session_id") != expected_session
+            or assistant.get("session_id") != expected_session or assistant.get("parent_tool_use_id") is not None):
+        return False
+    origin = assistant.get("origin")
+    if origin is not None and (not isinstance(origin, dict) or origin.get("kind") not in ("human", "auto-continuation")):
+        return False
+    message = assistant.get("message")
+    blocks = message.get("content") if isinstance(message, dict) else None
+    if (not isinstance(blocks, list) or any(not isinstance(block, dict)
+            or block.get("type") not in ("text", "thinking", "redacted_thinking") for block in blocks)):
+        return False
+    texts = [block.get("text") for block in blocks if block["type"] == "text"]
+    return len(texts) == 1 and isinstance(texts[0], str) and event.get("result") == texts[0]
+
+
+def claude_internal_result(event, assistant, expected_session, *, hook_pending=False, hook_seen=False):
+    """内部結果を除外し、継続結果は正規の入力参照・助手本文・終端が揃う場合だけ採用する。"""
+    origin = event.get("origin")
+    if (hook_pending and event.get("subtype") == "success" and event.get("is_error") is False
+            and (origin is None or isinstance(origin, dict) and origin.get("kind") in ("human", "auto-continuation"))):
+        raise Refused("Claude Code final response after Hook continuation unconfirmed")
+    if origin is None or isinstance(origin, dict) and origin.get("kind") == "human":
+        if (hook_seen and event.get("subtype") == "success" and event.get("is_error") is False
+                and not claude_result_matches_assistant(event, assistant, expected_session)):
+            raise Refused("Claude Code final result and current Agent response mismatch after Hook decision")
+        return False
+    if not isinstance(origin, dict) or origin.get("kind") != "auto-continuation":
+        return True
+    if (not isinstance(assistant, dict) or assistant.get("type") != "assistant"
+            or expected_session is None or event.get("session_id") != expected_session
+            or assistant.get("session_id") != expected_session or assistant.get("parent_tool_use_id") is not None
+            or event.get("terminal_reason") not in ("completed", "hook_stopped", "stop_hook_prevented")
+            or type(event.get("num_turns")) is not int or event["num_turns"] <= 0):
+        return True
+    previous_origin = assistant.get("origin")
+    if not isinstance(previous_origin, dict) or previous_origin.get("kind") != "auto-continuation":
+        return True
+    references = []
+    for row in (event, assistant):
+        ids = claude_message_inputs(row)
+        if ids is None:
+            return True
+        references.append(set(ids))
+    return references[0] != references[1] or not claude_result_matches_assistant(event, assistant, expected_session)
+
+
+def claude_result_inputs(event, pending, initial, expected_session, assistant=None, *, hook_pending=False, hook_seen=False):
     """別由来の結果はNone、失敗は空列、それ以外は当回入力への参照を返す。"""
     many, one = "user_message_uuids" in event, "user_message_uuid" in event
     origin = event.get("origin")
     kind = origin.get("kind") if isinstance(origin, dict) else None
-    no_references = not one and (not many or event["user_message_uuids"] == [])
-    if no_references and isinstance(kind, str) and kind in CLAUDE_NON_HUMAN_ORIGINS:
+    if origin is not None and (not isinstance(origin, dict) or not isinstance(kind, str)
+                               or kind not in CLAUDE_NON_HUMAN_ORIGINS | {"human"}):
+        raise Refused("Unknown Claude Code result origin (" + claude_protocol_detail(event, pending, expected_session) + ")")
+    if claude_internal_result(event, assistant, expected_session, hook_pending=hook_pending, hook_seen=hook_seen):
         return None
     if event.get("subtype") != "success" or event.get("is_error") is not False:
         return []
@@ -3195,7 +3440,7 @@ def execute_updates(options, item, target, executable, source):
         os.set_blocking(proc.stdin.fileno(), False)
         selector.register(proc.stdout, selectors.EVENT_READ, "cli")
         selector.register(listener, selectors.EVENT_READ, "listen")
-        prompt = (source + REPORT_CONTRACT).decode("utf-8")
+        prompt = (source + report_contract(options)).decode("utf-8")
         if options.cli == "codex":
             send_rpc("initialize", dict(clientInfo=dict(name="issue_runner", version=VERSION)), "init")
         else:
@@ -3294,7 +3539,7 @@ def execute_updates(options, item, target, executable, source):
                         item.setdefault("instruction_inputs", {})[identifier] = pending[identifier]
                         text = ("現在の作業への追加・変更指示です。既完了の作業や副作用を無条件に繰り返さず、"
                                 "現在の対象・権限内で適用してください。以下は更新後のIssue本文原文です。\n\n"
-                                + request["body"] + REPORT_CONTRACT.decode())
+                                + request["body"] + report_contract(options).decode())
                         if options.cli == "codex":
                             send_rpc("turn/steer", dict(threadId=sid, expectedTurnId=turn_id,
                                                        clientUserMessageId=identifier,
@@ -3315,6 +3560,8 @@ def execute_updates(options, item, target, executable, source):
                         raise Refused("CLI event stream interrupted")
                     if options.cli == "codex" and completed_rows is not None:
                         _, final = codex_final(candidates, completed_rows)
+                    if options.cli == "claude" and claude_stop_pending(item):
+                        raise Refused("Claude Code final response after Hook continuation unconfirmed")
                     if final is None or pending:
                         raise Refused("Cannot correlate updates and final response")
                     proc.stdin.close()
@@ -3513,6 +3760,7 @@ def execute_updates(options, item, target, executable, source):
                         if kind == "rate_limit_event":
                             display_rate_limits(item, options.cli, event.get("rate_limit_info"), issue=issue,
                                                 record=sid is not None and "session_id" in event)
+                        pending_message = claude_hook_candidate(item, event, pending_message)
                         message = event.get("message")
                         blocks = message.get("content", []) if isinstance(message, dict) else []
                         tool_use = any(isinstance(block, dict) and block.get("type") == "tool_use"
@@ -3546,7 +3794,8 @@ def execute_updates(options, item, target, executable, source):
                                 runner_line("CLI received the update (work completion unconfirmed)", "📨", issue=issue)
                         elif event.get("type") == "result":
                             failed = event.get("subtype") != "success" or event.get("is_error") is not False
-                            ids = claude_result_inputs(event, pending, initial, sid)
+                            ids = claude_result_inputs(event, pending, initial, sid, pending_message,
+                                                       hook_pending=claude_stop_pending(item), hook_seen="claude_stop_stopped" in item)
                             diagnostic = claude_event(event, issue=issue, internal=ids is None) if failed else None
                             if diagnostic:
                                 item.setdefault("event_diagnostics", deque(maxlen=4)).append(diagnostic)
@@ -5638,11 +5887,9 @@ def main(argv=None):
             final_path = Path(directory) / "final.txt" if options.cli == "codex" else None
             if options.hook_policy is not None:
                 state_path = Path(directory) / "hook-state.json"
-                state_path.write_text("null\n")
-                state_path.chmod(0o600)
                 options.hook_context = dict(schema_version=1, issue=issue, request_id=options.request_id or str(uuid.uuid4()),
                                             workspace_root=str(Path(target.root).resolve(strict=True)),
-                                            body_sha256=hashlib.sha256(source).hexdigest(), cli=options.cli,
+                                            body_sha256=hashlib.sha256(source).hexdigest(), cli=options.cli, mode=options.mode,
                                             hook_policy=copy.deepcopy(options.hook_policy), state_path=str(state_path))
             if final_path is not None:
                 final_path.touch(mode=0o600)
@@ -5652,7 +5899,7 @@ def main(argv=None):
             if options.accept_updates:
                 execute_updates(options, item, target, executable, source)
             else:
-                execute_cli(options, item, target, args, source + REPORT_CONTRACT, final_path)
+                execute_cli(options, item, target, args, source + report_contract(options), final_path)
         item["seconds"] = time.monotonic() - clock
         item["stage"] = "Current response validation"
         if item.get("stream_error"):
