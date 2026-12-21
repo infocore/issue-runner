@@ -138,7 +138,7 @@ issue --init-hooks --apply
 | 順序 | 操作 | 確認先 |
 | --- | --- | --- |
 | 1 | 生成した共通Hook・設定・所有者・権限を確認する | [CLI別の配置・設定・信頼](#cli別の配置設定信頼) |
-| 2 | Codexは対象rootの対話CLIで`/hooks`から個別定義を確認・信頼する。Claude Codeはworkspaceと設定の出所を確認する | 同節のCLI別手順。初期化は信頼を付与しない |
+| 2 | Codexは起動時のTrust確認、Claude Codeはworkspaceの信頼確認を行い、それぞれの対話CLIの`/hooks`で定義・設定の出所を確認する | 同節のCLI別手順。初期化は信頼を付与しない |
 | 3 | 通常の補修には専用検査ファイル不要のreport-repairを選ぶ。機械検査が必要な場合だけ固定profileを準備する | [要求別Hooks](#63-要求別hooks操作)、[profileの準備](#プロファイルの準備) |
 | 4 | 隔離先で有限継続を確認してから、承認された対象要求にだけ指定する | [生成Hookの隔離確認](#生成hookの隔離確認)、[実モデル受入](#101-試験と実機受入) |
 
@@ -1724,21 +1724,27 @@ cd /ABS/PROJECT
 codex --enable hooks
 ```
 
-設定と呼出先をレビューし、利用者が標準CLIの`/hooks`で対象の出所・command・信頼状態を確認します。新規・変更された定義は現在のhashに対する信頼が必要です。定義・commandを変更したら再確認します。呼出先ファイルだけを変更した場合も内容を再レビューし、自動的な信頼失効を前提にしません。プロジェクト信頼と個別Hook信頼は別です。管理者必須Hooksをユーザー操作で無効化せず、信頼確認を迂回する起動引数は使いません。[Codexの設定場所・信頼・Stop仕様](https://learn.chatgpt.com/docs/hooks)を参照してください。
+初回起動時にTrust（信頼）の選択を求める確認プロンプトが表示されたら、画面に示された対象プロジェクト・Hookの出所と内容を確認し、利用者自身がTrustを選択します。`--init-hooks --apply`や起動コマンドの実行だけでは、この信頼確認は完了しません。既に信頼済みの場合は、確認が省略されることがあります。
+
+起動後のCodexの入力欄で`/hooks`を実行し、対象の出所・command・信頼状態を確認します。新規・変更された個別Hook定義が未信頼なら、その定義も確認して信頼します。定義・commandを変更したら現在のhashに対して再確認します。呼出先ファイルだけを変更した場合も内容を再レビューし、自動的な信頼失効を前提にしません。プロジェクト信頼と個別Hook信頼は別です。管理者必須Hooksをユーザー操作で無効化せず、信頼確認を迂回する起動引数は使いません。[Codexの設定場所・信頼・Stop仕様](https://learn.chatgpt.com/docs/hooks)を参照してください。
 
 **Claude Code**：同じStop形式を、既存の`.claude/settings.json`へ統合します。信頼済みproject rootを絶対パスで指定し、root配下のサブディレクトリから起動する場合も同じスクリプトへ解決します。
 
 
 `CLAUDE_PROJECT_DIR`はセッション開始ディレクトリを示すため、Git rootとの一致を仮定しません。別worktreeやroot外への移動は共通Hookのcwd照合で拒否し、必要なら対象側で設定候補を別途確認します。
 
-Claude側も対象rootで対話CLIを開き、信頼の確認画面と`/hooks`でStop定義・設定の出所を確認します。終了してからRunnerの要求別設定を試します。
+Claude側も対象rootで対話CLIを開きます。モデルへの作業指示はまだ送信しません。
 
 ```sh
 cd /ABS/PROJECT
 claude --settings '{"disableAllHooks":false}'
 ```
 
-対話実行ではworkspace trustの受諾が必要ですが、Runnerが利用する`--print`（`-p`）ではダイアログが出ず、設定ファイルのHooksについてフォルダが信頼済みとして扱われます。**未確認のリポジトリを非対話で起動しないでください。** project subagentのfrontmatterには別の信頼条件があり、`-p`による起動をその受諾とみなしません。HooksはOS利用者の権限でコマンドを実行するため、Agentの操作モードだけを安全性の根拠にしません。[Claudeのworkspace trust](https://code.claude.com/docs/en/hooks#workspace-trust)を参照してください。
+初回の対話起動でworkspace（作業フォルダ）の信頼確認が表示されたら、対象rootと設定・スクリプトを確認し、利用者自身が画面の案内に従って受諾します。既に信頼済みのフォルダでは省略されることがあります。`--init-hooks --apply`や`--settings`の指定だけでは、この確認を行ったことになりません。
+
+起動後のClaude Codeの入力欄で`/hooks`を実行し、Stopの定義、実行コマンド、`.claude/settings.json`等の設定出所を確認します。Claudeの`/hooks`は読み取り専用の確認画面で、個別Hookの信頼を付与する操作ではありません。確認後にClaude Codeを終了してから、Runnerの要求別Hooks設定を試します。[ClaudeのHooksメニュー](https://code.claude.com/docs/en/hooks#the-hooks-menu)を参照してください。
+
+Runnerが利用する`--print`（`-p`）では信頼確認ダイアログが出ず、設定ファイルのHooksについてフォルダが信頼済みとして扱われます。**未確認のリポジトリを非対話で起動しないでください。** project subagentのfrontmatterには別の信頼条件があり、`-p`による起動をその受諾とみなしません。HooksはOS利用者の権限でコマンドを実行するため、Agentの操作モードだけを安全性の根拠にしません。[Claudeのworkspace trust](https://code.claude.com/docs/en/hooks#workspace-trust)を参照してください。
 
 Claudeの優先順位はmanaged → 起動時`--settings` → project local → project → userです。`disableAllHooks`はこの優先順位に従い、利用者側のoffでmanagedの必須Hooksは停止できません。管理者による強制無効化やmanaged限定設定も回避しません。[設定優先順位](https://code.claude.com/docs/en/settings#settings-precedence)と[無効化の範囲](https://code.claude.com/docs/en/hooks#disable-or-remove-hooks)を確認してください。
 
