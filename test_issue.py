@@ -3742,6 +3742,13 @@ class ServerContracts(unittest.TestCase):
         opts = ISSUE.parse_args(["--server", "--repo", REPO, "--max-running", "2"])
         self.assertEqual((opts.poll_interval, opts.max_running, opts.work_root), (60, 2, None))
         self.assertEqual(opts.idle_timeout,0)
+        self.assertIsNone(opts.idle_backoff_after)
+        for seconds in (0, 1, 3600):
+            self.assertEqual(ISSUE.parse_args(["--server", "--repo", REPO, "--idle-backoff-after", str(seconds)]).idle_backoff_after, seconds)
+        for seconds in ("-1", "1.5", "invalid"):
+            with self.subTest(backoff=seconds), self.assertRaises(ISSUE.Refused):
+                ISSUE.parse_args(["--server", "--repo", REPO, "--idle-backoff-after", seconds])
+        with self.assertRaises(ISSUE.Refused): ISSUE.parse_args(["1", "--idle-backoff-after", "0"])
         for seconds in (0,1,1800):
             self.assertEqual(ISSUE.parse_args(["--server","--repo",REPO,"--idle-timeout",str(seconds)]).idle_timeout,seconds)
         for seconds in ("-1","1.5","invalid"):
@@ -5037,6 +5044,21 @@ class ServerIdle(unittest.TestCase):
         server.options.idle_timeout=timeout;server.options.poll_interval=interval
         server.idle_poll_interval=interval
         return server
+
+    def test_explicit_backoff_without_timeout_and_reset(self):
+        server=self.idle_server(timeout=0);server.options.idle_backoff_after=3600
+        with mock.patch.object(ISSUE.time,"monotonic",return_value=100) as clock:
+            server.refresh_status();clock.return_value=3699
+            self.assertEqual(server.poll_delay(),60)
+            clock.return_value=3700
+            self.assertEqual([server.poll_delay() for _ in range(4)],[120,240,300,300])
+            self.assertFalse(server.idle_expired())
+            server.waiting.append(server_request_row());server.refresh_status()
+            self.assertEqual(server.poll_delay(),60)
+            server.waiting.clear();server.refresh_status()
+            self.assertEqual(server.poll_delay(),60)
+            server.options.idle_backoff_after=0
+            self.assertEqual(server.poll_delay(),120)
 
     def test_idle_time_uses_monotonic_clock_and_does_not_reset_on_refresh(self):
         server=self.idle_server(timeout=10)
@@ -8658,6 +8680,14 @@ class HookSetup(unittest.TestCase):
         before=self.snapshot();text=self.call(expected=2)
         self.assertIn('no overwrite',text);self.assertIn('SHA-256',text)
         self.assertEqual(self.snapshot(),before)
+
+    def test_version_019_hook_controller_is_migrated(self):
+        self.apply(); script=self.script()
+        source=script.read_text().replace('CONTROLLER_VERSION = "'+ISSUE.VERSION+'"', 'CONTROLLER_VERSION = "0.2.19"')
+        script.write_text(source)
+        self.assertTrue(ISSUE.hook_setup_script_valid(script.read_bytes()))
+        self.apply()
+        self.assertIn('CONTROLLER_VERSION = "0.2.20"',script.read_text())
 
     def test_stale_preview_rejects_all_writes_and_settings_are_not_disclosed(self):
         digest=self.preview();path=self.settings('claude');path.parent.mkdir()

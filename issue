@@ -11,7 +11,7 @@
                 [--accept-updates | --no-accept-updates | --notify]
                 [--last | --resume SESSION_ID] [--model MODEL] [--effort LEVEL]
                 [--hooks {on,off}] [--hook-policy JSON] [-- 表示引数]
-    issue --server --repo owner/repo [--max-running 2] [--poll-interval 60] [--idle-timeout 1800]
+    issue --server --repo owner/repo [--max-running 2] [--poll-interval 60] [--idle-backoff-after 3600] [--idle-timeout 86400]
                  [--publish-rate-limits | --no-publish-rate-limits]
                  [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]
     issue --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]
@@ -70,7 +70,7 @@
     対応TTYでは最下段に実行・通知・管理イベントを固定し、非対応・非TTY・狭い端末では通常ログを使う。
     受付済みの処理と終端未確認記録がなくなると固定行にIdleを表示する。
     実行・起動可能な要求・確認中の処理がなく、分類済みの待機要求が残る場合はBlockedを表示する。
-    --idle-timeoutを指定すると前半は通常監視、後半は監視間隔を段階的に延長し、連続Idleの期限で正常終了する。
+    --idle-backoff-afterでIdle時の監視間隔延長開始を指定し、--idle-timeoutで正常終了までの時間を指定する。
     Idle期限で終了すると、最後のイベント行を端末復元後の通常ログへ一度残す。
     0は省通信・自動終了なし。終了直前の要求取得に成功した場合だけ終了する。
 """
@@ -105,7 +105,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.19"
+VERSION = "0.2.20"
 HOOK_PROGRAM = r'''import contextlib
 import fcntl
 import hashlib
@@ -124,7 +124,7 @@ import warnings
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2] if Path(__file__).parent.name == "hooks" and Path(__file__).parent.parent.name in (".codex", ".claude") else Path(__file__).resolve().parents[1]
-CONTROLLER_VERSION = "0.2.19"
+CONTROLLER_VERSION = "0.2.20"
 PROFILES = {
     "report-repair": (),
     "syntax-check": ("candidate.py",),
@@ -1966,7 +1966,7 @@ def parse_args(argv):
                           "             [--hook-policy JSON] [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
                           "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
                           "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
-                          "             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
+                           "             [--idle-backoff-after SECONDS] [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
                           "             [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]\n"
                           "       %(prog)s --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]\n"
                           "             [--apply [--setup-plan SHA256]]\n"
@@ -2071,7 +2071,8 @@ def parse_args(argv):
     parser.add_argument("--pause-on-usage-limit", action="store_true",
                         help="hold new runs of a CLI until confirmed shared quota reset times (default: off)")
     parser.add_argument("--poll-interval", type=int, default=60, help="server polling seconds (minimum: 30, default: 60)")
-    parser.add_argument("--idle-timeout", type=int, default=0, help="reduce polling in the second half of Idle and exit after these seconds (0: disabled, default: 0)")
+    parser.add_argument("--idle-timeout", type=int, default=0, help="exit after these continuous Idle seconds (0: disabled, default: 0)")
+    parser.add_argument("--idle-backoff-after", type=int, default=None, help="start doubling the polling interval after these Idle seconds (default: half of idle timeout)")
     quotas = parser.add_mutually_exclusive_group()
     quotas.add_argument("--publish-rate-limits", action="store_true", default=True,
                         help="publish observed shared quota metadata in server finished STATE (default: on)")
@@ -2129,6 +2130,8 @@ def parse_args(argv):
             raise Refused("Invalid server arguments; poll interval must be at least 30 seconds")
         if options.idle_timeout < 0:
             raise Refused("Idle timeout must be zero or positive seconds")
+        if options.idle_backoff_after is not None and options.idle_backoff_after < 0:
+            raise Refused("Idle backoff must be zero or positive seconds")
         if options.pause_on_usage_limit and not options.publish_rate_limits:
             raise Refused("--pause-on-usage-limit requires rate limit publication")
         if any(t.partition("=")[0] in ("--cli", "--mode") for t in runner):
@@ -2139,7 +2142,7 @@ def parse_args(argv):
         options.repo = repo_name(*match.groups())
         update_address(Workspace(options.repo, "", False), 1)
         return options
-    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue", "--idle-timeout",
+    server_flags = {"--repo", "--work-root", "--max-running", "--poll-interval", "--exclude-issue", "--idle-timeout", "--idle-backoff-after",
                     "--publish-rate-limits", "--no-publish-rate-limits", "--queue-policy", "--pause-on-usage-limit"}
     if not options.issue or any(t.partition("=")[0] in server_flags for t in runner):
         raise Refused("Server arguments require --server; manual execution requires ISSUE")
@@ -2330,7 +2333,7 @@ def hook_setup_script_valid(raw):
         allowed_roots = {ast.dump(root.value), ast.dump(ast.parse("ROOT = Path(__file__).resolve().parents[1]").body[0].value)}
         canonical_check = next(node for node in ast.parse(HOOK_PROGRAM).body if isinstance(node, ast.FunctionDef) and node.name == "check")
         if (len(profiles) != 1 or len(checks) != 1 or len(trusted) != 1 or len(controllers) != 1
-                or ast.literal_eval(controllers[0].value) not in ("0.2.18", VERSION) or checks[0].decorator_list
+                or ast.literal_eval(controllers[0].value) not in ("0.2.18", "0.2.19", VERSION) or checks[0].decorator_list
                 or len(roots) != 1 or ast.dump(roots[0].value) not in allowed_roots
                 or ast.dump(checks[0].args) != ast.dump(canonical_check.args)):
             return False
@@ -5256,7 +5259,7 @@ class IssueServer:
             self.console.set_idle(idle, blocked=blocked)
             if classified:
                 self.console.queue_state(counts)
-        if getattr(self.options, "idle_timeout", 0):
+        if getattr(self.options, "idle_timeout", 0) or getattr(self.options, "idle_backoff_after", None) is not None:
             now = time.monotonic()
             if not idle or self.api is not None and now < self.api.retry_at:
                 self.idle_since = None
@@ -5269,8 +5272,11 @@ class IssueServer:
         """連続Idleの前半は通常間隔を保ち、後半の取得成功時だけ上限まで倍増する。"""
         base = self.options.poll_interval
         timeout = getattr(self.options, "idle_timeout", 0)
-        if (timeout > 0 and self.idle_since is not None and self.is_idle()
-                and 2 * (time.monotonic() - self.idle_since) >= timeout):
+        threshold = getattr(self.options, "idle_backoff_after", None)
+        if threshold is None:
+            threshold = timeout / 2 if timeout > 0 else None
+        if (threshold is not None and self.idle_since is not None and self.is_idle()
+                and time.monotonic() - self.idle_since >= threshold):
             self.idle_poll_interval = min(self.idle_poll_interval * 2, max(base, 300))
         else:
             self.idle_poll_interval = base

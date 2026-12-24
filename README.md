@@ -89,7 +89,7 @@ mkdir -p -- "$HOME/.local/src/issue-runner" &&
   printf '%s  %s\n' "$ISSUE_RUNNER_SHA256" "$HOME/.local/src/issue-runner/issue" | sha256sum --check -
 ```
 
-不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.19の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
+不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.20の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
 
 ### 3.2 配置
 
@@ -209,7 +209,7 @@ Codexの `--color` を指定する場合は `--no-accept-updates` を併用し�
 
 ### 6.1 起動・監視・Idle終了
 
-Issue Runner 0.2.19のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.20のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -222,14 +222,14 @@ issue --server --repo owner/repo --max-running 2 --poll-interval 60
 省通信・自動終了を使う場合は、オプションを一つ追加します。
 
 ```sh
-issue --server --repo owner/repo --max-running 2 --idle-timeout 1800
+issue --server --repo owner/repo --max-running 2 --poll-interval 60 --idle-backoff-after 3600 --idle-timeout 86400
 ```
 
-`--idle-timeout SECONDS`は、連続Idleの終了時間を秒単位の非負整数で指定します。上の例は30分です。既定の`0`は省通信・自動終了を無効にし、指定した監視間隔で継続します。正の値では、連続Idleが指定時間の半分に達するまでは通常の監視間隔を維持します。半分経過後の最初の取得成功から、次の監視間隔を取得成功ごとに2倍にし、上限を300秒とします。たとえば`--idle-timeout 1800 --poll-interval 60`なら、最初の900秒は60秒間隔、その後は120→240→300秒へ延長し、1800秒で終了確認します。指定した通常間隔が300秒以上なら、その値を上限とし短縮しません。実行・待機要求等を受け付けると通常間隔へ戻し、すべての処理が終わってからIdle時間を計り直します。省通信中は新しい要求の受付が最大でその監視間隔程度遅れます。
+`--idle-timeout SECONDS`は連続Idleによる終了時間です。既定の0は自動終了しません。`--idle-backoff-after SECONDS`を指定すると、連続Idleが指定秒数に達した後、取得成功ごとに監視間隔を2倍にします。上限は通常間隔と300秒の大きい方です。上の例は1時間後から60→120→240→300秒と延長し、24時間で終了確認します。timeoutが0でも延長できます。新引数を省略した場合は従来どおり、timeoutが正ならその半分から延長し、timeoutが0なら延長しません。要求受付や実行再開で通常間隔へ戻し、処理が残る間はIdleとしません。延長中は要求の受付が監視間隔程度遅れます。
 
 自動終了の条件は固定行のIdleと共通で、実行中・待機中・管理要求・通知結果待ち・未確認の終了STATEやUNKNOWNが残っている間は終了しません。TTYや固定表示がなくても同じ条件を使います。時間は受付開始後から単調時計で計り、通常コメント・既存の報告・処理残件のない取得成功だけではリセットしません。通信待機中はIdle時間を計り直し、監視間隔も通常値へ戻します。
 
-指定時間が経過したら、次の定期監視時刻を待たずに既存の取得経路で全ページを確認します。新しい要求があれば継続し、取得・検証に失敗した場合は終了せず既存の待機処理を使います。確認に成功し、処理残件がなければ`Stopping: idle timeout reached (1800s)`のように一度だけ表示し、正常終了0で端末と二重起動防止ソケットを解放します。通信待ち等があるため、指定秒数ぴったりの終了は保証しません。Agentの中断、モデル呼出し、停止記録のGitHub投稿、ローカルへの永続保存は追加しません。
+指定時間が経過したら、次の定期監視時刻を待たずに既存の取得経路で全ページを確認します。新しい要求があれば継続し、取得・検証に失敗した場合は終了せず既存の待機処理を使います。確認に成功し、処理残件がなければ`Stopping: idle timeout reached (86400s)`のように一度だけ表示し、正常終了0で端末と二重起動防止ソケットを解放します。通信待ち等があるため、指定秒数ぴったりの終了は保証しません。Agentの中断、モデル呼出し、停止記録のGitHub投稿、ローカルへの永続保存は追加しません。
 
 Idleタイムアウトが確定した時点のイベント行は、端末のスクロール領域を復元した後、`Final events:`として通常ログへ一度だけ残します。表示幅による古いイベント単位の省略、日付境界の表記、`Idle`を含め、既存の固定行と同じ整形を使います。非TTYでも表示し、イベントがなければ`Idle`だけを残します。表示内容をGitHubや独自ファイルへ保存しません。表示先の書込みに失敗しても終了判定は変更しません。
 
@@ -412,7 +412,7 @@ stop・releaseは[管理要求](#923-個別停止利用枠解除)、UNKNOWNの�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.19
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.20
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
@@ -530,7 +530,7 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
              [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]
        issue --server --repo OWNER/REPO [--work-root PATH]
              [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]
-             [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]
+             [--idle-backoff-after SECONDS] [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]
              [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]
        issue --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]
              [--apply [--setup-plan SHA256]]
@@ -564,7 +564,8 @@ usage: issue ISSUE [--cli {codex,claude}] [--mode {review,implement}]
 | `--queue-policy` | サーバで任意、`fifo` | `fifo`または`ready-fifo`。依存未成立は両方式で起動対象外。ready-fifoは非競合要求の排他待ち追越しを許可 |
 | `--pause-on-usage-limit` | サーバで任意、既定無効 | 確認済みの共有枠枯渇と期限に従い同CLIの新規実行を保留。利用枠公開が必要 |
 | `--poll-interval SECONDS` | サーバで任意、60 | 通常の監視間隔。秒単位、30未満は拒否 |
-| `--idle-timeout SECONDS` | サーバで任意、0 | 正の整数でIdle時間の後半から省通信し、期限で正常終了。0は無効、負数は拒否 |
+| `--idle-timeout SECONDS` | サーバで任意、0 | 連続Idleによる終了時間。0は自動終了なし、負数は拒否 |
+| `--idle-backoff-after SECONDS` | サーバで任意、省略 | 連続Idle後に監視間隔を延長する開始秒数。0以上、省略時はtimeoutの半分 |
 | `--publish-rate-limits` | サーバで任意、既定有効 | 観測済みの共有利用枠を実行終了STATEへ記録することを明示指定 |
 | `--no-publish-rate-limits` | サーバで任意 | 共有利用枠を実行終了STATEへ記録しない。有効化指定と同時指定不可。コンソール表示には影響しない |
 | `--exclude-issue NUMBER` | サーバで任意、繰返し可 | 管理用Issue等の明示除外 |
@@ -1156,7 +1157,7 @@ tmuxとbyobu（tmuxバックエンド）では固定表示・リサイズに対�
 正常終了、Ctrl+C、捕捉可能な異常ではスクロール領域・カーソル・装飾を通常状態へ戻します。端末制御の失敗時は固定表示を止め、Runnerの結果には反映しません。SIGKILLや接続消失後の復元は保証しません。必要なら端末の標準リセット機能を使ってください。固定行は実行・承認・評価の正本ではなく、ベル・再通知・評価管理・永続通知履歴はありません。tmux・screen・byobuのステータスバーや設定は変更せず、pane／window内の最下段を使います。これらを製品の必須依存として追加することもありません。
 
 
-Issue Runner 0.2.19の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.20の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━
@@ -1547,7 +1548,7 @@ flowchart LR
 
 #### Hooks本体の更新・切戻し
 
-Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体の互換性を確認できない場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.19でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
+Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体の互換性を確認できない場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.20でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
 
 ```sh
 HOOK_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/issue-hook-originals.XXXXXX")"
