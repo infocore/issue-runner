@@ -89,7 +89,7 @@ mkdir -p -- "$HOME/.local/src/issue-runner" &&
   printf '%s  %s\n' "$ISSUE_RUNNER_SHA256" "$HOME/.local/src/issue-runner/issue" | sha256sum --check -
 ```
 
-不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.20の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
+不一致や通信失敗なら実行・配置しません。部分取得ファイルは配布管理者と照合してから取り直します。管理者から受領した未コミット候補も、取得後に同じ期待SHAを照合します。v0.2.21の候補同士でも内容が異なるため、**版番号だけで導入実体を認定しません**。公開状態と利用許諾は別です（[利用条件](#103-問い合わせ保守担当利用条件)）。
 
 ### 3.2 配置
 
@@ -209,7 +209,7 @@ Codexの `--color` を指定する場合は `--no-accept-updates` を併用し�
 
 ### 6.1 起動・監視・Idle終了
 
-Issue Runner 0.2.20のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
+Issue Runner 0.2.21のサーバはLinux・単一ホスト・同じOS利用者・同じネットワーク名前空間を対象とします。既存の手動Runnerがすべて終端していることを確認し、作業ルートから起動します。サーバ運用中は新しい手動実行を起動しません。
 
 ```sh
 issue --server --repo owner/repo --max-running 2 --poll-interval 60
@@ -412,7 +412,7 @@ stop・releaseは[管理要求](#923-個別停止利用枠解除)、UNKNOWNの�
 🔗 ℹ️ [owner/repo#123] Session: Codex / 11111111-1111-4111-8111-111111111111
 🔗 ℹ️ [owner/repo#123] Work result: PASS
 🔗 ❌ [owner/repo#123] GitHub report: rejected
-🔗 ℹ️ [owner/repo#123] Runner version: 0.2.20
+🔗 ℹ️ [owner/repo#123] Runner version: 0.2.21
 🔗 ❌ [owner/repo#123] Reason: Posting: gh exit 1 (nonzero) / GitHub rejected the report / stderr HTTP 403
 🔗 ℹ️ [owner/repo#123] Check: GitHub diagnostic above and https://github.com/owner/repo/issues/123
 🔗 ℹ️ [owner/repo#123] Time: 2026/12/04 09:15:42 JST (elapsed 12.3s)
@@ -618,7 +618,7 @@ gh issue view 123 -R owner/repo --json body |
 
 | action | 操作対象・用途 | 共通項目に加える必須項目 | 任意項目 |
 | --- | --- | --- | --- |
-| `start` | 新規セッションで実行 | `cli`・`mode`・`body_sha256` | `model`・`effort`・`exclusive_with`・`depends_on`・`hooks` |
+| `start` | 新規セッションで実行 | `cli`・`mode`・`body_sha256` | `model`・`effort`・`exclusive_with`・`depends_on`・`hooks`・`priority` |
 | `resume` | 明示した標準CLIセッションで実行 | startの必須項目と`session_id` | startと同じ。`--last`相当は使わない |
 | `notify` | 実行中の対象へ本文全体を追加配送 | `target_request_id`・`body_sha256` | なし |
 | `update` | 未起動の待機要求を新UUIDへ置換 | `target_request_id`・`body_sha256`・`exclusive_with` | `model`・`effort`・`depends_on`・`hooks`。元要求に依存がある場合は`depends_on`も必須 |
@@ -650,6 +650,18 @@ ISSUE_RUNNER_REQUEST: {"schema_version":1,"request_id":"cccccccc-cccc-4ccc-8ccc-
 | 依存成立済み・排他待ち | 後続の新規実行は待機 | 先行待機要求とも競合しない後続だけ開始できる |
 | 同一Issue・実行中との相互排他・UNKNOWNとの競合 | 競合する実行を開始しない | 同左 |
 | 実行枠が満杯 | 新規実行は待機。通知・管理要求は処理する | 同左 |
+
+##### 優先度
+
+`start`・`resume`の任意項目`priority`は`"high"`・`"medium"`・`"low"`で、省略は`medium`です。起動できる要求を優先度の高い順、同じ優先度では受付順に評価します。`fifo`と`ready-fifo`の両方に適用し、排他・依存・利用枠・UNKNOWN・実行枠の条件は変わりません。実行中のAgentは中断せず、高優先度用の空き枠も予約しません。依存先へ優先度は引き継がれず、低優先度が自動で上がることもありません。依存確認中の高優先度より先に、起動可能な低優先度が空き枠を使う場合があります。
+
+`update`では指定できず、置換後の要求は元の優先度を引き継ぎます。優先度を変えるには、未起動の要求を`cancel`して新しいUUIDで登録します。旧UUIDに依存する要求は`depends_on`の更新が必要です。状態記録には優先度を含めません。
+
+v0.2.20以前は`priority`を持つ要求を拒否します。導入前に投稿した要求は、導入後の起動で未着手として復元されます。v0.2.20へ戻す場合は次の制約があります。
+
+- `priority`を持つ要求への`cancel`・`update`が成立した履歴があると、v0.2.20は状態記録の照合で起動を拒否します。この場合は戻さず、v0.2.21以降で修正します。
+- 戻す前に`priority`付き要求を`cancel`・`update`しないでください。実行中の要求がなくUNKNOWNがないことを確認して停止します。
+- 未着手の`priority`付き要求は旧版では起動しません。必要な作業は`priority`なしの新しいUUIDで再要求します。再びv0.2.21にすると旧要求も復元されるため、二重実行に注意してください。
 
 ##### 依存条件と実行指示版
 
@@ -1002,7 +1014,7 @@ Ctrl+Cの初回は新規受付・起動を止め、待機要求を破棄し、�
 
 サーバと管理下の実行が終端し、不明状態を照合した後は通常の手動コマンドへ戻れます。待機要求がサーバ停止後に起動することはありません。GitHub通信失敗・rate limitでは受付処理を待機し、取得GETは再開できますが、Agent実行・不明な投稿・通知は自動再試行しません。`Retry-After`・利用枠リセット予定を考慮します。[GitHubのページング](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api)では、repo名形式と数値repo ID形式の次ページリンクに対応し、数値IDは対象repoの実IDと照合します。ページ途中の失敗では要求索引を進めません。
 
-独自の永続設定・ログ・DB・キュー・session保存・ソケットファイルは作成しません。OS排他と実行状態はメモリで扱い、永続記録はGitHub、CLI履歴は標準CLIへ委譲します。サーバはLLMを使いませんが、起動されたCLIには契約に応じた利用枠・料金が発生します。サーバ経路は合成GitHubと隔離プロセスで検証し、実GitHubの要求投稿から実モデル起動までの受入は別途必要です。
+独自の永続設定・ログ・DB・キュー・session保存・ソケットファイルは作成しません。OS排他と実行状態はメモリで扱い、永続記録はGitHub、CLI履歴は標準CLIへ委譲します。秘密の検査は、項目名と値の並びや既知の鍵の形式を対象にします。名前を伴わない値、独自形式、CLI自身の履歴やモデルへ渡る内容は伏せられません。秘密を含み得るコマンドの実行は、作業指示やCLI側の権限・Hookで防いでください。一時ファイルを使うのは次の場合だけです。`--no-accept-updates`・`--last`の指示入力とCodexの最終応答ファイル、`hook_policy`指定時の`hook-state.json`、`--init-hooks --apply`の置換用ファイルです。サーバはLLMを使いませんが、起動されたCLIには契約に応じた利用枠・料金が発生します。サーバ経路は合成GitHubと隔離プロセスで検証し、実GitHubの要求投稿から実モデル起動までの受入は別途必要です。
 
 サーバの通知は、要求ID・対象実行要求ID・本文SHAを開始準備へ記録し、Runner受付とCLI受領を別々に確認します。
 
@@ -1157,7 +1169,7 @@ tmuxとbyobu（tmuxバックエンド）では固定表示・リサイズに対�
 正常終了、Ctrl+C、捕捉可能な異常ではスクロール領域・カーソル・装飾を通常状態へ戻します。端末制御の失敗時は固定表示を止め、Runnerの結果には反映しません。SIGKILLや接続消失後の復元は保証しません。必要なら端末の標準リセット機能を使ってください。固定行は実行・承認・評価の正本ではなく、ベル・再通知・評価管理・永続通知履歴はありません。tmux・screen・byobuのステータスバーや設定は変更せず、pane／window内の最下段を使います。これらを製品の必須依存として追加することもありません。
 
 
-Issue Runner 0.2.20の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
+Issue Runner 0.2.21の案内は `🔗`（Runner共通）・種別絵文字・`[owner/repo#番号]`・英語メッセージの順に表示します。Codex・Claude Codeから届いた本文やエラーの説明は翻訳せず、細い罫線内で表示します。Runnerの表示とCLI由来の内容を区別できます。対象確定前のエラーは `[unresolved]`、Issueを指定しないhelp・バージョン表示は `[runner]` です。
 
 ```text
 ━━━━━━━━━━━━━━━━━━━━
@@ -1548,7 +1560,7 @@ flowchart LR
 
 #### Hooks本体の更新・切戻し
 
-Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体の互換性を確認できない場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.20でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
+Runnerの更新だけで既存Hookを置換しません。プレビューは配布本体のcontroller版・SHAと配置済みSHAを照合します。制御本体の互換性を確認できない場合は拒否し、元ファイルと利用者の変更を保持します。同じv0.2.21でもSHAが異なり得るため、版だけで一致と扱いません。更新は全実行終端後、設定・スクリプトの原本とSHAを利用者管理の安全な場所へ退避し、候補内容をレビューして行います。
 
 ```sh
 HOOK_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/issue-hook-originals.XXXXXX")"

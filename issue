@@ -105,7 +105,7 @@ import unicodedata
 import uuid
 from urllib.parse import urlencode, urlsplit
 
-VERSION = "0.2.20"
+VERSION = "0.2.21"
 HOOK_PROGRAM = r'''import contextlib
 import fcntl
 import hashlib
@@ -124,7 +124,7 @@ import warnings
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2] if Path(__file__).parent.name == "hooks" and Path(__file__).parent.parent.name in (".codex", ".claude") else Path(__file__).resolve().parents[1]
-CONTROLLER_VERSION = "0.2.20"
+CONTROLLER_VERSION = "0.2.21"
 PROFILES = {
     "report-repair": (),
     "syntax-check": ("candidate.py",),
@@ -505,7 +505,7 @@ SUMMARY_RULE = "━━━━━━━━━━━━━━━━━━━━"
 BODY_RULE = "────────────────────"
 CREDENTIAL_NAME = (
     r"(?:[a-z0-9]+[_-])*(?:api[ _-]?key|access[ _-]?key(?:[ _-]?id)?|token|password|passwd|passphrase|"
-    r"secret|credentials?|authorization|private[ _-]?key|cookie|proxy-authorization|set-cookie)(?:[_-]sha256)?"
+    r"secret|credentials?|authorization|private[ _-]?key|app[_-]pass|cookie|proxy-authorization|set-cookie)(?:[_-]sha256)?"
 )
 CREDENTIAL_VALUE = (
     r'''(?:"(?!\$(?:[a-z_]\w*|\{[a-z_]\w*\})")(?:\\[^\r\n]|[^"\\\r\n])+(?:"|(?=[\r\n]|\Z))'''
@@ -523,6 +523,10 @@ SECRET_PATTERN = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{28,}|A(?:K|S)IA[A-Z0-9]{16}|"
     r"(?:AIza|xox[baprs]-|glpat-)[A-Za-z0-9_-]{20,}|"
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{12,})"
+    # 環境変数名と値が空白または表の区切りで並ぶ出力。文章の誤検出を避け、長い英数字混在値に限る。
+    r"|(?<![A-Za-z0-9_])(?:[A-Z0-9]+_)*(?:API_KEY|ACCESS_KEY|SECRET_KEY|TOKEN|SECRET|PASSWORD|PASSWD|APP_PASS)"
+    r"(?:[ \t]*\|[ \t]*|[ \t]+)(?=[A-Za-z0-9+=_-]*[0-9])(?=[A-Za-z0-9+=_-]*[A-Za-z])"
+    r"[A-Za-z0-9+=_-]{24,}(?![^\s|])"
     r"|(?i:\b[a-z][a-z0-9+.-]*://[^\s/?#<>:\"'`@]+:[^\s/?#<>\"'`@]+@"
     r"|\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:bearer|basic)[ \t]+[A-Za-z0-9_./+=~-]+"
     r"|\bbearer[ \t]+[A-Za-z0-9_./+=~-]{8,}(?=[ \t]*[\r\n\"'`]|\Z)"
@@ -556,6 +560,8 @@ UTF-8で送信可能な通常の日本語・Markdownで報告する。改行はL
 識別子・ファイル名・コマンド・hash・URLに不要な不可視文字や端末用ANSIエスケープを挿入しない。
 U+200B、U+200C、U+200D、U+FEFF、双方向テキスト制御文字などは必要ならコードポイント名で説明する。
 生ログや外部出力は安全な説明にし、秘密値を引用しない。
+秘密を含み得る設定や環境変数は、値を出力するコマンドを実行せず、項目名の確認にとどめる。
+展開済みのcompose設定、コンテナのinspect、envは、値を除いた形でだけ表示する。
 本文に不可視文字・制御文字があってもRunnerは原文を変更せず、警告して投稿する。
 秘密情報とUTF-8として送信できない原文は送信しない。端末に安全に表示できない本文は伏せる。
 コードブロック外の最終行に一度だけ、次の形式でJSONオブジェクトを置く。
@@ -941,6 +947,11 @@ def json_text_has_secret(value):
         fields = unique_json(pairs)
         if any(isinstance(v, str) and v and JSON_CREDENTIAL_KEY.fullmatch(k) and not authorization_state(k, v)
                for k, v in pairs):
+            credential_string = True
+        # {"name": 項目名, "value": 値} の形式は、項目名を資格情報の欄として扱う。
+        named = any(k.lower() in ("name", "key") and isinstance(v, str) and JSON_CREDENTIAL_KEY.fullmatch(v)
+                    for k, v in pairs)
+        if named and any(k.lower() == "value" and isinstance(v, str) and v and not v.startswith("$") for k, v in pairs):
             credential_string = True
         return fields
 
@@ -1966,7 +1977,7 @@ def parse_args(argv):
                           "             [--hook-policy JSON] [--accept-updates | --no-accept-updates | --notify] [-- DISPLAY_ARGS]\n"
                           "       %(prog)s --server --repo OWNER/REPO [--work-root PATH]\n"
                           "             [--max-running N] [--poll-interval SECONDS] [--exclude-issue NUMBER]\n"
-                           "             [--idle-backoff-after SECONDS] [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
+                          "             [--idle-backoff-after SECONDS] [--idle-timeout SECONDS] [--publish-rate-limits | --no-publish-rate-limits]\n"
                           "             [--queue-policy {fifo,ready-fifo}] [--pause-on-usage-limit]\n"
                           "       %(prog)s --init-hooks [--work-root PATH] [--setup-cli {codex,claude,both}]\n"
                           "             [--apply [--setup-plan SHA256]]\n"
@@ -2333,7 +2344,7 @@ def hook_setup_script_valid(raw):
         allowed_roots = {ast.dump(root.value), ast.dump(ast.parse("ROOT = Path(__file__).resolve().parents[1]").body[0].value)}
         canonical_check = next(node for node in ast.parse(HOOK_PROGRAM).body if isinstance(node, ast.FunctionDef) and node.name == "check")
         if (len(profiles) != 1 or len(checks) != 1 or len(trusted) != 1 or len(controllers) != 1
-                or ast.literal_eval(controllers[0].value) not in ("0.2.18", "0.2.19", VERSION) or checks[0].decorator_list
+                or ast.literal_eval(controllers[0].value) not in ("0.2.18", "0.2.19", "0.2.20", VERSION) or checks[0].decorator_list
                 or len(roots) != 1 or ast.dump(roots[0].value) not in allowed_roots
                 or ast.dump(checks[0].args) != ast.dump(canonical_check.args)):
             return False
@@ -4474,7 +4485,9 @@ def server_request(text, repo, number):
     action = row.get("action")
     if action in ("start", "resume"):
         required = common | {"body_sha256", "cli", "mode"} | ({"session_id"} if action == "resume" else set())
-        allowed = required | {"model", "effort", "exclusive_with", "depends_on", "hooks", "hook_policy"}
+        allowed = required | {"model", "effort", "exclusive_with", "depends_on", "hooks", "hook_policy", "priority"}
+        if "priority" in row and row["priority"] not in ("high", "medium", "low"):
+            raise ValueError()
         exclusive_issues(row)
         dependency_conditions(row)
         if row.get("cli") not in LABELS or row.get("mode") not in ("review", "implement"):
@@ -4513,6 +4526,13 @@ def server_request(text, repo, number):
     if row.get("target_request_id") == row["request_id"]:
         raise ValueError()
     return row
+
+
+def dispatch_rank(request):
+    """起動候補の評価順を返す。実行要求は優先度順とし、通知と管理要求はその後に扱う。"""
+    if request["action"] in ("start", "resume"):
+        return ("high", "medium", "low").index(request.get("priority", "medium"))
+    return 3 if request["action"] == "notify" else 4
 
 
 def matching_state(rows, expected, repo, author_id):
@@ -5269,7 +5289,7 @@ class IssueServer:
                 self.idle_poll_interval = self.options.poll_interval
 
     def poll_delay(self):
-        """連続Idleの前半は通常間隔を保ち、後半の取得成功時だけ上限まで倍増する。"""
+        """連続Idleが延長開始の条件に達するまでは通常間隔を保ち、以後の取得成功時だけ上限まで倍増する。"""
         base = self.options.poll_interval
         timeout = getattr(self.options, "idle_timeout", 0)
         threshold = getattr(self.options, "idle_backoff_after", None)
@@ -5587,8 +5607,14 @@ class IssueServer:
         waiting_execution = False
         barriers = []
         ready_fifo = getattr(self.options, "queue_policy", "fifo") == "ready-fifo"
+        # 評価順は優先度に従うが、待機列の格納順は到着順のまま保つ。
+        arrival = {}
         while self.waiting and not self.stopping and time.monotonic() >= self.api.retry_at:
-            request = self.waiting.popleft()
+            for value in self.waiting:
+                arrival.setdefault(value["request_id"], len(arrival))
+            index = min(range(len(self.waiting)), key=lambda i: dispatch_rank(self.waiting[i]))
+            request = self.waiting[index]
+            del self.waiting[index]
             rid = request["request_id"]
             repo, number = issue_ref(request["issue"])
             if request["action"] in ("update", "cancel", "stop", "release"):
@@ -5724,7 +5750,9 @@ class IssueServer:
             except (Refused, OSError, ValueError, TypeError) as exc:
                 runner_line("Request " + rid + ": " + error_text(exc) + "; no automatic execution or write retry", "⚠️", issue=request["issue"])
         deferred.extend(self.waiting)
-        self.waiting = deferred
+        for value in deferred:
+            arrival.setdefault(value["request_id"], len(arrival))
+        self.waiting = deque(sorted(deferred, key=lambda value: arrival[value["request_id"]]))
         remaining = {request["request_id"] for request in self.waiting}
         self.waiting_states = {rid: value for rid, value in self.waiting_states.items() if rid in remaining}
         self.dependency_checks = {rid: value for rid, value in self.dependency_checks.items() if rid in remaining}
@@ -6068,9 +6096,10 @@ def main(argv=None):
         if options.body_sha256 and hashlib.sha256(source).hexdigest() != options.body_sha256:
             raise Refused("Issue body SHA-256 mismatch; native CLI was not started")
         item["instruction_revision"] = hashlib.sha256(source).hexdigest()
-        temporary = tempfile.TemporaryDirectory(prefix="issue-runner-") if options.cli == "codex" or options.hook_policy is not None else nullcontext()
+        needs_final = options.cli == "codex" and not options.accept_updates
+        temporary = tempfile.TemporaryDirectory(prefix="issue-runner-") if needs_final or options.hook_policy is not None else nullcontext()
         with temporary as directory:
-            final_path = Path(directory) / "final.txt" if options.cli == "codex" else None
+            final_path = Path(directory) / "final.txt" if needs_final else None
             if options.hook_policy is not None:
                 state_path = Path(directory) / "hook-state.json"
                 options.hook_context = dict(schema_version=1, issue=issue, request_id=options.request_id or str(uuid.uuid4()),
@@ -6080,11 +6109,11 @@ def main(argv=None):
             if final_path is not None:
                 final_path.touch(mode=0o600)
             item["stage"] = "Native CLI execution"
-            args = (codex_command(executable, options, target, final_path) if final_path is not None
-                    else claude_command(executable, options))
             if options.accept_updates:
                 execute_updates(options, item, target, executable, source)
             else:
+                args = (codex_command(executable, options, target, final_path) if final_path is not None
+                        else claude_command(executable, options))
                 execute_cli(options, item, target, args, source + report_contract(options), final_path)
         item["seconds"] = time.monotonic() - clock
         item["stage"] = "Current response validation"

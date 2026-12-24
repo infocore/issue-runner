@@ -2563,6 +2563,17 @@ class Updates(Fixture):
         reads=[row for row in self.calls() if row['tool']=='gh' and row['args'][0]=='api']
         self.assertEqual(len(reads),2);self.assertEqual(reads[0]['args'],reads[1]['args'])
 
+    def test_codex_update_path_creates_no_temporary_directory(self):
+        for name in ("codex", "claude"):
+            (self.bin / name).write_text(f"#!{sys.executable}\n" + UPDATE_MOCK)
+        program=("import sys;from unittest import mock;sys.path.insert(0,"+repr(str(SCRIPT.parent))+");import test_issue as t\n"
+                 "with mock.patch.object(t.ISSUE.tempfile,'TemporaryDirectory',side_effect=OSError('unexpected temporary directory')):\n"
+                 "    sys.exit(t.ISSUE.main(sys.argv[1:]))")
+        result=subprocess.run([sys.executable,"-B","-c",program,"1","--cli","codex"],cwd=self.root,env=self.env,
+                              capture_output=True,text=True,timeout=12)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(len(self.posts()),1)
+
     def test_codex_update_path_readback_recovers_without_another_cli_or_post(self):
         self.check_report_readback_retry('codex')
 
@@ -4803,6 +4814,122 @@ def management_request(identifier, target, *, action="update", **fields):
     return row
 
 
+class RequestPriority(unittest.TestCase):
+    """優先度の入力検査、評価順、待機列の格納順、旧要求との互換を保証する。"""
+
+    def server(self, requests, *, policy="ready-fifo", slots=0):
+        index=ISSUE.ServerIndex(REPO,7)
+        waiting=index.ingest([server_comment(r,n) for n,r in enumerate(requests,1)])
+        server=ISSUE.IssueServer(SimpleNamespace(poll_interval=30,exclude_issue=[],max_running=slots,queue_policy=policy),
+                                 ISSUE.Workspace(REPO,"/tmp",False),mock.Mock(retry_at=0),index)
+        server.waiting.extend(waiting);server.console=mock.Mock()
+        self.addCleanup(server.selector.close)
+        return server
+
+    def evaluated(self, server):
+        order=[]
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"controls"),mock.patch.object(
+                server,"waiting_state",side_effect=lambda request,*_:order.append(request["request_id"])):
+            server.dispatch()
+        return order
+
+    def test_values_are_limited_to_start_and_resume(self):
+        for value in ("high","medium","low"):
+            row=server_request_row(priority=value)
+            self.assertEqual(ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1),row)
+        for value in (None,"High","urgent",1,True,[],{}):
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(server_request_row(priority=value)),REPO,1)
+        for action in ("update","cancel","stop","release","notify"):
+            fields=dict(body_sha256="a"*64) if action=="notify" else {}
+            row=management_request(2,server_request_row(),action=action,priority="high",**fields)
+            with self.subTest(action=action),self.assertRaises(ValueError):
+                ISSUE.server_request(ISSUE.REQUEST_PREFIX+json.dumps(row),REPO,1)
+
+    def test_evaluation_follows_priority_then_arrival_and_keeps_queue_order(self):
+        requests=[server_request_row(1,1,priority="low"),server_request_row(2,2),
+                  server_request_row(3,3,priority="high"),server_request_row(4,4,priority="medium"),
+                  server_request_row(5,5,priority="high")]
+        for policy in ("fifo","ready-fifo"):
+            with self.subTest(policy=policy):
+                server=self.server(requests,policy=policy)
+                self.assertEqual(self.evaluated(server),[requests[i]["request_id"] for i in (2,4,1,3,0)])
+                self.assertEqual(list(server.waiting),requests)
+
+    def test_requests_without_priority_keep_fifo_order(self):
+        requests=[server_request_row(n,n) for n in range(1,5)]
+        server=self.server(requests)
+        self.assertEqual(self.evaluated(server),[r["request_id"] for r in requests])
+        self.assertEqual(list(server.waiting),requests)
+
+    def test_high_exclusion_wait_blocks_conflicting_lower_priority(self):
+        requests=[server_request_row(1,2,priority="low"),server_request_row(2,3),
+                  server_request_row(3,1,priority="high",exclusive_with=[2])]
+        server=self.server(requests,slots=3)
+        server.running["active"]=dict(request=server_request_row(9,1))
+        started=[]
+        with redirect_stdout(io.StringIO()),mock.patch.object(server,"controls"),mock.patch.object(
+                server,"eligible",side_effect=lambda request:started.append(request["request_id"]) or False):
+            server.dispatch()
+        self.assertEqual(started,[requests[1]["request_id"]])
+        self.assertEqual(server.waiting_states[requests[0]["request_id"]][0],"EXCLUSIVE")
+
+    def test_update_inherits_priority_and_restart_restores_it(self):
+        first=server_request_row(1,priority="high");second=server_request_row(2,2)
+        update=management_request(3,first)
+        effective=ISSUE.replacement_request(first,update)
+        self.assertEqual(effective["priority"],"high")
+        self.assertNotIn("priority",ISSUE.updated_control_row(update,first,"updated"))
+        rows=[server_comment(first,1),server_comment(second,2),server_comment(update,3),
+              server_comment({**update,"state":"updated"},4,state=True)]
+        self.assertEqual(ISSUE.ServerIndex(REPO,7).bootstrap(rows),[effective,second])
+
+    def test_prepared_state_does_not_accept_priority(self):
+        request=server_request_row(priority="high")
+        row=dict(schema_version=1,request_id=request["request_id"],issue=request["issue"],state="prepared",
+                 action="start",body_sha256=request["body_sha256"],priority="high")
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.ServerIndex(REPO,7).ingest([server_comment(request,1),server_comment(row,2,state=True)])
+
+
+class SecretOutputFormats(unittest.TestCase):
+    """合成値で、表示と投稿を止める形式と、照合に使う識別子を通すことを保証する。"""
+
+    VALUE = "Zq7" + "m2Kd9" * 6
+
+    def test_environment_and_config_formats_are_hidden_and_not_published(self):
+        v = self.VALUE
+        cases = {
+            "compose": f"    environment:\n      CONTROL_TOKEN: {v}\n      published: \"8000\"\n",
+            "env": f"HOME=/root\nOPENAI_API_KEY={v}\n",
+            "json": json.dumps({"Env": [f"CONTROL_TOKEN={v}"]}),
+            "name-value": json.dumps({"name": "CONTROL_TOKEN", "value": v}),
+            "space": f"CONTROL_TOKEN {v}",
+            "tab": f"OPENAI_API_KEY\t{v}\n",
+            "table": f"| CONTROL_TOKEN | {v} |",
+            "app-pass": f"GMAIL_APP_PASS={v}",
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    ISSUE.emit("Finished: Codex command", text, issue=f"{REPO}#1")
+                self.assertNotIn(v, out.getvalue())
+                with self.assertRaises(ISSUE.ReportError):
+                    ISSUE.publication_bytes(text)
+
+    def test_identifiers_names_and_references_stay_visible(self):
+        sha = "a1" * 32
+        for text in ("必要な項目はCONTROL_TOKENとOPENAI_API_KEYです", "CONTROL_TOKEN=${CONTROL_TOKEN}",
+                     f"body_sha256 {sha}", f"CONTROL_TOKEN_SHA256 {sha}", "| OPENAI_API_KEY | 設定済み |",
+                     "CONTROL_TOKEN configuration_reference_only", "MAX_TOKEN 123456789012345678901234",
+                     json.dumps({"name": "CONTROL_TOKEN", "value": "${CONTROL_TOKEN}"}),
+                     json.dumps({"request_id": SID, "body_sha256": sha}),
+                     'ISSUE_REPORT: {"schema_version":1,"result":"PASS"}'):
+            with self.subTest(text=text):
+                self.assertFalse(ISSUE.has_secret(text))
+
+
 class PendingControls(unittest.TestCase):
     def server(self, requests):
         index=ISSUE.ServerIndex(REPO,7)
@@ -5601,6 +5728,17 @@ class NotificationReceipts(unittest.TestCase):
 
 
 class Servers(Fixture):
+    def test_priority_orders_queued_launches_and_stays_out_of_state(self):
+        self.control()
+        requests=[server_request_row(1,1,priority="low"),server_request_row(2,2),server_request_row(3,3,priority="high")]
+        for request in requests:self.submit(request)
+        proc,stream=self.start_server("--max-running","1")
+        self.wait_for(lambda:len(self.states("finished"))==3)
+        self.stop_server(proc,stream)
+        self.assertEqual([row["request_id"] for row in self.states("prepared")],
+                         [requests[i]["request_id"] for i in (2,1,0)])
+        self.assertFalse(any("priority" in row for row in self.states("prepared")+self.states("finished")))
+
     def test_hooks_mixed_workers_keep_independent_flags_and_state(self):
         self.control(hook_stops=2)
         proc,stream=self.start_server("--max-running","2")
@@ -8687,7 +8825,15 @@ class HookSetup(unittest.TestCase):
         script.write_text(source)
         self.assertTrue(ISSUE.hook_setup_script_valid(script.read_bytes()))
         self.apply()
-        self.assertIn('CONTROLLER_VERSION = "0.2.20"',script.read_text())
+        self.assertIn('CONTROLLER_VERSION = "0.2.21"',script.read_text())
+
+    def test_version_020_hook_controller_is_migrated(self):
+        self.apply(); script=self.script()
+        source=script.read_text().replace('CONTROLLER_VERSION = "'+ISSUE.VERSION+'"', 'CONTROLLER_VERSION = "0.2.20"')
+        script.write_text(source)
+        self.assertTrue(ISSUE.hook_setup_script_valid(script.read_bytes()))
+        self.apply()
+        self.assertIn('CONTROLLER_VERSION = "0.2.21"',script.read_text())
 
     def test_stale_preview_rejects_all_writes_and_settings_are_not_disclosed(self):
         digest=self.preview();path=self.settings('claude');path.parent.mkdir()
