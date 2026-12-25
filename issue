@@ -75,6 +75,8 @@
     0は省通信・自動終了なし。終了直前の要求取得に成功した場合だけ終了する。
 """
 import argparse
+import collections
+import concurrent.futures
 import ast
 import copy
 import errno
@@ -103,9 +105,9 @@ import threading
 import time
 import unicodedata
 import uuid
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-VERSION = "0.2.21"
+VERSION = "0.2.22"
 HOOK_PROGRAM = r'''import contextlib
 import fcntl
 import hashlib
@@ -124,7 +126,7 @@ import warnings
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2] if Path(__file__).parent.name == "hooks" and Path(__file__).parent.parent.name in (".codex", ".claude") else Path(__file__).resolve().parents[1]
-CONTROLLER_VERSION = "0.2.21"
+CONTROLLER_VERSION = "0.2.22"
 PROFILES = {
     "report-repair": (),
     "syntax-check": ("candidate.py",),
@@ -2344,7 +2346,7 @@ def hook_setup_script_valid(raw):
         allowed_roots = {ast.dump(root.value), ast.dump(ast.parse("ROOT = Path(__file__).resolve().parents[1]").body[0].value)}
         canonical_check = next(node for node in ast.parse(HOOK_PROGRAM).body if isinstance(node, ast.FunctionDef) and node.name == "check")
         if (len(profiles) != 1 or len(checks) != 1 or len(trusted) != 1 or len(controllers) != 1
-                or ast.literal_eval(controllers[0].value) not in ("0.2.18", "0.2.19", "0.2.20", VERSION) or checks[0].decorator_list
+                or ast.literal_eval(controllers[0].value) not in ("0.2.18", "0.2.19", "0.2.20", "0.2.21", VERSION) or checks[0].decorator_list
                 or len(roots) != 1 or ast.dump(roots[0].value) not in allowed_roots
                 or ast.dump(checks[0].args) != ast.dump(canonical_check.args)):
             return False
@@ -4478,6 +4480,22 @@ def dependency_conditions(row):
     return values
 
 
+class RequestInvalid(ValueError):
+    """要求を拒否した理由を保持する。固定の文言と必須項目名に限り、要求の値は含めない。"""
+
+    def __init__(self, *reasons):
+        """表示と集計に使う理由を保持する。"""
+        self.reasons = reasons
+        super().__init__(", ".join(reasons))
+
+
+def require_fields(row, required):
+    """不足した必須項目名を理由にして要求を拒否する。"""
+    missing = sorted(required - row.keys())
+    if missing:
+        raise RequestInvalid(*("missing " + name for name in missing))
+
+
 def server_request(text, repo, number):
     """許可された操作と固定型の引数だけを受け付け、シェル文字列を解釈しない。"""
     row = server_json(text, REQUEST_PREFIX)
@@ -4488,6 +4506,7 @@ def server_request(text, repo, number):
         allowed = required | {"model", "effort", "exclusive_with", "depends_on", "hooks", "hook_policy", "priority"}
         if "priority" in row and row["priority"] not in ("high", "medium", "low"):
             raise ValueError()
+        require_fields(row, required)
         exclusive_issues(row)
         dependency_conditions(row)
         if row.get("cli") not in LABELS or row.get("mode") not in ("review", "implement"):
@@ -4501,6 +4520,7 @@ def server_request(text, repo, number):
         if action == "update":
             required |= {"exclusive_with"}
             exclusive_issues(row)
+        require_fields(row, required)
         allowed = required | ({"model", "effort", "depends_on", "hooks", "hook_policy"} if action == "update" else set())
         if action == "update":
             dependency_conditions(row)
@@ -4518,7 +4538,7 @@ def server_request(text, repo, number):
         if row["hook_policy"] is not None and (not valid_hook_policy(row["hook_policy"])
                 or action in ("start", "resume") and row.get("hooks") is not True):
             raise ValueError()
-    if (not required <= row.keys() or row.keys() - allowed or row.get("issue") != f"{repo}#{number}"
+    if (row.keys() - allowed or row.get("issue") != f"{repo}#{number}"
             or action in ("start", "resume", "notify", "update") and (not isinstance(row.get("body_sha256"), str)
                                       or not re.fullmatch(r"[0-9a-f]{64}", row["body_sha256"]))):
         raise ValueError()
@@ -4612,6 +4632,7 @@ class ServerAPI:
         self.repository_id = None
         self.pump = None
         self.cancelled = None
+        self.prefetched = {}
 
     def call(self, function):
         """gh待機中もコンソールだけを排出し、記録や実行の状態遷移は親に残す。"""
@@ -4632,8 +4653,26 @@ class ServerAPI:
             raise errors[0]
         return result[0]
 
+    def prefetch(self, pool, paths):
+        """GETを先行して送り、応答は同じ取得先のrequestが一度だけ使う。失敗又は停止の後は未送信分を送らない。"""
+        failed = threading.Event()
+
+        def send(path):
+            if failed.is_set() or self.cancelled and self.cancelled():
+                raise OSError(errno.ECANCELED, "GitHub request was not sent")
+            try:
+                response = gh("api", "--hostname", "github.com", "--include", "--method", "GET", path, data=None)
+            except (OSError, subprocess.TimeoutExpired):
+                failed.set()
+                raise
+            if response.returncode:
+                failed.set()
+            return response
+
+        self.prefetched.update((path, pool.submit(send, path)) for path in paths)
+
     def request(self, path, *, body=None):
-        """HTTPヘッダを受け取り、書込みは一度だけ送信する。"""
+        """HTTPヘッダを受け取り、書込みは一度だけ送信する。先行取得済みのGETはその応答を検査する。"""
         if time.monotonic() < self.retry_at:
             raise Refused("GitHub requests paused after a communication or rate limit failure")
         args = ["api", "--hostname", "github.com", "--include", "--method", "GET" if body is None else "POST", path]
@@ -4641,8 +4680,9 @@ class ServerAPI:
         if body is not None:
             args += ["--input", "-"]
             raw = json.dumps(dict(body=publication_bytes(body).decode()), ensure_ascii=True).encode()
+        future = self.prefetched.pop(path, None) if body is None else None
         try:
-            response = self.call(lambda: gh(*args, data=raw))
+            response = self.call(future.result if future is not None else lambda: gh(*args, data=raw))
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.retry_at = time.monotonic() + 60
             raise Refused(gh_failure(exc)) from None
@@ -4680,8 +4720,11 @@ class ServerAPI:
         self.failures = 0
         return value, headers
 
-    def comments(self, since=None, *, number=None, include_reports=False):
-        """指定された更新時刻の下限で全ページを取得し、完全な結果だけを返す。"""
+    def comments(self, since=None, *, number=None, include_reports=False, pool=None):
+        """指定された更新時刻の下限で全ページを取得し、完全な結果だけを返す。
+
+        poolを渡した場合は、最終ページ番号が分かる範囲をその同時実行数で先行取得する。
+        """
         suffix = f"/issues/{number}/comments" if number is not None else "/issues/comments"
         base = f"/repos/{self.target.repo}" + suffix
         query = dict(per_page=100, sort="created", direction="asc")
@@ -4713,6 +4756,8 @@ class ServerAPI:
                 stamp = date.timestamp() if stamp is None else min(stamp, date.timestamp())
             except (KeyError, ValueError, TypeError, OverflowError):
                 raise Refused("GitHub response Date is required for the monitoring boundary") from None
+            first = len(seen) == 1
+            last_page = re.search(r'<([^>]+)>;\s*rel="last"', headers.get("link", ""))
             next_page = re.search(r'<([^>]+)>;\s*rel="next"', headers.get("link", ""))
             path = None
             if next_page:
@@ -4734,6 +4779,11 @@ class ServerAPI:
                         raise Refused("GitHub pagination destination mismatch")
                 # 数値IDとrepo名を同じ取得先にそろえ、別表記による循環も検出する。
                 path = base + "?" + parsed.query
+                if pool is not None and first and last_page:
+                    # 取得先は検査済みのpathに固定し、最終ページの応答からは番号だけを使う。
+                    end = parse_qs(urlsplit(last_page[1]).query).get("page", [""])[0]
+                    if end.isdecimal():
+                        self.prefetch(pool, [re.sub(r"\bpage=\d+", f"page={n}", path) for n in range(2, int(end) + 1)])
         return rows, stamp
 
     def record(self, row, *, progress=None):
@@ -4810,7 +4860,7 @@ class ServerIndex:
             value, path = pending.pop()
             rid = value["request_id"]
             if rid in path:
-                raise ValueError("Cyclic dependency")
+                raise RequestInvalid("cyclic dependency")
             if rid in visited:
                 continue
             visited.add(rid)
@@ -4818,7 +4868,7 @@ class ServerIndex:
                 dependency = self.request_rows.get(condition["request_id"])
                 if (dependency is None or dependency["action"] not in ("start", "resume")
                         or dependency["issue"] != f"{self.repo}#{condition['issue']}"):
-                    raise ValueError("Unknown dependency or Issue mismatch")
+                    raise RequestInvalid("unknown dependency or Issue mismatch")
                 pending.append((dependency, path | {rid}))
 
     def blocked(self, request):
@@ -4996,13 +5046,19 @@ class ServerIndex:
     def bootstrap(self, rows):
         """全履歴の確定状態を照合してから、未着手要求だけを元のFIFO位置へ戻す。"""
         staged = copy.deepcopy(self)
-        requests = staged._ingest(rows)
+        rejected = []
+        requests = staged._ingest(rows, rejected=rejected)
+        # 管理要求ごとに全履歴を読み直さないよう、照合する状態記録を要求IDで一度だけ分類する。
+        states = collections.defaultdict(list)
+        for row in rows:
+            if row["user"]["id"] == self.author_id and row["body"].startswith(STATE_PREFIX):
+                states[server_json(row["body"], STATE_PREFIX).get("request_id")].append(row)
         pending = []
         for request in requests:
             rid = request["request_id"]
             state = staged.management.get(rid)
             if request["action"] in ("update", "cancel", "release") and state is not None:
-                if not matching_state(rows, state, self.repo, self.author_id):
+                if not matching_state(states[state["request_id"]], state, self.repo, self.author_id):
                     raise Refused("Unverified management state during startup; request=" + rid)
                 if state["state"] in ("updated", "cancelled"):
                     pending = [(replacement_request(value, request) if state["state"] == "updated" else None)
@@ -5013,10 +5069,21 @@ class ServerIndex:
         pending = [request for request in pending
                    if request["request_id"] not in staged.prepared and request["request_id"] not in staged.ended]
         self.__dict__.update(staged.__dict__)
+        if rejected:
+            issues = ", ".join(f"#{n}x{count}" for n, count in sorted(collections.Counter(row[0] for row in rejected).items()))
+            reasons = collections.Counter(reason for row in rejected for reason in row[1])
+            detail = "".join(f"; {reason}: {count}" for reason, count in sorted(reasons.items()))
+            # 停止中に投稿された拒否が過去分に埋もれないよう、起動前24時間の分だけ新しい順に示す。
+            since = datetime.fromtimestamp(time.time() - 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            recent = [f"#{number} (comment {identifier})" for number, _, identifier, created in reversed(rejected) if created >= since]
+            if recent:
+                detail += "; last 24h: " + ", ".join(recent[:5]) + (f" and {len(recent) - 5} more" if len(recent) > 5 else "")
+            runner_line(f"Request rejected in history: {len(rejected)} invalid, edited or duplicate request(s) ({issues}){detail}",
+                        "❌", issue="runner")
         return pending
 
-    def _ingest(self, rows):
-        """既知IDを重複排除し、未編集の正規要求と状態記録を索引化する。"""
+    def _ingest(self, rows, *, rejected=None):
+        """既知IDを重複排除し、未編集の正規要求と状態記録を索引化する。rejected指定時は拒否を表示せず集める。"""
         pending = []
         for row in sorted(rows, key=lambda r: (r["created_at"], r["id"])):
             identifier = row["id"]
@@ -5045,10 +5112,10 @@ class ServerIndex:
                     request = server_request(row["body"], self.repo, number)
                     rid = request["request_id"]
                     if rid in self.requests:
-                        raise ValueError()
+                        raise RequestInvalid("duplicate request_id")
                     self.requests.add(rid)
                     if row["updated_at"] != row["created_at"]:
-                        raise ValueError()
+                        raise RequestInvalid("edited after posting")
                     if request["action"] in ("start", "resume"):
                         self.validate_dependencies(request)
                     elif request["action"] == "update":
@@ -5057,8 +5124,14 @@ class ServerIndex:
                             self.validate_dependencies(replacement_request(target, request))
                     self.request_rows[rid] = request
                     pending.append(request)
-                except (ValueError, TypeError, RecursionError):
-                    runner_line(f"Request rejected: invalid, edited or duplicate request (comment {identifier})", "❌", issue=f"{self.repo}#{number}")
+                except (ValueError, TypeError, RecursionError) as exc:
+                    reasons = exc.reasons if isinstance(exc, RequestInvalid) else ()
+                    if rejected is not None:
+                        rejected.append((number, reasons, identifier, row["created_at"]))
+                    else:
+                        detail = "".join("; " + reason for reason in reasons)
+                        runner_line(f"Request rejected: invalid, edited or duplicate request (comment {identifier}){detail}",
+                                    "❌", issue=f"{self.repo}#{number}")
             if row["body"].startswith((STATE_PREFIX, REQUEST_PREFIX)):
                 try:
                     parsed = server_json(row["body"], STATE_PREFIX if row["body"].startswith(STATE_PREFIX) else REQUEST_PREFIX)
@@ -5967,6 +6040,10 @@ class IssueServer:
                 worker["event_invalid"] = True
 
 
+# 起動時の全履歴取得だけに使う同時取得数。
+STARTUP_FETCH_WORKERS = 4
+
+
 def run_server(options):
     """一つの利用者・repoを排他し、受付停止後は管理下のRunnerだけを待つ。"""
     target = workspace(Path(options.work_root or Path.cwd()).resolve(strict=True), options.repo)
@@ -5979,11 +6056,13 @@ def run_server(options):
         raise Refused("A server already owns this OS user and repository" if exc.errno == errno.EADDRINUSE
                       else "Cannot bind the server ownership socket") from None
     api = ServerAPI(target)
+    pool = concurrent.futures.ThreadPoolExecutor(STARTUP_FETCH_WORKERS)
     server = None
     console = None
     final_events = None
     previous = {}
     try:
+        api.prefetch(pool, ["/user", f"/repos/{target.repo}"])
         own, _ = api.request("/user")
         if not isinstance(own, dict) or type(own.get("id")) is not int or own["id"] < 1:
             raise Refused("Cannot verify the authenticated GitHub user")
@@ -5994,13 +6073,16 @@ def run_server(options):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, server.stop)
         try:
-            rows, initial_stamp = api.comments()
+            rows, initial_stamp = api.comments(pool=pool)
         except Refused:
             if server.stopping:
                 server.show_stop()
                 runner_line("Finished: server | ✅ Stopped before request acceptance", "🏁", issue="runner")
                 return 0
             raise
+        finally:
+            pool.shutdown(cancel_futures=True)
+            api.prefetched.clear()
         since = datetime.fromtimestamp(initial_stamp - 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         local_since = console_time(initial_stamp - 1)
         pending = index.bootstrap(rows)
@@ -6048,6 +6130,7 @@ def run_server(options):
         runner_line("Finished: server | ✅ Stopped; check UNKNOWN records before manual operation", "🏁", issue="runner")
         return 0
     finally:
+        pool.shutdown(cancel_futures=True)
         if console:
             sys.stdout = console.stream
             console.restore()

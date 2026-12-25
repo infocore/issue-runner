@@ -1,4 +1,5 @@
 """標準CLIとGitHubを合成し、当回だけのRunner契約を検証する。"""
+import concurrent.futures
 from contextlib import redirect_stdout
 from datetime import datetime
 import fcntl
@@ -16,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import parse_qs, urlsplit
+import threading
 import unittest
 import unicodedata
 import uuid
@@ -4930,6 +4933,125 @@ class SecretOutputFormats(unittest.TestCase):
                 self.assertFalse(ISSUE.has_secret(text))
 
 
+class StartupFetch(unittest.TestCase):
+    """起動時の同時取得の欠落・重複の防止、失敗時の拒否、過去の拒否の集計を保証する。"""
+
+    def gh(self, pages, *, failures=None, last=None):
+        self.requested=[];self.active=self.peak=0;lock=threading.Lock()
+        base=f"https://api.github.com/repos/{REPO}/issues/comments?per_page=100&sort=created&direction=asc&page="
+        def call(*args,timeout=40,data=None):
+            page=int(parse_qs(urlsplit(args[-1]).query).get("page",["1"])[0])
+            with lock:
+                self.requested.append(page);self.active+=1;self.peak=max(self.peak,self.active)
+            time.sleep(0.01)
+            with lock:self.active-=1
+            if failures and page in failures:
+                return subprocess.CompletedProcess(args,1,failures[page],b"")
+            links=[]
+            if page<pages:links.append(f'<{base}{page+1}>; rel="next"')
+            if page<(last or pages):links.append(f'<{base}{last or pages}>; rel="last"')
+            head="HTTP/2 200 OK\r\nDate: Wed, 09 Dec 2026 00:00:00 GMT\r\n"+("Link: "+", ".join(links)+"\r\n" if links else "")
+            row=server_comment(server_request_row(page,page),page)
+            return subprocess.CompletedProcess(args,0,(head+"\r\n"+json.dumps([row])).encode(),b"")
+        return mock.patch.object(ISSUE,"gh",side_effect=call)
+
+    def api(self):
+        return ISSUE.ServerAPI(ISSUE.Workspace(REPO,"/tmp",False))
+
+    def pool(self, workers):
+        pool=concurrent.futures.ThreadPoolExecutor(workers)
+        self.addCleanup(pool.shutdown,cancel_futures=True)
+        return pool
+
+    def test_every_page_is_read_once_in_order_with_bounded_concurrency(self):
+        for pages,workers,peak in ((11,4,4),(11,None,1),(1,4,1),(2,4,1)):
+            with self.subTest(pages=pages,workers=workers),self.gh(pages):
+                api=self.api();rows,_=api.comments(pool=self.pool(workers) if workers else None)
+                self.assertEqual(api.prefetched,{})
+                self.assertEqual([row["id"] for row in rows],list(range(1,pages+1)))
+                self.assertEqual(sorted(self.requested),list(range(1,pages+1)))
+                self.assertLessEqual(self.peak,peak)
+
+    def test_pages_added_during_the_scan_are_followed(self):
+        with self.gh(9,last=6):
+            rows,_=self.api().comments(pool=self.pool(4))
+        self.assertEqual([row["id"] for row in rows],list(range(1,10)))
+        self.assertEqual(sorted(self.requested),list(range(1,10)))
+
+    def test_failure_returns_no_partial_result_and_keeps_backoff(self):
+        limited=(b"HTTP/2 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: "
+                 +str(int(time.time())+600).encode()+b"\r\n\r\n{}")
+        for body,workers in ((b"HTTP/2 500 Internal Server Error\r\n\r\n{}",1),(limited,1),(limited,4)):
+            api=self.api()
+            with self.subTest(body=body[:12],workers=workers),self.gh(12,failures={3:body}):
+                pool=self.pool(workers)
+                with self.assertRaises(ISSUE.Refused):api.comments(pool=pool)
+                pool.shutdown()
+                if workers==1:self.assertEqual(self.requested,[1,2,3])
+                self.assertGreater(api.retry_at,time.monotonic())
+        self.assertGreater(api.retry_at,time.monotonic()+500)
+
+    def test_stop_during_the_scan_sends_no_further_pages(self):
+        api=self.api();api.cancelled=lambda:len(self.requested)>=3;pool=self.pool(1)
+        with self.gh(40),self.assertRaises(ISSUE.Refused):api.comments(pool=pool)
+        pool.shutdown()
+        self.assertEqual(self.requested,[1,2,3])
+
+    def test_prefetched_response_is_used_once_and_never_for_a_write(self):
+        api=self.api();replies=iter((b"1",b"2",b"3"))
+        def call(*args,timeout=40,data=None):
+            return subprocess.CompletedProcess(args,0,b"HTTP/2 200 OK\r\n\r\n"+next(replies),b"")
+        with mock.patch.object(ISSUE,"gh",side_effect=call) as get:
+            pool=self.pool(1);api.prefetch(pool,["/user"]);pool.shutdown()
+            self.assertEqual(api.request("/user",body="text")[0],2)
+            self.assertEqual([api.request("/user")[0] for _ in range(2)],[1,3])
+        self.assertEqual(get.call_count,3)
+
+    def test_history_rejections_are_summarized_and_new_ones_stay_individual(self):
+        bad=server_request_row(2,2);update=management_request(3,server_request_row(1,1))
+        del bad["mode"];del update["exclusive_with"]
+        index=ISSUE.ServerIndex(REPO,7);out=io.StringIO()
+        with redirect_stdout(out):
+            index.bootstrap([server_comment(server_request_row(1,1),1),server_comment(bad,2),server_comment(update,3)])
+        lines=out.getvalue().splitlines()
+        self.assertEqual(len(lines),1)
+        for part in ("2 invalid","#1x1","#2x1","missing exclusive_with: 1","missing mode: 1"):
+            self.assertIn(part,lines[0])
+        out=io.StringIO()
+        with redirect_stdout(out):
+            index.ingest([server_comment(dict(update,request_id=server_request_row(4)["request_id"]),4)])
+            index.ingest([dict(server_comment(server_request_row(5,5),5),updated_at="2026-12-09T00:00:11Z"),
+                          server_comment(server_request_row(1,1),6),
+                          server_comment(dict(server_request_row(7,7),depends_on=[dict(issue=8,request_id=server_request_row(8)["request_id"],
+                              instruction_revision="a"*64,results=["PASS"])]),7)])
+        for part in ("(comment 4); missing exclusive_with","(comment 5); edited after posting",
+                     "(comment 6); duplicate request_id","(comment 7); unknown dependency"):
+            self.assertIn(part,out.getvalue())
+
+    def test_recent_history_rejections_name_the_newest_five_comments(self):
+        def rows(count,created):
+            return [server_comment({k:v for k,v in server_request_row(n,n).items() if k!="mode"},n,created=created) for n in range(1,count+1)]
+        now=datetime.fromisoformat("2026-12-10T00:00:10+00:00").timestamp()
+        for count,created,expected in ((1,"2026-12-09T00:00:09Z",None),(1,"2026-12-09T00:00:10Z","; last 24h: #1 (comment 1)"),
+                (5,"2026-12-09T12:00:00Z","; last 24h: "+", ".join(f"#{n} (comment {n})" for n in range(5,0,-1))),
+                (7,"2026-12-09T12:00:00Z","; last 24h: "+", ".join(f"#{n} (comment {n})" for n in range(7,2,-1))+" and 2 more")):
+            out=io.StringIO()
+            with self.subTest(count=count,created=created),redirect_stdout(out),mock.patch.object(ISSUE.time,"time",return_value=now):
+                ISSUE.ServerIndex(REPO,7).bootstrap(rows(count,created))
+            line,=out.getvalue().splitlines()
+            if expected is None:self.assertNotIn("last 24h",line)
+            else:self.assertTrue(line.endswith(expected),line)
+
+    def test_startup_verifies_each_management_state_against_every_record(self):
+        original=server_request_row(1,1);update=management_request(2,original)
+        rows=[server_comment(original,1),server_comment(update,2)]
+        index=ISSUE.ServerIndex(REPO,7);index.bootstrap(rows)
+        state=server_comment(ISSUE.updated_control_row(update,original,"updated"),3,state=True)
+        self.assertEqual([r["request_id"] for r in ISSUE.ServerIndex(REPO,7).bootstrap(rows+[state])],[update["request_id"]])
+        with self.assertRaises(ISSUE.Refused):
+            ISSUE.ServerIndex(REPO,7).bootstrap(rows+[state,dict(state,id=4,html_url=state["html_url"].replace("-3","-4"))])
+
+
 class PendingControls(unittest.TestCase):
     def server(self, requests):
         index=ISSUE.ServerIndex(REPO,7)
@@ -8825,7 +8947,15 @@ class HookSetup(unittest.TestCase):
         script.write_text(source)
         self.assertTrue(ISSUE.hook_setup_script_valid(script.read_bytes()))
         self.apply()
-        self.assertIn('CONTROLLER_VERSION = "0.2.21"',script.read_text())
+        self.assertIn('CONTROLLER_VERSION = "0.2.22"',script.read_text())
+
+    def test_version_021_hook_controller_is_migrated(self):
+        self.apply(); script=self.script()
+        source=script.read_text().replace('CONTROLLER_VERSION = "'+ISSUE.VERSION+'"', 'CONTROLLER_VERSION = "0.2.21"')
+        script.write_text(source)
+        self.assertTrue(ISSUE.hook_setup_script_valid(script.read_bytes()))
+        self.apply()
+        self.assertIn('CONTROLLER_VERSION = "0.2.22"',script.read_text())
 
     def test_version_020_hook_controller_is_migrated(self):
         self.apply(); script=self.script()
@@ -8833,7 +8963,7 @@ class HookSetup(unittest.TestCase):
         script.write_text(source)
         self.assertTrue(ISSUE.hook_setup_script_valid(script.read_bytes()))
         self.apply()
-        self.assertIn('CONTROLLER_VERSION = "0.2.21"',script.read_text())
+        self.assertIn('CONTROLLER_VERSION = "0.2.22"',script.read_text())
 
     def test_stale_preview_rejects_all_writes_and_settings_are_not_disclosed(self):
         digest=self.preview();path=self.settings('claude');path.parent.mkdir()
